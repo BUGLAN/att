@@ -14,7 +14,7 @@
           </label>
         </div>
         <div class="settings-note">
-          以系统实际登录项状态为准；在系统设置中删除登录项后，这里会自动关闭。
+          <span>以系统实际登录项状态为准；在系统设置中删除登录项后，这里会自动关闭。</span>
         </div>
       </div>
     </section>

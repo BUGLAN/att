@@ -11,7 +11,7 @@
     </div>
 
     <div v-if="skippedEntries.length" class="settings-note warn">
-      有 {{ skippedEntries.length }} 条旧配置因数据损坏被跳过（{{ skippedEntries.join('、') }}），其余配置不受影响。
+      <span>有 {{ skippedEntries.length }} 条旧配置因数据损坏被跳过（{{ skippedEntries.join('、') }}），其余配置不受影响。</span>
     </div>
 
     <div v-if="!profiles.length && !models.length" class="llm-empty">

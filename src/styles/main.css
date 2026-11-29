@@ -968,6 +968,7 @@ textarea:focus-visible {
 /* 卡片内的提示条：不用彩色底和彩色框，语义只落在左侧一道细色条上（info 金 / warn 琥珀 / err 红）。
    紧跟设置项时并入该行，成为它的「页脚」（虚线分隔），不再是独立的方框。 */
 .settings-note {
+  --note-bar: var(--accent);
   display: flex;
   align-items: center;
   gap: var(--s-2);
@@ -981,31 +982,38 @@ textarea:focus-visible {
   border: 1px solid var(--line);
 }
 
-.settings-note::before {
+/* 色条画在文字块（第一个子元素）上而不是整行上：高度随文字行数走，
+   上下各收进半个行距（(1.6 - 1) / 2 = 0.3em），单行时与字形等高居中，多行时贯穿全部行，
+   且不会被右侧按钮撑高。文案必须包一层元素（<span> 等），裸文本没有地方挂色条。 */
+.settings-note > :first-child {
+  position: relative;
+  min-width: 0;
+  padding-left: calc(2px + var(--s-2));
+  /* URL / JSON 这类长串窗口窄时也要能折行，不顶出卡片 */
+  overflow-wrap: anywhere;
+}
+
+.settings-note > :first-child::before {
   content: '';
-  flex: none;
-  align-self: flex-start;
-  width: 3px;
-  height: 14px;
-  margin-top: 0.2em;
-  border-radius: 2px;
-  background: var(--accent);
+  position: absolute;
+  top: 0.3em;
+  bottom: 0.3em;
+  left: 0;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--note-bar);
+  /* 只做语义提示，不抢文字的视线：三种色调统一压淡 */
+  opacity: 0.5;
 }
 
 .settings-note.warn {
+  --note-bar: var(--warn);
   color: var(--text-2);
 }
 
-.settings-note.warn::before {
-  background: var(--warn);
-}
-
 .settings-note.err {
+  --note-bar: var(--err);
   color: var(--err);
-}
-
-.settings-note.err::before {
-  background: var(--err);
 }
 
 /* 操作按钮靠右 */
