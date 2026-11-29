@@ -15,10 +15,11 @@ Windows / macOS 桌面**语音输入与录音笔记**工具：按住快捷键说
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| macOS（Apple Silicon） | `.dmg` | 安装包未签名：首次打开若提示「无法验证开发者」，到「系统设置 → 隐私与安全性」点「仍要打开」 |
+| macOS（Apple Silicon） | `.dmg` | 安装包用自签名证书签名、未经 Apple 公证：首次打开若提示「无法验证开发者」，到「系统设置 → 隐私与安全性」点「仍要打开」 |
 | Windows（x64） | `-setup.exe`（推荐）或 `.msi` | 安装包未签名：SmartScreen 提示时选「更多信息 → 仍要运行」 |
 
 macOS 需要授予三项权限：「麦克风」（录音）、「输入监控」（全局快捷键）、「辅助功能」（自动粘贴、优化或语音改写选中文本）。
+授权一次后，之后的版本都用同一张证书签名，升级不会让授权失效。
 
 之后可以在「设置 → 关于」里检查更新；打开「自动下载更新」后，检查到新版本会在后台下载更新包，下好后点「重启并更新」即可（不会自己重启打断录音）。
 
@@ -71,6 +72,10 @@ npm test                 # = test:node（前端纯逻辑用例）+ test:rust（c
 - 本地 Whisper / Qwen / SenseVoice 的模型不随仓库分发；选择对应引擎后在「设置 → 识别引擎」里应用内下载（Whisper 会自动装 Silero VAD，Qwen / SenseVoice 走 GitHub Release），模型目录默认 `models/`，可在设置页更改并重启应用生效，也可用启动前环境变量 `ATT_MODELS_DIR` 指定；两者同时存在时环境变量优先。开发态 Qwen / SenseVoice 推理库默认放 `models/sherpa-onnx/`，也可用 `ATT_SHERPA_ONNX_DIR` 覆盖；安装包使用随包的 `resources/sherpa-onnx/`。
 - 品牌与托盘图标由 `scripts/generate_brand_icons.py` 从 Noto Serif TC 字形生成，并直接更新 `src-tauri/icons/`、`src-tauri/icons/tray/` 与 `src/assets/brand-mark.svg`；运行时用 `--font` 指定字体文件，并安装 `fontTools`、`Pillow`、`numpy`。
 - 开发态的 macOS 权限归属启动 `tauri dev` 的终端应用。
+- macOS 本地打包前先执行一次 `scripts/macos-signing-cert.sh create`，生成自签名代码签名证书并导入登录钥匙串；
+  之后 `npm run tauri:build` 会按证书名自动用它签名（也可用 `APPLE_SIGNING_IDENTITY` 指定）。不签名时只有 ad-hoc 签名，
+  系统按每次构建都会变的哈希记授权，每次重编都要重新授予麦克风 / 输入监控 / 辅助功能。证书与发布用的是同一张，
+  换证书会让所有用户的授权失效一次，生成后备份输出目录里的 p12 和密码；另一台机器用 `scripts/macos-signing-cert.sh import <p12>` 导入。
 - 更多开发约定与常见陷阱见 [`AGENTS.md`](AGENTS.md)。
 
 ### 本地 Whisper CUDA 加速
@@ -145,5 +150,7 @@ CPU + int8；macOS 固定走 Accelerate，不支持 CUDA。
 应用内更新：发布时用仓库 Secrets 里的 `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
 给更新包签名，并生成 `latest.json`；已安装的应用据此下载、校验签名后「重启并更新」。公钥在 `tauri.conf.json`
 的 `plugins.updater.pubkey`，换密钥后旧版本将无法校验新版本的更新包，只能手动下载安装包更新。
+macOS 安装包签名：Secrets 里的 `ATT_MACOS_CERT_P12_BASE64` / `ATT_MACOS_CERT_PASSWORD` 是上面那张自签名证书
+（`scripts/macos-signing-cert.sh create` 结束时会打印配置命令），缺了发布直接失败。
 本地 `npm run tauri build` 同样需要这两个环境变量；不需要更新包时加
 `--config '{"bundle":{"createUpdaterArtifacts":false}}'`。

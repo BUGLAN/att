@@ -1,7 +1,10 @@
 # ATT 发布：推送 v* 标签时在 macOS / Windows 上打包 Tauri 应用，并把安装包挂到同名 GitHub Release。
 #
-#   macOS    aarch64-apple-darwin（Apple Silicon）→ .dmg 与 .app.tar.gz；未签名 / 未公证，
-#            首次打开需在「系统设置 → 隐私与安全性」里放行
+#   macOS    aarch64-apple-darwin（Apple Silicon）→ .dmg 与 .app.tar.gz；用自签名证书签名、未公证，
+#            首次打开需在「系统设置 → 隐私与安全性」里放行。证书来自 Secrets 的
+#            ATT_MACOS_CERT_P12_BASE64 / ATT_MACOS_CERT_PASSWORD（scripts/macos-signing-cert.sh create 生成），
+#            缺了直接失败：每个版本必须用同一张证书签，designated requirement 才不变，
+#            用户升级后麦克风 / 输入监控 / 辅助功能授权才不会失效
 #   Windows  x86_64-pc-windows-msvc → NSIS 安装包（.exe）与 .msi；未签名，SmartScreen 会提示。
 #            随包的 prompts/ 是中文文件名，MSI 必须用中文代码页（tauri.conf.json 的 wix.language = zh-CN）
 #
@@ -214,6 +217,40 @@ jobs:
             echo 'ATT_RELEASE_NOTES_EOF'
           } >> "$GITHUB_OUTPUT"
 
+      # 自签名证书导入临时钥匙串，再把 SHA-1 交给 APPLE_SIGNING_IDENTITY。
+      # 不能用 Tauri 的 APPLE_CERTIFICATE：它只认 CN 以「Developer ID Application:」等 Apple 前缀开头的证书
+      - name: 导入 macOS 签名证书
+        if: runner.os == 'macOS'
+        env:
+          CERT_P12_BASE64: ${{ secrets.ATT_MACOS_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.ATT_MACOS_CERT_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${CERT_P12_BASE64}" ] || [ -z "${CERT_PASSWORD}" ]; then
+            echo "::error::缺少 Secrets ATT_MACOS_CERT_P12_BASE64 / ATT_MACOS_CERT_PASSWORD（scripts/macos-signing-cert.sh create 生成）"
+            exit 1
+          fi
+          keychain="${RUNNER_TEMP}/att-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 16)"
+          p12="${RUNNER_TEMP}/att-signing.p12"
+          printf '%s' "${CERT_P12_BASE64}" | base64 --decode > "${p12}"
+          security create-keychain -p "${keychain_password}" "${keychain}"
+          security set-keychain-settings -lut 21600 "${keychain}"
+          security unlock-keychain -p "${keychain_password}" "${keychain}"
+          security import "${p12}" -k "${keychain}" -P "${CERT_PASSWORD}" -T /usr/bin/codesign
+          rm -f "${p12}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${keychain_password}" "${keychain}" > /dev/null
+          # 追加进搜索列表，codesign 按 SHA-1 才找得到
+          security list-keychains -d user -s "${keychain}" $(security list-keychains -d user | tr -d '"')
+          identity="$(security find-identity -p codesigning "${keychain}" | awk '/ATT Self-Signed Code Signing/ { print $2; exit }')"
+          if [ -z "${identity}" ]; then
+            echo "::error::证书里没有「ATT Self-Signed Code Signing」签名身份"
+            exit 1
+          fi
+          echo "签名身份：${identity}"
+          echo "APPLE_SIGNING_IDENTITY=${identity}" >> "${GITHUB_ENV}"
+
       - name: 打包并发布
         # v1：附件以原文件名为 label，latest.json 按 label 找下载地址；v0 按文件名找，
         # 而 GitHub 会删掉附件名里的中文（落墨_xxx → _xxx），v0 因此找不到签名、不生成 latest.json
@@ -234,8 +271,8 @@ jobs:
             ${{ steps.notes.outputs.body }}
 
             ## 安装
-            - **macOS（Apple Silicon）**：下载 `.dmg`。安装包未签名，首次打开若提示「无法验证开发者」，到「系统设置 → 隐私与安全性」点「仍要打开」。
-              全局快捷键与自动粘贴需要在「隐私与安全性」里给本应用「输入监控」和「辅助功能」权限。
+            - **macOS（Apple Silicon）**：下载 `.dmg`。安装包使用自签名证书、未经 Apple 公证，首次打开若提示「无法验证开发者」，到「系统设置 → 隐私与安全性」点「仍要打开」。
+              全局快捷键与自动粘贴需要在「隐私与安全性」里给本应用「输入监控」和「辅助功能」权限；授权后升级新版本无需重新授权。
             - **Windows（x64）**：下载 `.exe`（推荐）或 `.msi`。安装包未签名，SmartScreen 提示时选「更多信息 → 仍要运行」。
 
             已安装的版本支持应用内更新时（「设置 → 关于」检查更新后出现「重启并更新」），直接在应用里更新即可，无需下载安装包。
@@ -247,3 +284,18 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: --target ${{ matrix.target }}
+
+      # 确认安装包确实用自签名证书签过：designated requirement 里必须是证书哈希，而不是会随构建变化的 cdhash
+      - name: 检查 macOS 签名
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$(find "src-tauri/target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)"
+          codesign --verify --deep --strict "${app}"
+          requirement="$(codesign -d -r- "${app}" 2>&1)"
+          echo "${requirement}"
+          if ! grep -q 'certificate leaf = H"' <<< "${requirement}"; then
+            echo "::error::${app} 没有用自签名证书签名，用户升级后会丢失系统授权"
+            exit 1
+          fi

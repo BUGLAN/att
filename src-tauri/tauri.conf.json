@@ -29,6 +29,9 @@
       "../prompts/": "prompts/",
       "resources/sherpa-onnx/": "sherpa-onnx/"
     },
+    "macOS": {
+      "hardenedRuntime": false
+    },
     "windows": {
       "wix": {
         "language": "zh-CN",

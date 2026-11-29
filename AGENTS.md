@@ -77,6 +77,7 @@ models/                本地模型（不入库）：faster-whisper-<短名>/（
 | `data/settings.json` 优先于环境变量 | 引擎、录音模式等以设置页 / `settings.json` 为准 |
 | 运行中的 `tauri dev` 会自动重编译 | 改 Rust 代码后正在跑的应用会重启并用新代码读写真实 `data/`（迁移类改动尤其注意，先备份） |
 | macOS 权限归属 | 开发态「输入监控」「辅助功能」「麦克风」权限归属启动 `tauri dev` 的终端应用 |
+| macOS 打包签名 | TCC 授权按签名的 designated requirement 记账，ad-hoc 签名时是每次构建都变的 cdhash，授权随之失效；打包必须用 `scripts/macos-signing-cert.sh` 生成的自签名证书（`run-tauri.mjs` 按证书名自动查钥匙串，CI 用 Secrets `ATT_MACOS_CERT_*`）。`bundle.macOS.hardenedRuntime` 保持 `false`：开着时没有 `audio-input` entitlement 麦克风会被拒，且 Qwen 引擎 dlopen 随包 ad-hoc 签名的 sherpa-onnx 库会被库校验拦下 |
 | 思考型模型 | 性能参数（思考强度）只经 `ModelParams.reasoning_effort` → 网关映射；上游不认时网关会自动去掉重试 |
 | 确定性失败不要重试 | 思考 token 吃满预算（`output_truncated`）不得回退重跑，否则耗时翻倍 |
 | 文件转写依赖 ffmpeg | 未在 PATH 时查 Homebrew 常见路径，或用 `ATT_FFMPEG_DIR` 指定 |
