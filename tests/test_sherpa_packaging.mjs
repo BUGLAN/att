@@ -62,5 +62,6 @@ assert.match(releaseWorkflow, /ATT_CPU: '1'/, '发布产物必须固定 CPU 变�
 assert.match(releaseWorkflow, /gh release edit[\s\S]*--notes-file/, '已有 Release 要用最终正文更新')
 assert.match(releaseWorkflow, /gh release create[\s\S]*--notes-file/, '新建 Release 要直接写入最终正文')
 assert.doesNotMatch(releaseWorkflow, /安装包正在构建，完成后会自动写入发布说明/, '不得留下占位正文')
+assert.doesNotMatch(releaseWorkflow, /^\s*## 安装/m, '版本说明只放注释标签的正文，不再拼接固定的安装说明')
 
 console.log('[sherpa-packaging] 全部断言通过')

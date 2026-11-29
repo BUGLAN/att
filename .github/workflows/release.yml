@@ -19,8 +19,8 @@
 # 补发时用 workflow_dispatch 指定已有标签，同名附件会被覆盖）；
 # 已安装的应用从 releases/latest/download/latest.json 读取新版本。缺少私钥时打包直接失败，不会发出没签名的版本。
 #
-# Release 标题只写版本号（如 v2.3.0）；版本说明取自注释标签的正文（标题行写版本号，正文按「新增 / 修改 / 修复」分节），
-# 后面接固定的安装说明。轻量标签或只有标题行时只有安装说明。
+# Release 标题只写版本号（如 v2.3.0）；版本说明只取注释标签的正文（标题行写版本号，正文按「新增 / 修改 / 修复」分节），
+# 不再拼接固定的安装说明（安装方式见 README「下载安装」）。轻量标签或只有标题行时正文为空。
 
 name: Release
 
@@ -120,21 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           notes="$(git tag -l --format='%(contents:body)' "$RELEASE_TAG")"
-          {
-            if [ -n "$notes" ]; then
-              printf '%s\n\n' "$notes"
-            fi
-            cat <<'EOF'
-          ## 安装
-          - **macOS（Apple Silicon）**：下载 `.dmg`。安装包未签名，首次打开若提示「无法验证开发者」，到「系统设置 → 隐私与安全性」点「仍要打开」。
-            全局快捷键与自动粘贴需要在「隐私与安全性」里给本应用「输入监控」和「辅助功能」权限。
-          - **Windows（x64）**：下载 `.exe`（推荐）或 `.msi`。安装包未签名，SmartScreen 提示时选「更多信息 → 仍要运行」。
-
-          已安装的版本支持应用内更新时（「设置 → 关于」检查更新后出现「重启并更新」），直接在应用里更新即可，无需下载安装包。
-
-          本地识别模型不随包，按设置页「识别引擎」的提示下载。
-          EOF
-          } > "$RUNNER_TEMP/release-body.md"
+          printf '%s\n' "$notes" > "$RUNNER_TEMP/release-body.md"
 
       - name: 创建或更新 Release
         env:
@@ -267,17 +253,9 @@ jobs:
           # productName 是中文，GitHub 会把附件名里的非 ASCII 字符删掉：附件统一用拼音名
           # （[ext] 认得 .app.tar.gz / .exe.sig 这类复合扩展名，更新包与签名同名配对）
           releaseAssetNamePattern: Luomo_[version]_[arch][setup][ext]
+          # 已有 Release 的正文会被这里覆盖：与「创建 Release」写入的一致，只放注释标签的正文
           releaseBody: |
             ${{ steps.notes.outputs.body }}
-
-            ## 安装
-            - **macOS（Apple Silicon）**：下载 `.dmg`。安装包使用自签名证书、未经 Apple 公证，首次打开若提示「无法验证开发者」，到「系统设置 → 隐私与安全性」点「仍要打开」。
-              全局快捷键与自动粘贴需要在「隐私与安全性」里给本应用「输入监控」和「辅助功能」权限；授权后升级新版本无需重新授权。
-            - **Windows（x64）**：下载 `.exe`（推荐）或 `.msi`。安装包未签名，SmartScreen 提示时选「更多信息 → 仍要运行」。
-
-            已安装的版本支持应用内更新时（「设置 → 关于」检查更新后出现「重启并更新」），直接在应用里更新即可，无需下载安装包。
-
-            本地识别模型不随包，按设置页「识别引擎」的提示下载。
           # 应用内更新清单：Windows 的通用条目指向 NSIS 安装包（MSI 安装的用户按 windows-x86_64-msi 条目走 MSI）
           uploadUpdaterJson: true
           updaterJsonPreferNsis: true
