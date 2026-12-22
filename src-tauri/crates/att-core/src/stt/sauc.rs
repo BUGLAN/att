@@ -97,6 +97,13 @@ pub enum ErrorKind {
     Input,
 }
 
+impl ErrorKind {
+    /// 重连就可能好的错误（断网、服务端抖动）；鉴权、额度、参数、输入类错误再试也一样。
+    pub fn is_transient(self) -> bool {
+        matches!(self, ErrorKind::Network | ErrorKind::Server)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ErrorInfo {
     pub kind: ErrorKind,

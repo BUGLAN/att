@@ -42,6 +42,12 @@
 //!
 //! 预热槽只在 Actor 里推进。微信输入法没有预热：每次流式录音都由输入法内的常驻编码器新建一条 voice_id。
 //!
+//! 说到一半断线（见 [`StreamRun`]）：录音不停，后台重连并把没定稿的音频补发过去，松开时照常收尾。
+//! 服务端正常结束会话（长时间没说话）时已出的字算定稿，从断点另开一场接着识别。只有重连也没用的错误
+//! （鉴权、额度、参数）和一开始就连不上才停止录音、当场报错。微信输入法不重连，仍是出错即停。
+//!
+//! 收尾中又按下录音键（见 [`EarlierPart`]）：当成同一段话接着录，识别完按先后拼成一条记录、一次输出。
+//!
 //! 三防御语义在这里天然成立：
 //! - 不丢开头：采集先于建连启动，建连期间的样本缓存在会话任务里，就绪后统一冲刷；
 //! - 不丢尾：停止 = 停采集并等采集线程把环里尾部样本全部交付，之后才发末包；
@@ -447,6 +453,123 @@ struct Active {
     focus_target: Option<FocusTarget>,
     /// 本地引擎录音会话持有的模型使用闸门，防止录音途中模型被删除。
     _model_gate: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    /// 前面还在识别的几截（收尾中又按下录音键，见 [`EarlierPart`]），按先后排
+    earlier: Vec<EarlierPart>,
+    /// 本截已识别完、在等前面几截：凑齐后一起收尾
+    outcome: Option<SessionOutcome>,
+    live_text: Arc<LiveText>,
+}
+
+/// 收尾中又按下录音键时，前面那一截：仍在后台识别，和接着录的这截按先后拼成一段再落库、输出。
+///
+/// 收尾只有零点几秒，这时又按下多半是同一句话没说完（修饰键被系统误报抬起、手滑松了一下）。
+/// 忽略这次按下会让用户按着键说的话全部白说；另开一段则会把前一段的输出转入后台、进不了输入框。
+struct EarlierPart {
+    id: u64,
+    outcome: Option<SessionOutcome>,
+    /// 这一截的文字：先是松开时屏上的识别稿，识别完换成定稿
+    text: String,
+    cancel: Option<oneshot::Sender<()>>,
+    timed_out: bool,
+    captured_samples: Arc<Mutex<Vec<i16>>>,
+    _model_gate: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+/// 录音中实时显示的文字：接着录时，前面几截的文字垫在本截前面。
+#[derive(Default)]
+struct LiveText {
+    /// (前面几截, 本截)
+    parts: Mutex<(String, String)>,
+}
+
+impl LiveText {
+    fn after(before: String) -> Self {
+        Self { parts: Mutex::new((before, String::new())) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (String, String)> {
+        self.parts.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn set_before(&self, before: String) {
+        self.lock().0 = before;
+    }
+
+    /// 更新本截的文字，返回要显示的整段。
+    fn show(&self, current: &str) -> String {
+        let mut parts = self.lock();
+        parts.1 = current.to_string();
+        stt::join_text(&parts.0, &parts.1)
+    }
+
+    fn current(&self) -> String {
+        self.lock().1.clone()
+    }
+}
+
+/// 几截录音的结果按先后拼成一段；被取消的（误触、没说话）不计入。
+fn merge_outcomes(parts: impl IntoIterator<Item = SessionOutcome>) -> SessionOutcome {
+    let mut merged = SessionOutcome { samples: Vec::new(), text: String::new(), error: None, cancelled: false };
+    let mut errors: Vec<String> = Vec::new();
+    for part in parts.into_iter().filter(|part| !part.cancelled) {
+        merged.samples.extend(part.samples);
+        merged.text = stt::join_text(&merged.text, part.text.trim());
+        errors.extend(part.error.filter(|error| !errors.contains(error)));
+    }
+    merged.error = (!errors.is_empty()).then(|| errors.join("；"));
+    merged
+}
+
+/// 收尾中的会话能不能接着录。微信输入法同时只能有一场流式会话，前一截没完就开不了下一截。
+fn can_continue(active: &Active) -> bool {
+    active.voice_rewrite_selection.is_none() && !(active.mode == Mode::Streaming && active.asr.provider == "wetype_asr")
+}
+
+/// 收尾中的会话没有任何要保留的内容（已取消，或只是一次误触、没说话）：再按下等于全新的录音。
+fn continued_from_nothing(active: &Active) -> bool {
+    active.user_cancelled || (active.quiet_end.is_some() && active.earlier.is_empty())
+}
+
+/// 接着录时垫在前面的文字：前面几截 + 刚松开的这截屏上的识别稿。
+fn continued_text(active: &Active) -> String {
+    let before = earlier_text(&active.earlier);
+    if active.quiet_end.is_some() {
+        return before;
+    }
+    stt::join_text(&before, active.live_text.current().trim())
+}
+
+/// 收尾中的会话变成「前面几截」。已取消的整段都不要；误触、没说话的那截不用等它、也不计入。
+fn into_earlier_parts(mut active: Active) -> Vec<EarlierPart> {
+    if active.user_cancelled {
+        return Vec::new();
+    }
+    let mut parts = std::mem::take(&mut active.earlier);
+    if active.quiet_end.is_none() {
+        parts.push(EarlierPart {
+            id: active.id,
+            outcome: active.outcome.map(|outcome| settle_timeout(outcome, active.timed_out)),
+            text: active.live_text.current(),
+            cancel: active.cancel,
+            timed_out: active.timed_out,
+            captured_samples: active.captured_samples,
+            _model_gate: active._model_gate,
+        });
+    }
+    parts
+}
+
+fn earlier_text(earlier: &[EarlierPart]) -> String {
+    earlier.iter().fold(String::new(), |text, part| stt::join_text(&text, part.text.trim()))
+}
+
+/// 看门狗取消的不算用户取消：带回来的音频与文字照常保存，原因记为超时。
+fn settle_timeout(mut outcome: SessionOutcome, timed_out: bool) -> SessionOutcome {
+    if outcome.cancelled && timed_out {
+        outcome.cancelled = false;
+        outcome.error = Some("识别超时，未等到识别结果".to_string());
+    }
+    outcome
 }
 
 /// 识别引擎与语言：写进记录，换引擎重试、排查识别质量时对照。
@@ -469,8 +592,6 @@ enum RecordHotkeyStep {
     Stop,
     /// 按住键松开：进松开缓冲，到点收尾
     Release,
-    /// 收尾中按下：摇一下印章表示这下没生效
-    Nudge,
     Ignore,
 }
 
@@ -484,7 +605,7 @@ fn voice_rewrite_can_resume(phase: Phase, held: bool, is_voice_rewrite: bool, re
 
 /// 两种录音快捷键的分派：
 /// - 按住录音：按下开始、松开收尾；但点按开始的录音进行中按下它 = 结束（按任一录音键都能停）；
-/// - 点按录音：空闲 / 优化中按下开始，录音中（不论哪种方式开始）按下结束，收尾中按下摇印章；
+/// - 点按录音：录音中（不论哪种方式开始）按下结束，其余时候按下开始（收尾中是接着上一截录）；
 /// - 按住键的松开只收尾按住开始的会话，其余松开一律忽略。
 fn record_hotkey_step(action: HotkeyAction, key_phase: KeyPhase, phase: Phase, held: bool) -> RecordHotkeyStep {
     let recording = matches!(phase, Phase::Connecting | Phase::Recording);
@@ -493,9 +614,8 @@ fn record_hotkey_step(action: HotkeyAction, key_phase: KeyPhase, phase: Phase, h
         (HotkeyAction::Record, KeyPhase::Pressed) => RecordHotkeyStep::ResumeOrStart,
         (HotkeyAction::Record, KeyPhase::Released) if held => RecordHotkeyStep::Release,
         (HotkeyAction::RecordToggle, KeyPhase::Pressed) => match phase {
-            Phase::Idle | Phase::Optimizing => RecordHotkeyStep::Start { held: false },
+            Phase::Idle | Phase::Optimizing | Phase::Finalizing => RecordHotkeyStep::Start { held: false },
             Phase::Connecting | Phase::Recording => RecordHotkeyStep::Stop,
-            Phase::Finalizing => RecordHotkeyStep::Nudge,
         },
         _ => RecordHotkeyStep::Ignore,
     }
@@ -646,9 +766,7 @@ impl Actor {
                     }
                 }
                 Cmd::Done(id, outcome) => {
-                    if self.is_current(id) {
-                        self.finish(outcome).await;
-                    }
+                    self.on_part_done(id, outcome).await;
                     // 会话任务结束（含被取消的）说明刚用掉一条连接：马上备好下一条，不等巡检与退避
                     self.warm_retry_at = None;
                     self.maintain_warm();
@@ -737,6 +855,28 @@ impl Actor {
         slot.claim.send(reply_tx).ok()?;
         self.warm_failures = 0;
         Some(reply_rx)
+    }
+
+    /// 一截录音识别完。前面几截还没好就先存着，凑齐再一起收尾；用户已取消时不必等。
+    async fn on_part_done(&mut self, id: u64, outcome: SessionOutcome) {
+        let Some(active) = self.active.as_mut() else { return };
+        if active.id == id {
+            if !active.user_cancelled && active.earlier.iter().any(|part| part.outcome.is_none()) {
+                active.outcome = Some(outcome);
+                return;
+            }
+            return self.finish(outcome).await;
+        }
+        let Some(part) = active.earlier.iter_mut().find(|part| part.id == id) else { return };
+        let outcome = settle_timeout(outcome, part.timed_out);
+        part.text.clone_from(&outcome.text);
+        part.outcome = Some(outcome);
+        active.live_text.set_before(earlier_text(&active.earlier));
+        if active.earlier.iter().all(|part| part.outcome.is_some()) {
+            if let Some(own) = active.outcome.take() {
+                self.finish(own).await;
+            }
+        }
     }
 
     fn is_current(&self, id: u64) -> bool {
@@ -843,7 +983,6 @@ impl Actor {
             }
             RecordHotkeyStep::Stop => self.stop("正在完成转写"),
             RecordHotkeyStep::Release => self.release_after_grace(),
-            RecordHotkeyStep::Nudge => crate::floating::nudge(&self.app),
             RecordHotkeyStep::Ignore => {}
         }
     }
@@ -972,6 +1111,17 @@ impl Actor {
 
     fn fail_start(&mut self, message: String) {
         tracing::warn!("录音无法开始: {message}");
+        if let Some(active) = self.active.as_ref().filter(|_| self.phase == Phase::Finalizing) {
+            if !continued_from_nothing(active) {
+                // 收尾中想接着录却没录成：前一截照常收尾，悬浮窗回到「轉」
+                self.emit_state("finalizing", json!({ "message": message }));
+                return crate::floating::nudge(&self.app);
+            }
+            // 前一截是误触 / 已取消，没有要等的结果：按新录音启动失败报错
+            if active.muted_by_us {
+                tauri::async_runtime::spawn(restore_output());
+            }
+        }
         // 流式优化中尝试开始新录音时，只有新录音真正打开麦克风后才让它转入后台。
         // 前置检查或打开麦克风失败时，上一段优化仍应继续正常输出。
         let phase = start_failure_phase(self.optimizing.is_some());
@@ -1000,14 +1150,18 @@ impl Actor {
                 }
             }
         }
-        if self.phase != Phase::Idle {
-            // 收尾中的按下与重复按下一律吞掉（与旧版语义一致）。
-            // 收尾中的按下多半是想开始下一段：摇一下印章表示这下没生效；录音中的是按住热键的自动重复，不提示
-            if self.phase == Phase::Finalizing {
-                tracing::info!("收尾中按下录音键，忽略");
-                crate::floating::nudge(&self.app);
+        match self.phase {
+            Phase::Idle => {}
+            // 收尾中按下：接着上一截录（见 EarlierPart）。接不了时摇一下印章，表示这下没生效
+            Phase::Finalizing => {
+                if voice_rewrite_selection.is_some() || !self.active.as_ref().is_some_and(can_continue) {
+                    tracing::info!("收尾中按下录音键，当前会话不能接着录，忽略");
+                    return crate::floating::nudge(&self.app);
+                }
+                tracing::info!("收尾中按下录音键，接着录");
             }
-            return;
+            // 按住热键的自动重复
+            _ => return,
         }
         let settings = self.core.settings();
         let voice_rewrite = voice_rewrite_selection.is_some();
@@ -1085,11 +1239,16 @@ impl Actor {
             }
         });
         let device = settings.audio_input_device.clone();
+        let continued = self.active.as_ref().filter(|active| !continued_from_nothing(active));
+        let before = continued.map(continued_text).unwrap_or_default();
         // 按下即亮「聽」：打开麦克风可能要几百毫秒（蓝牙耳机切换通话模式更久），别让用户干等没有反馈。
         // 打不开时 fail_start 推「敗」接上；之后的 connecting / recording 映射成同一状态，胶囊不会重播
         crate::floating::update(
             &self.app,
-            json!({ "phase": "recording", "mode": mode.as_str(), "text": "", "duration": 0 }),
+            json!({
+                "phase": "recording", "mode": mode.as_str(), "text": before, "duration": 0,
+                "continued": continued.is_some(),
+            }),
             true,
         );
         let opened = tokio::task::spawn_blocking(move || att_audio::start_capture(device, on_chunk)).await;
@@ -1107,6 +1266,16 @@ impl Actor {
             self.set_phase(Phase::Idle);
         }
 
+        // 收尾中接着录：前一截留在后台识别；输出目标与静音状态沿用它的
+        let previous = self.active.take();
+        let muted_by_us = previous.as_ref().is_some_and(|active| active.muted_by_us);
+        let focus_target = match &previous {
+            Some(active) if !continued_from_nothing(active) => active.focus_target,
+            _ => focus_target,
+        };
+        let earlier = previous.map(into_earlier_parts).unwrap_or_default();
+        let live_text = Arc::new(LiveText::after(earlier_text(&earlier)));
+
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let live = Arc::new(AtomicBool::new(true));
         self.active = Some(Active {
@@ -1114,7 +1283,7 @@ impl Actor {
             mode,
             capture: Some(capture),
             cancel: Some(cancel_tx),
-            muted_by_us: false,
+            muted_by_us,
             heard: heard.clone(),
             live: live.clone(),
             quiet_end: None,
@@ -1131,6 +1300,9 @@ impl Actor {
             captured_samples: captured,
             focus_target,
             _model_gate: model_gate,
+            earlier,
+            outcome: None,
+            live_text: live_text.clone(),
         });
 
         let tx = self.tx.clone();
@@ -1139,10 +1311,14 @@ impl Actor {
                 self.set_phase(Phase::Connecting);
                 let message = streaming_message(engine.provider(), true);
                 self.emit_state("connecting", json!({ "message": message }));
+                if !before.is_empty() {
+                    // 主窗口在 connecting 时会清空实时文字：把前一截的补回去
+                    let _ = self.app.emit("recording:partial", json!({ "text": before }));
+                }
                 let app = self.app.clone();
                 let config = streaming_config.expect("流式模式已校验为支持的引擎");
                 tauri::async_runtime::spawn(streaming_task(
-                    id, config, language, warm, audio_rx, cancel_rx, heard, live, app, tx,
+                    id, config, language, warm, audio_rx, cancel_rx, heard, live, live_text, app, tx,
                 ));
             }
             Mode::Batch => {
@@ -1164,13 +1340,13 @@ impl Actor {
                     active.multi_drain_policy = Some(policy);
                 }
                 tauri::async_runtime::spawn(multi_task(
-                    id, engine, language, audio_rx, cancel_rx, segmenter, live, app, tx, policy, budget_tx,
+                    id, engine, language, audio_rx, cancel_rx, segmenter, live, live_text, app, tx, policy, budget_tx,
                 ));
             }
         }
 
         // 静音放在建连之后（osascript 两次调用约 300ms，不能挡在建连前面）
-        if settings.pause_audio_on_recording {
+        if settings.pause_audio_on_recording && !muted_by_us {
             let muted = mute_output().await;
             if let Some(active) = self.active.as_mut().filter(|a| a.id == id) {
                 active.muted_by_us = muted;
@@ -1209,8 +1385,13 @@ impl Actor {
                 let _ = cancel.send(());
             }
             let id = active.id;
-            // 不进「轉」：悬浮窗当场收起，不必等会话任务关掉连接回来
-            crate::floating::hide(&self.app);
+            if active.earlier.is_empty() {
+                // 不进「轉」：悬浮窗当场收起，不必等会话任务关掉连接回来
+                crate::floating::hide(&self.app);
+            } else {
+                // 前面几截有内容，照常收尾输出
+                self.emit_state("finalizing", json!({ "message": message }));
+            }
             self.arm_watchdog(id, None);
             return;
         }
@@ -1280,7 +1461,26 @@ impl Actor {
     /// 看门狗到点仍在收尾：先取消会话任务（它会带着已收到的音频与文字回来）；
     /// 宽限后仍无回应，就不再等它，直接按超时收尾。
     async fn on_finalize_timeout(&mut self, id: u64, hard: bool) {
-        if !self.is_current(id) || self.phase != Phase::Finalizing {
+        let earlier = self.active.as_mut().and_then(|active| active.earlier.iter_mut().find(|part| part.id == id));
+        if let Some(part) = earlier {
+            if part.outcome.is_some() {
+                return;
+            }
+            tracing::warn!("录音收尾超时（会话 {id}，后面还接着一截）");
+            part.timed_out = true;
+            if let Some(cancel) = part.cancel.take() {
+                let _ = cancel.send(());
+            }
+            if hard {
+                let samples = snapshot_captured_samples(&part.captured_samples);
+                let text = part.text.clone();
+                self.on_part_done(id, SessionOutcome { samples, text, error: None, cancelled: true }).await;
+            }
+            return;
+        }
+        // 本截已识别完、在等前面几截：由前面那截自己的看门狗兜底
+        let waiting = self.active.as_ref().is_some_and(|active| active.outcome.is_some());
+        if !self.is_current(id) || self.phase != Phase::Finalizing || waiting {
             return;
         }
         tracing::warn!("录音收尾超时（会话 {id}，{}）", if hard { "会话任务无回应，强制结束" } else { "取消会话任务" });
@@ -1293,7 +1493,7 @@ impl Actor {
             return;
         }
         let samples = snapshot_captured_samples(&active.captured_samples);
-        self.finish(SessionOutcome { samples, text: String::new(), error: None, cancelled: true }).await;
+        self.on_part_done(id, SessionOutcome { samples, text: String::new(), error: None, cancelled: true }).await;
     }
 
     fn cancel(&mut self) {
@@ -1313,13 +1513,17 @@ impl Actor {
         active.user_cancelled = true;
         // 收尾看门狗可能已按「超时」标过（软取消后还在等宽限）：用户随后点了 ✕，就按取消丢弃，不再存超时记录
         active.timed_out = false;
-        if let Some(cancel) = active.cancel.take() {
+        for cancel in active.earlier.iter_mut().filter_map(|part| part.cancel.take()).chain(active.cancel.take()) {
             let _ = cancel.send(());
         }
         if let Some(capture) = active.capture.take() {
             std::thread::spawn(move || capture.stop());
         }
         let id = active.id;
+        if let Some(own) = active.outcome.take() {
+            // 本截早就识别完、只是在等前面几截：不会再有回报，自己补一个
+            let _ = self.tx.send(Cmd::Done(id, SessionOutcome { cancelled: true, ..own }));
+        }
         self.set_phase(Phase::Finalizing);
         // 点了 ✕ 当场收起；会话任务回来后照常发 cancelled（主窗口据此复位）
         crate::floating::hide(&self.app);
@@ -1343,19 +1547,19 @@ impl Actor {
         self.set_phase(Phase::Idle);
         // 让 emit_state 仍能带上本次模式
         let mode = active.mode;
-        let (quiet_end, timed_out) = (active.quiet_end, active.timed_out);
+        let (mut quiet_end, timed_out) = (active.quiet_end, active.timed_out);
+        let earlier = std::mem::take(&mut active.earlier);
+        outcome = settle_timeout(outcome, timed_out);
+        if !earlier.is_empty() && !active.user_cancelled {
+            outcome = merge_outcomes(earlier.into_iter().filter_map(|part| part.outcome).chain([outcome]));
+            quiet_end = None;
+        }
         let voice_rewrite_selection = active.voice_rewrite_selection.take();
         let processing_time = processing_seconds(active.stopped_at, Instant::now());
         let asr = active.asr.clone();
         let focus_target = active.focus_target;
         self.active = Some(Active { capture: None, cancel: None, ..active });
         let duration = outcome.samples.len() as f64 / SAMPLE_RATE;
-        if outcome.cancelled && timed_out {
-            // 看门狗取消的不算用户取消：带回来的音频与文字照常保存，原因记为超时
-            outcome.cancelled = false;
-            outcome.error = Some("识别超时，未等到识别结果".to_string());
-        }
-
         if let (true, Some(reason)) = (outcome.cancelled, quiet_end) {
             // 松开时是误触或整场没说话：不进转写、不建记录，悬浮窗直接收起
             let message = quiet_end_message(reason, voice_rewrite_selection.is_some());
@@ -1962,7 +2166,8 @@ fn finalize_budget_for_provider(
         Mode::Streaming if provider == "wetype_asr" => {
             batch_timeout.max(Duration::from_secs(30)) + Duration::from_secs(2)
         }
-        Mode::Streaming => doubao,
+        // 松开后还可能换一条连接、把整段音频补识别一遍（见 [`StreamRun`]）
+        Mode::Streaming => RECONNECT_AFTER_RELEASE + doubao + recorded / 2,
         // 正常情况下多段走 `arm_multi_watchdog` 的动态预算；这里只兜内部状态异常时仍保证能收尾。
         Mode::Multi => MULTI_DRAIN_DEFAULT_FALLBACK,
         Mode::Batch => match plan {
@@ -2081,6 +2286,19 @@ impl OutputMute {
 /// 直接新建，两段加起来不至于超出收尾看门狗给建连留的预算太多。
 const WARM_CONNECT_WAIT: Duration = Duration::from_secs(3);
 
+/// 断线后第一次重连前等多久；之后每次翻倍，封顶 [`RECONNECT_DELAY_MAX`]。
+const RECONNECT_DELAY: Duration = Duration::from_millis(300);
+const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(5);
+/// 从没连上过时最多连这么多次：一开始就断网要尽快告诉用户，别让人对着没用的录音说半天。
+const FIRST_CONNECT_ATTEMPTS: u32 = 3;
+/// 松开之后还允许重连多久（断网时别让用户干等在「轉」）；到点按已有文字收尾，音频照常保存。
+const RECONNECT_AFTER_RELEASE: Duration = Duration::from_secs(10);
+
+/// 第 `failures` 次连续失败后隔多久再连。
+fn reconnect_delay(failures: u32) -> Duration {
+    (RECONNECT_DELAY * 2u32.pow(failures.saturating_sub(1).min(8))).min(RECONNECT_DELAY_MAX)
+}
+
 #[derive(Clone, Debug)]
 enum StreamingConfig {
     Doubao(doubao::DoubaoConfig),
@@ -2147,6 +2365,41 @@ struct StreamingPartial {
 
 type StreamingCallback = Arc<dyn Fn(StreamingPartial) + Send + Sync>;
 
+/// 流式识别出错：文案，以及重连是否可能好。
+#[derive(Debug, Clone)]
+struct StreamError {
+    message: String,
+    transient: bool,
+}
+
+impl From<doubao::SttError> for StreamError {
+    fn from(error: doubao::SttError) -> Self {
+        Self { message: error.to_string(), transient: error.info.kind.is_transient() }
+    }
+}
+
+impl From<stt::doubao_ime::DoubaoImeError> for StreamError {
+    fn from(error: stt::doubao_ime::DoubaoImeError) -> Self {
+        Self { message: error.message, transient: error.kind.is_transient() }
+    }
+}
+
+/// 微信输入法：输入法进程里同时只能有一场流式会话，出错不重连。
+#[cfg(windows)]
+impl From<String> for StreamError {
+    fn from(message: String) -> Self {
+        Self { message, transient: false }
+    }
+}
+
+/// 一条流式连接的收尾结果。
+struct StreamingFinish {
+    text: String,
+    warning: Option<String>,
+    /// 末尾的音频多半没被识别（见 [`doubao::FinishOutcome::tail_lost`]）
+    tail_lost: bool,
+}
+
 enum StreamingSession {
     Doubao(doubao::DoubaoSession),
     DoubaoIme(stt::doubao_ime::DoubaoImeSession),
@@ -2174,25 +2427,35 @@ impl StreamingSession {
         }
     }
 
-    async fn push(&mut self, samples: &[i16]) -> Result<(), String> {
+    /// 服务端主动结束了会话（不是断线）：已推音频的结果都给齐了，后面的音频要另开一场。
+    fn ended_by_server(&self) -> bool {
         match self {
-            StreamingSession::Doubao(session) => session.push(samples).await.map_err(|error| error.to_string()),
-            StreamingSession::DoubaoIme(session) => session.push(samples).await,
+            StreamingSession::Doubao(session) => session.ended_by_server(),
+            StreamingSession::DoubaoIme(session) => session.ended_by_server(),
             #[cfg(windows)]
-            StreamingSession::WeType(session) => session.push(samples).await,
+            StreamingSession::WeType(_) => false,
         }
     }
 
-    async fn finish(self, timeout: Duration, quiet: Option<Duration>) -> Result<(String, Option<String>), String> {
+    async fn push(&mut self, samples: &[i16]) -> Result<(), StreamError> {
         match self {
-            StreamingSession::Doubao(session) => session
-                .finish(timeout, quiet)
-                .await
-                .map(|outcome| (outcome.text, outcome.warning))
-                .map_err(|error| error.to_string()),
-            StreamingSession::DoubaoIme(session) => session.finish(timeout).await.map(|text| (text, None)),
+            StreamingSession::Doubao(session) => Ok(session.push(samples).await?),
+            StreamingSession::DoubaoIme(session) => Ok(session.push(samples).await?),
             #[cfg(windows)]
-            StreamingSession::WeType(session) => session.finish(timeout).await.map(|text| (text, None)),
+            StreamingSession::WeType(session) => Ok(session.push(samples).await?),
+        }
+    }
+
+    async fn finish(self, timeout: Duration, quiet: Option<Duration>) -> Result<StreamingFinish, StreamError> {
+        let finished = |text| StreamingFinish { text, warning: None, tail_lost: false };
+        match self {
+            StreamingSession::Doubao(session) => {
+                let outcome = session.finish(timeout, quiet).await?;
+                Ok(StreamingFinish { text: outcome.text, warning: outcome.warning, tail_lost: outcome.tail_lost })
+            }
+            StreamingSession::DoubaoIme(session) => Ok(finished(session.finish(timeout).await?)),
+            #[cfg(windows)]
+            StreamingSession::WeType(session) => Ok(finished(session.finish(timeout).await?)),
         }
     }
 
@@ -2207,7 +2470,7 @@ impl StreamingSession {
 }
 
 /// 建连结果：会话 + 是否复用了预热连接。
-type ConnectFuture = Pin<Box<dyn Future<Output = (Result<StreamingSession, String>, bool)> + Send>>;
+type ConnectFuture = Pin<Box<dyn Future<Output = (Result<StreamingSession, StreamError>, bool)> + Send>>;
 
 /// 新建一条流式连接。
 fn connect_fresh(config: &StreamingConfig, language: &str, on_partial: StreamingCallback) -> ConnectFuture {
@@ -2223,7 +2486,7 @@ fn connect_fresh(config: &StreamingConfig, language: &str, on_partial: Streaming
                 doubao::DoubaoSession::connect(&config, &language, "", Some(adapter))
                     .await
                     .map(StreamingSession::Doubao)
-                    .map_err(|error| error.to_string())
+                    .map_err(StreamError::from)
             }
             StreamingConfig::DoubaoIme(config) => {
                 let callback = on_partial.clone();
@@ -2233,6 +2496,7 @@ fn connect_fresh(config: &StreamingConfig, language: &str, on_partial: Streaming
                 stt::doubao_ime::DoubaoImeSession::connect(&config, &language, Some(adapter))
                     .await
                     .map(StreamingSession::DoubaoIme)
+                    .map_err(StreamError::from)
             }
             #[cfg(windows)]
             StreamingConfig::WeType(config) => {
@@ -2243,6 +2507,7 @@ fn connect_fresh(config: &StreamingConfig, language: &str, on_partial: Streaming
                 stt::wetype::WetypeSession::connect(&config, &language, Some(adapter))
                     .await
                     .map(StreamingSession::WeType)
+                    .map_err(StreamError::from)
             }
         };
         (result, false)
@@ -2329,6 +2594,7 @@ async fn streaming_task(
     cancel_rx: oneshot::Receiver<()>,
     heard: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
+    live_text: Arc<LiveText>,
     app: AppHandle,
     tx: mpsc::UnboundedSender<Cmd>,
 ) {
@@ -2338,6 +2604,7 @@ async fn streaming_task(
         if !text.trim().is_empty() {
             heard.store(true, Ordering::Relaxed);
         }
+        let text = live_text.show(&text);
         if live.load(Ordering::SeqCst) {
             // pending：末尾还没确认的字数，悬浮窗把这截显示成淡白色。
             // live 只挡已结束的旧会话；与松开并发的那一刻由 update_partial 在锁内按「仍是聽」再判一次
@@ -2351,10 +2618,201 @@ async fn streaming_task(
     streaming_session(id, config, language, warm, audio_rx, cancel_rx, on_text, tx).await;
 }
 
+/// 出字进度：识别回调与会话任务共用。
+#[derive(Default)]
+struct StreamProgress {
+    /// 已经定稿的前文：服务端正常结束过的会话给出的文字
+    settled: String,
+    /// 界面上正显示的整场文字；断线时靠它保住已出的字
+    shown: String,
+    /// 重连后要从头补识别：字数追上这里之前不刷新界面，免得已出的字缩回去重长一遍
+    floor: usize,
+    /// 上次出错以来又出过字：重连是有效的，失败次数重新算
+    advanced: bool,
+}
+
+impl StreamProgress {
+    /// 当前连接的一条中间结果；返回要显示的整场文字，还没追上原来的进度时返回 `None`。
+    fn accept(&mut self, text: &str) -> Option<String> {
+        let full = stt::join_text(&self.settled, text);
+        if full.chars().count() < self.floor {
+            return None;
+        }
+        self.floor = 0;
+        self.advanced |= !text.trim().is_empty();
+        self.shown.clone_from(&full);
+        Some(full)
+    }
+}
+
+/// 一场流式录音的识别过程：全部已录音频 + 当前这条连接。连接断了就换一条，把没定稿的音频补发过去。
+struct StreamRun {
+    config: StreamingConfig,
+    language: String,
+    on_partial: StreamingCallback,
+    progress: Arc<Mutex<StreamProgress>>,
+    all: Vec<i16>,
+    /// 当前连接从哪个采样开始识别（之前的都已定稿）
+    offset: usize,
+    /// 已交给当前连接的采样位置
+    pushed: usize,
+    connect: Option<ConnectFuture>,
+    session: Option<StreamingSession>,
+    /// 断线后到这时再连
+    retry_at: Option<Instant>,
+    /// 当前连接是复用的预热连接（出字前出错时立即改为新建，不算断线）
+    reused: bool,
+    /// 复用预热连接后等服务端回执的截止时刻；等到之前即使音频已停也不收尾（死连接上收尾只会白等到超时）
+    ack_deadline: Option<Instant>,
+    /// 当前连接是断线后重建的：补发的音频比实时多，收尾要多等
+    resent: bool,
+    /// 连续几次没有进展的失败
+    failures: u32,
+    connected_once: bool,
+    released: Option<Instant>,
+    /// 接不下去的原因；此后只收音、不再识别
+    failure: Option<StreamError>,
+}
+
+impl StreamRun {
+    fn progress(&self) -> std::sync::MutexGuard<'_, StreamProgress> {
+        self.progress.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn shown(&self) -> String {
+        self.progress().shown.clone()
+    }
+
+    /// 把还没交出去的音频推给当前连接。
+    async fn push_rest(&mut self) -> Result<(), StreamError> {
+        let Some(session) = self.session.as_mut() else { return Ok(()) };
+        // 一秒一秒地推并记下推到哪了：中途断开时据此知道服务端听到了哪里
+        for chunk in self.all[self.pushed..].chunks(SAMPLE_RATE as usize) {
+            session.push(chunk).await?;
+            self.pushed += chunk.len();
+        }
+        Ok(())
+    }
+
+    /// 新建一条连接，从最近的定稿处重新识别。
+    fn reconnect(&mut self) {
+        self.retry_at = None;
+        self.ack_deadline = None;
+        self.reused = false;
+        self.resent = true;
+        self.pushed = self.offset;
+        {
+            let mut progress = self.progress();
+            progress.floor = progress.shown.chars().count();
+        }
+        tracing::info!("流式识别改用新连接，补发 {} 采样", self.all.len() - self.offset);
+        self.connect = Some(connect_stream(&self.config, &self.language, self.on_partial.clone(), None));
+    }
+
+    /// 还允许重连吗：录音中一直可以（从没连上过的除外），松开后只给一小段时间。
+    fn may_reconnect(&self) -> bool {
+        match self.released {
+            Some(at) => at.elapsed() < RECONNECT_AFTER_RELEASE,
+            None => self.connected_once || self.failures < FIRST_CONNECT_ATTEMPTS,
+        }
+    }
+
+    /// 出错后隔一会儿再连；不能再连时记下失败原因。
+    fn retry_later(&mut self, error: StreamError) {
+        if std::mem::take(&mut self.progress().advanced) {
+            self.failures = 0;
+        }
+        self.failures += 1;
+        if !error.transient || !self.may_reconnect() {
+            self.failure = Some(error);
+            return;
+        }
+        let delay = reconnect_delay(self.failures);
+        tracing::warn!("流式识别中断（{}），录音继续，{delay:?} 后重连", error.message);
+        self.retry_at = Some(Instant::now() + delay);
+    }
+
+    /// 当前连接不能用了：决定从哪里、什么时候接着识别。
+    fn interrupted(&mut self, error: StreamError) {
+        self.connect = None;
+        self.ack_deadline = None;
+        let mut ended = false;
+        let mut text = String::new();
+        if let Some(session) = self.session.take() {
+            ended = session.ended_by_server();
+            text = session.current_text();
+            // 死连接上发关闭帧可能卡住，别挡着重连
+            tokio::spawn(session.cancel());
+        }
+        if self.reused && text.trim().is_empty() {
+            tracing::info!("预热连接推流失败（{}），改为新建", error.message);
+            return self.reconnect();
+        }
+        // 服务端正常结束：听到的都给了结果，从断点接着识别。会话里可能还压着不足一帧没发出去，往回退一帧
+        let heard_to = self.pushed.saturating_sub(stt::sauc::STREAM_CHUNK_SAMPLES);
+        if ended && heard_to > self.offset && (!text.trim().is_empty() || !has_voice(&self.all[self.offset..heard_to]))
+        {
+            tracing::info!("服务端结束了本场识别，从 {:.1}s 处另开一场", heard_to as f64 / SAMPLE_RATE);
+            {
+                let mut progress = self.progress();
+                progress.settled = stt::join_text(&progress.settled, &text);
+                progress.shown = progress.settled.clone();
+            }
+            self.offset = heard_to;
+            self.failures = 0;
+            return self.reconnect();
+        }
+        self.retry_later(error);
+    }
+
+    /// 之前的都已定稿，剩下的音频里又没人说话：不必再识别。
+    fn nothing_left(&self) -> bool {
+        self.offset > 0 && !has_voice(&self.all[self.offset..]) && {
+            let progress = self.progress();
+            progress.shown == progress.settled
+        }
+    }
+
+    /// 收音结束后发末包收尾，返回整场文字与降级原因；末尾没识别到、已安排重连时返回 `None`。
+    async fn finish(&mut self) -> Option<(String, Option<String>)> {
+        let session = self.session.take()?;
+        if session.ended_by_server() {
+            self.session = Some(session);
+            self.interrupted(StreamError { message: "识别服务提前结束了会话".into(), transient: true });
+            return None;
+        }
+        let backlog = if self.resent { (self.all.len() - self.offset) as f64 / SAMPLE_RATE / 2.0 } else { 0.0 };
+        let timeout = self.config.finish_timeout() + Duration::from_secs_f64(backlog);
+        // 补发的音频服务端要追一阵，中间可能停顿：只认末包，不按「静默多久」判定收完
+        let quiet = (!self.resent).then_some(doubao::FINISH_QUIET);
+        match session.finish(timeout, quiet).await {
+            Ok(done) if done.tail_lost && self.may_reconnect() => {
+                self.retry_later(StreamError { message: "收尾时连接没有回应".into(), transient: true });
+                None
+            }
+            Ok(done) => {
+                let text = stt::join_text(&self.progress().settled, &done.text);
+                let shown = self.shown();
+                // 补识别没做完时，之前已经出过的字更全
+                let keep_shown = done.warning.is_some() && text.chars().count() < shown.chars().count();
+                Some((if keep_shown { shown } else { text }, done.warning))
+            }
+            Err(error) => {
+                self.retry_later(error);
+                None
+            }
+        }
+    }
+}
+
+fn has_voice(samples: &[i16]) -> bool {
+    !samples.is_empty() && missing_voice(samples).is_none()
+}
+
 /// 流式会话：建连与采集并行，建连期间样本先缓存，就绪后冲刷；音频通道关闭即发末包收尾。
 ///
 /// 有预热连接时先试它；复用的连接在出字前推流失败、或发出识别请求后迟迟没有回执（死连接）
-/// 就改为新建、把已收的音频重发一遍，用户无感。
+/// 就改为新建、把已收的音频重发一遍，用户无感。说到一半断线同样换连接补发，见 [`StreamRun`]。
 #[allow(clippy::too_many_arguments)]
 async fn streaming_session(
     id: u64,
@@ -2369,88 +2827,103 @@ async fn streaming_session(
     let started = Instant::now();
     // 出字耗时埋点（距会话开始 ≈ 按下）：建连就绪 / 首字 / 松开后收尾，会话结束打一行汇总
     let mut ready_at: Option<Duration> = None;
+    let mut reused_any = false;
     let first_text_at: Arc<OnceLock<Duration>> = Arc::new(OnceLock::new());
     let first_text_mark = first_text_at.clone();
+    let progress = Arc::new(Mutex::new(StreamProgress::default()));
+    let progress_sink = progress.clone();
     let on_partial: StreamingCallback = Arc::new(move |partial: StreamingPartial| {
         if !partial.text.trim().is_empty() {
             let _ = first_text_mark.set(started.elapsed());
         }
-        on_text(partial);
+        let full = progress_sink.lock().unwrap_or_else(|error| error.into_inner()).accept(&partial.text);
+        if let Some(text) = full {
+            on_text(StreamingPartial { text, pending_chars: partial.pending_chars });
+        }
     });
-    let mut connect = connect_stream(&config, &language, on_partial.clone(), warm);
-    // 当前会话是否复用的预热连接（出字前出错时据此改为新建）
-    let mut reused = false;
-    let mut reused_any = false;
+    let connect = connect_stream(&config, &language, on_partial.clone(), warm);
+    let mut run = StreamRun {
+        config,
+        language,
+        on_partial,
+        progress,
+        all: Vec::new(),
+        offset: 0,
+        pushed: 0,
+        connect: Some(connect),
+        session: None,
+        retry_at: None,
+        reused: false,
+        ack_deadline: None,
+        resent: false,
+        failures: 0,
+        connected_once: false,
+        released: None,
+        failure: None,
+    };
+    let mut failure_reported = false;
 
-    let mut session: Option<StreamingSession> = None;
-    let mut connect_done = false;
-    let mut audio_open = true;
-    let mut pending: Vec<i16> = Vec::new();
-    let mut all: Vec<i16> = Vec::new();
-    let mut failure: Option<String> = None;
-    // 复用预热连接后等服务端回执的截止时刻；等到之前即使音频已停也不收尾（死连接上收尾只会白等到超时）
-    let mut ack_deadline: Option<Instant> = None;
-
-    while audio_open || !connect_done || ack_deadline.is_some() {
-        if let Some(deadline) = ack_deadline {
-            if failure.is_some() || session.as_ref().is_none_or(StreamingSession::acked) {
-                ack_deadline = None;
+    let finished = loop {
+        if let Some(deadline) = run.ack_deadline {
+            if run.session.as_ref().is_none_or(StreamingSession::acked) {
+                run.ack_deadline = None;
             } else if Instant::now() >= deadline {
-                tracing::info!(
-                    "预热连接 {WARM_ACK_TIMEOUT:?} 内没有回执，按死连接处理：改为新建并重发 {} 采样",
-                    all.len()
-                );
-                if let Some(stale) = session.take() {
+                tracing::info!("预热连接 {WARM_ACK_TIMEOUT:?} 内没有回执，按死连接处理");
+                if let Some(stale) = run.session.take() {
                     // 死连接上发关闭帧可能卡住，别挡着新建
                     tokio::spawn(stale.cancel());
                 }
-                pending = all.clone();
-                connect = connect_stream(&config, &language, on_partial.clone(), None);
-                connect_done = false;
-                reused = false;
-                ack_deadline = None;
-            }
-            if !(audio_open || !connect_done || ack_deadline.is_some()) {
-                break;
+                run.reconnect();
             }
         }
+        if let Some(error) = &run.failure {
+            if run.released.is_some() {
+                break Some((run.shown(), Some(error.message.clone())));
+            }
+            if !std::mem::replace(&mut failure_reported, true) {
+                let _ = tx.send(Cmd::Failed(id));
+            }
+        } else if run.released.is_some() && run.ack_deadline.is_none() {
+            if (run.all.len() as f64 / SAMPLE_RATE) < MIN_DURATION_SECONDS {
+                break Some((String::new(), None));
+            }
+            if run.nothing_left() {
+                break Some((run.shown(), None));
+            }
+            if run.session.is_some() {
+                // 等末包期间同样响应取消（悬浮窗 ✕ / 看门狗），不必干等到收尾超时
+                let outcome = tokio::select! {
+                    outcome = run.finish() => outcome,
+                    _ = &mut cancel_rx => break None,
+                };
+                match outcome {
+                    Some(outcome) => break Some(outcome),
+                    None => continue,
+                }
+            }
+        }
+        let retry_at = run.retry_at;
         tokio::select! {
             // 等回执期间保证循环被唤醒（音频已停时没有别的事件）
-            _ = tokio::time::sleep(WARM_ACK_POLL), if ack_deadline.is_some() => {}
-            _ = &mut cancel_rx => {
-                // 取消也带回已收的音频与文字：用户取消时由 Actor 丢弃，看门狗超时时据此保存
-                let text = session.as_ref().map(StreamingSession::current_text).unwrap_or_default();
-                if let Some(session) = session.take() {
-                    session.cancel().await;
-                }
-                let _ = tx.send(Cmd::Done(id, SessionOutcome {
-                    samples: all, text, error: None, cancelled: true,
-                }));
-                return;
+            _ = tokio::time::sleep(WARM_ACK_POLL), if run.ack_deadline.is_some() => {}
+            _ = &mut cancel_rx => break None,
+            _ = async { tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now).into()).await }, if retry_at.is_some() => {
+                run.reconnect();
             }
-            (result, from_warm) = &mut connect, if !connect_done => {
-                connect_done = true;
+            (result, from_warm) = async { run.connect.as_mut().expect("只在建连中轮询").await }, if run.connect.is_some() => {
+                run.connect = None;
                 match result {
-                    Ok(mut ready) => {
-                        reused = from_warm;
+                    Ok(ready) => {
+                        run.session = Some(ready);
+                        run.reused = from_warm;
                         reused_any |= from_warm;
-                        if !pending.is_empty() {
-                            if let Err(error) = ready.push(&pending).await {
-                                if reused {
-                                    tracing::info!("预热连接推流失败（{error}），改为新建并重发 {} 采样", pending.len());
-                                    ready.cancel().await;
-                                    connect = connect_stream(&config, &language, on_partial.clone(), None);
-                                    connect_done = false;
-                                    reused = false;
-                                    continue;
-                                }
-                                failure = Some(error.to_string());
-                                let _ = tx.send(Cmd::Failed(id));
-                            }
-                            pending = Vec::new();
+                        run.connected_once = true;
+                        if let Err(error) = run.push_rest().await {
+                            run.interrupted(error);
+                            continue;
                         }
-                        if reused && failure.is_none() {
-                            ack_deadline = Some(Instant::now() + WARM_ACK_TIMEOUT);
+                        if from_warm {
+                            run.ack_deadline = Some(Instant::now() + WARM_ACK_TIMEOUT);
                         }
                         if ready_at.is_none() {
                             ready_at = Some(started.elapsed());
@@ -2458,94 +2931,48 @@ async fn streaming_session(
                         }
                         tracing::info!(
                             "流式就绪（{}；{:?}，{}，缓冲 {} 采样）",
-                            config.label(),
+                            run.config.label(),
                             started.elapsed(),
-                            if reused { "复用预热连接" } else { "新建连接" },
-                            all.len()
+                            if from_warm { "复用预热连接" } else { "新建连接" },
+                            run.all.len()
                         );
-                        session = Some(ready);
                     }
-                    Err(error) => {
-                        failure = Some(error.to_string());
-                        let _ = tx.send(Cmd::Failed(id));
-                    }
+                    Err(error) => run.interrupted(error),
                 }
             }
-            chunk = audio_rx.recv(), if audio_open => match chunk {
+            chunk = audio_rx.recv(), if run.released.is_none() => match chunk {
                 Some(pcm) => {
-                    all.extend_from_slice(&pcm);
-                    if failure.is_none() {
-                        match session.as_mut() {
-                            Some(active) => {
-                                if let Err(error) = active.push(&pcm).await {
-                                    if reused && first_text_at.get().is_none() {
-                                        // 复用的预热连接还没出字就断了：改为新建，已收音频整段重发
-                                        tracing::info!("预热连接推流失败（{error}），改为新建并重发 {} 采样", all.len());
-                                        if let Some(stale) = session.take() {
-                                            stale.cancel().await;
-                                        }
-                                        pending = all.clone();
-                                        connect = connect_stream(&config, &language, on_partial.clone(), None);
-                                        connect_done = false;
-                                        reused = false;
-                                    } else {
-                                        failure = Some(error.to_string());
-                                        let _ = tx.send(Cmd::Failed(id));
-                                    }
-                                }
-                            }
-                            None => pending.extend_from_slice(&pcm),
-                        }
+                    run.all.extend_from_slice(&pcm);
+                    if let Err(error) = run.push_rest().await {
+                        run.interrupted(error);
                     }
                 }
-                None => audio_open = false,
+                None => run.released = Some(Instant::now()),
             },
         }
-    }
+    };
 
-    let duration = all.len() as f64 / SAMPLE_RATE;
-    let released_at = started.elapsed();
-    let partial = session.as_ref().map(StreamingSession::current_text).unwrap_or_default();
-    let finalize = async move {
-        match (session, failure) {
-            (Some(active), Some(error)) => {
-                let text = active.current_text();
-                active.cancel().await;
-                (text, Some(error))
-            }
-            (None, error) => (String::new(), error),
-            (Some(active), None) if duration < MIN_DURATION_SECONDS => {
-                active.cancel().await;
-                (String::new(), None)
-            }
-            (Some(active), None) => {
-                let partial = active.current_text();
-                match active.finish(config.finish_timeout(), Some(doubao::FINISH_QUIET)).await {
-                    Ok((text, warning)) => (text, warning),
-                    Err(error) => (partial, Some(error.to_string())),
-                }
-            }
-        }
-    };
-    // 等末包期间同样响应取消（悬浮窗 ✕ / 看门狗），不必干等到收尾超时
-    let (text, error, cancelled) = tokio::select! {
-        (text, error) = finalize => (text, error, false),
-        _ = &mut cancel_rx => (partial, None, true),
-    };
+    // 取消也带回已收的音频与文字：用户取消时由 Actor 丢弃，看门狗超时时据此保存
+    let cancelled = finished.is_none();
+    let (text, error) = finished.unwrap_or_else(|| (run.shown(), None));
+    if let Some(session) = run.session.take() {
+        session.cancel().await;
+    }
     let ms = |d: Option<Duration>| d.map(|d| format!("{}ms", d.as_millis())).unwrap_or_else(|| "-".into());
     tracing::info!(
         "流式出字耗时（距按下，{}）：建连就绪 {}，首字 {}，松开 {}，收尾 {}",
-        match (reused_any, reused) {
-            (true, true) => "复用预热连接",
-            (true, false) => "预热连接中途失效、改为新建",
-            _ => "新建连接",
+        match (reused_any, run.resent) {
+            (true, false) => "复用预热连接",
+            (false, false) => "新建连接",
+            (true, true) => "复用预热连接，中途换过连接",
+            (false, true) => "新建连接，中途换过连接",
         },
         ms(ready_at),
         ms(first_text_at.get().copied()),
-        ms(Some(released_at)),
-        ms(Some(started.elapsed() - released_at)),
+        ms(run.released.map(|at| at - started)),
+        ms(run.released.map(|at| at.elapsed())),
     );
-    let _ = tx.send(Cmd::Done(id, SessionOutcome { samples: all, text, error, cancelled }));
+    let _ = tx.send(Cmd::Done(id, SessionOutcome { samples: run.all, text, error, cancelled }));
 }
 
 /// 单段会话：录完整段后一次性批量识别。
@@ -2645,6 +3072,7 @@ async fn multi_task(
     mut cancel_rx: oneshot::Receiver<()>,
     mut segmenter: att_core::audio::Segmenter,
     live: Arc<AtomicBool>,
+    live_text: Arc<LiveText>,
     app: AppHandle,
     tx: mpsc::UnboundedSender<Cmd>,
     policy: MultiDrainPolicy,
@@ -2666,6 +3094,7 @@ async fn multi_task(
         ));
     };
     let emit_partial = |text: &str| {
+        let text = live_text.show(text);
         if live.load(Ordering::SeqCst) {
             crate::floating::update_partial(
                 &app,
@@ -2774,8 +3203,13 @@ mod tests {
         WATCHDOG_SLACK,
     };
     use super::{
-        keep_warm, streaming_session, warm_backoff, Cmd, SessionOutcome, StreamingCallback, StreamingPartial,
-        WarmReceiver, WarmSender, WARM_ACK_TIMEOUT, WARM_CONNECT_WAIT, WARM_HEALTHY, WARM_RETRY_MAX, WARM_TICK,
+        can_continue, continued_from_nothing, continued_text, earlier_text, into_earlier_parts, merge_outcomes,
+        settle_timeout, Active, AsrInfo, LiveText,
+    };
+    use super::{
+        keep_warm, reconnect_delay, streaming_session, warm_backoff, Cmd, SessionOutcome, StreamingCallback,
+        StreamingPartial, WarmReceiver, WarmSender, RECONNECT_AFTER_RELEASE, WARM_ACK_TIMEOUT, WARM_CONNECT_WAIT,
+        WARM_HEALTHY, WARM_RETRY_MAX, WARM_TICK,
     };
     use att_core::settings::hotkey::HotkeyAction::{ClipboardPanel, Record, RecordToggle, VoiceRewriteSelection};
     use att_core::settings::hotkey::ModSet;
@@ -2867,6 +3301,16 @@ mod tests {
         Alive,
         /// 与 `Alive` 相同，但始终不回末包。
         NoFinal,
+        /// 与 `Alive` 相同，回的是这句话
+        Says(&'static str),
+        /// 收到第几个音频包后直接断开 TCP（断网）；0 = 收到全量请求就断
+        DropAfter(usize),
+        /// 收到第几个音频包、回完结果后正常关闭（close 1000，长时间没人说话）
+        EndAfter(usize),
+        /// 收到末包就断开 TCP，不回结果
+        DropOnLast,
+        /// 全量请求回错误帧：参数无效，重连也没用
+        Reject,
     }
 
     fn stub_result_frame(text: &str, last: bool) -> Vec<u8> {
@@ -2881,40 +3325,80 @@ mod tests {
 
     /// 本地豆包桩：按连接顺序套用 `scripts` 里的行为（用完后沿用最后一个）；返回接入点地址与已接受的连接数。
     async fn stub_doubao(scripts: Vec<StubConn>) -> (String, Arc<AtomicUsize>) {
+        let (endpoint, accepted, _) = stub_doubao_counting(scripts).await;
+        (endpoint, accepted)
+    }
+
+    /// 同上，另外记下每条连接收到了多少采样。
+    async fn stub_doubao_counting(scripts: Vec<StubConn>) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<usize>>>) {
         use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
         use tokio_tungstenite::tungstenite::Message;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let accepted = Arc::new(AtomicUsize::new(0));
-        let counter = accepted.clone();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let (counter, samples) = (accepted.clone(), received.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else { return };
                 let index = counter.fetch_add(1, Ordering::SeqCst);
+                samples.lock().unwrap().push(0);
                 let script = scripts[index.min(scripts.len() - 1)];
+                let samples = samples.clone();
                 tokio::spawn(async move {
                     let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                     let mut requested = false;
+                    let mut packets = 0;
                     while let Some(Ok(message)) = ws.next().await {
                         let Message::Binary(data) = message else { continue };
                         if matches!(script, StubConn::Dead) {
                             continue;
                         }
-                        let reply = if !requested {
+                        if !requested {
                             requested = true;
-                            stub_result_frame("", false)
-                        } else {
-                            // 音频帧 flags 的 bit1 = 末包
-                            let last = !matches!(script, StubConn::NoFinal) && data[1] & 0b0010 != 0;
-                            stub_result_frame("你好世界", last)
-                        };
-                        let _ = ws.send(Message::binary(reply)).await;
+                            match script {
+                                StubConn::DropAfter(0) => return,
+                                StubConn::Reject => {
+                                    // 错误帧：错误码 + 信息长度 + 信息
+                                    let mut frame = vec![0x11, 0xF0, 0x10, 0x00];
+                                    frame.extend_from_slice(&45_000_001u32.to_be_bytes());
+                                    frame.extend_from_slice(&3u32.to_be_bytes());
+                                    frame.extend_from_slice(b"bad");
+                                    let _ = ws.send(Message::binary(frame)).await;
+                                }
+                                _ => {
+                                    let _ = ws.send(Message::binary(stub_result_frame("", false))).await;
+                                }
+                            }
+                            continue;
+                        }
+                        packets += 1;
+                        // 头 4 字节 + 长度 4 字节，其余是 i16 音频；flags 的 bit1 = 末包
+                        samples.lock().unwrap()[index] += (data.len() - 8) / 2;
+                        let last = data[1] & 0b0010 != 0;
+                        if last && matches!(script, StubConn::DropOnLast) {
+                            return;
+                        }
+                        let text = if let StubConn::Says(text) = script { text } else { "你好世界" };
+                        let is_final = last && !matches!(script, StubConn::NoFinal);
+                        let _ = ws.send(Message::binary(stub_result_frame(text, is_final))).await;
+                        match script {
+                            StubConn::DropAfter(limit) if packets >= limit => return,
+                            StubConn::EndAfter(limit) if packets >= limit => {
+                                let frame = CloseFrame { code: CloseCode::Normal, reason: "".into() };
+                                let _ = ws.close(Some(frame)).await;
+                                while let Some(Ok(_)) = ws.next().await {}
+                                return;
+                            }
+                            _ => {}
+                        }
                     }
                 });
             }
         });
-        (format!("ws://{address}"), accepted)
+        (format!("ws://{address}"), accepted, received)
     }
 
     fn stub_config(endpoint: String) -> doubao::DoubaoConfig {
@@ -2953,6 +3437,154 @@ mod tests {
         }
         let texts = seen.lock().unwrap().clone();
         (outcome.expect("会话应回报结果"), texts)
+    }
+
+    /// 一秒有起伏的「人声」：每 100ms 响一下、停一下，能被人声估计认出来。
+    fn voiced_second() -> Vec<i16> {
+        (0..16_000).map(|i| if (i / 1600) % 2 == 0 && i % 40 < 20 { 9000 } else { ((i % 7) as i16) - 3 }).collect()
+    }
+
+    /// 边说边推：`seconds` 秒音频按 100ms 一块、每块隔 `pace` 推完再松开；返回结果与途中是否叫停过录音。
+    async fn speak(endpoint: String, seconds: &[Vec<i16>], pace: Duration) -> (SessionOutcome, bool, Vec<String>) {
+        speak_with(StreamingConfig::Doubao(stub_config(endpoint)), seconds, pace).await
+    }
+
+    async fn speak_with(
+        config: StreamingConfig,
+        seconds: &[Vec<i16>],
+        pace: Duration,
+    ) -> (SessionOutcome, bool, Vec<String>) {
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let on_text: StreamingCallback = Arc::new(move |partial: StreamingPartial| {
+            sink.lock().unwrap().push(partial.text);
+        });
+        let session = tokio::spawn(streaming_session(7, config, "zh".into(), None, audio_rx, cancel_rx, on_text, tx));
+        for chunk in seconds.concat().chunks(1600) {
+            audio_tx.send(chunk.to_vec()).unwrap();
+            tokio::time::sleep(pace).await;
+        }
+        drop(audio_tx);
+        tokio::time::timeout(Duration::from_secs(30), session).await.expect("会话应在超时前结束").unwrap();
+        let (mut outcome, mut stopped) = (None, false);
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                Cmd::Done(7, done) => outcome = Some(done),
+                Cmd::Failed(7) => stopped = true,
+                _ => {}
+            }
+        }
+        let texts = seen.lock().unwrap().clone();
+        (outcome.expect("会话应回报结果"), stopped, texts)
+    }
+
+    #[tokio::test]
+    async fn 说到一半断线_录音不停_换连接把整段补发过去() {
+        let (endpoint, accepted, received) = stub_doubao_counting(vec![StubConn::DropAfter(3), StubConn::Alive]).await;
+        let audio = [voiced_second(), voiced_second()];
+        let (outcome, stopped, texts) = speak(endpoint, &audio, Duration::from_millis(50)).await;
+        assert!(!stopped, "断线不能叫停录音");
+        assert_eq!(outcome.text, "你好世界");
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.samples.len(), 32_000);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(received.lock().unwrap()[1], 32_000, "断线前后的音频都要重新识别");
+        assert!(texts.iter().all(|text| text == "你好世界"), "补识别期间已出的字不能缩回去：{texts:?}");
+    }
+
+    #[tokio::test]
+    async fn 服务端正常结束会话_已出的字定稿_后面的话接着识别() {
+        let (endpoint, accepted, received) =
+            stub_doubao_counting(vec![StubConn::EndAfter(5), StubConn::Says("，再见。")]).await;
+        let audio = [voiced_second(), voiced_second()];
+        let (outcome, stopped, texts) = speak(endpoint, &audio, Duration::from_millis(50)).await;
+        assert!(!stopped);
+        assert_eq!(outcome.text, "你好世界，再见。");
+        assert_eq!(outcome.error, None);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        let resent = received.lock().unwrap()[1];
+        assert!((16_000..=27_200).contains(&resent), "只从断点往后识别，且断点往回退一帧：{resent}");
+        assert_eq!(texts.last().unwrap(), "你好世界，再见。");
+    }
+
+    #[tokio::test]
+    async fn 服务端正常结束会话_后面没人说话_直接用已出的字() {
+        let (endpoint, _) = stub_doubao(vec![StubConn::EndAfter(9), StubConn::Says("噪声")]).await;
+        let audio = [voiced_second(), vec![0i16; 1600]];
+        let (outcome, stopped, _) = speak(endpoint, &audio, Duration::from_millis(5)).await;
+        assert!(!stopped);
+        assert!(outcome.text.starts_with("你好世界"), "{}", outcome.text);
+        assert_eq!(outcome.error, None);
+    }
+
+    #[tokio::test]
+    async fn 末包发出后断线_换连接补识别_不丢末尾() {
+        let (endpoint, accepted, received) =
+            stub_doubao_counting(vec![StubConn::DropOnLast, StubConn::Says("你好世界，再见。")]).await;
+        let (outcome, stopped, _) = speak(endpoint, &[voiced_second()], Duration::from_millis(5)).await;
+        assert!(!stopped);
+        assert_eq!(outcome.text, "你好世界，再见。");
+        assert_eq!(outcome.error, None);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(received.lock().unwrap()[1], 16_000);
+    }
+
+    #[tokio::test]
+    async fn 参数类错误_不重连_当场叫停() {
+        let (endpoint, accepted) = stub_doubao(vec![StubConn::Reject]).await;
+        let (outcome, stopped, _) = speak(endpoint, &[voiced_second()], Duration::from_millis(30)).await;
+        assert!(stopped);
+        assert!(outcome.error.unwrap().contains("请求参数无效"));
+        assert_eq!(outcome.samples.len(), 16_000, "音频仍要全部带回");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn 一开始就连不上_很快叫停并报原因() {
+        let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", unused.local_addr().unwrap());
+        drop(unused);
+        let audio = [voiced_second(), voiced_second()];
+        let (outcome, stopped, _) = speak(endpoint, &audio, Duration::from_millis(100)).await;
+        assert!(stopped, "从没连上过：录音途中就要告诉用户");
+        assert!(outcome.error.unwrap().contains("无法连接豆包语音服务"));
+        assert_eq!(outcome.samples.len(), 32_000);
+    }
+
+    #[tokio::test]
+    async fn 断线后一直连不上_松开后限时收尾_保留已出的字() {
+        let (endpoint, _) = stub_doubao(vec![StubConn::DropAfter(3), StubConn::DropAfter(0)]).await;
+        let started = Instant::now();
+        let (outcome, stopped, _) = speak(endpoint, &[voiced_second()], Duration::from_millis(30)).await;
+        assert!(!stopped);
+        assert_eq!(outcome.text, "你好世界");
+        assert!(outcome.error.is_some());
+        assert_eq!(outcome.samples.len(), 16_000);
+        assert!(started.elapsed() < RECONNECT_AFTER_RELEASE + Duration::from_secs(8));
+    }
+
+    /// 真实豆包输入法走完整的流式会话（含中途断线重连），默认忽略：
+    /// ATT_TEST_WAV=/abs/16k-mono.wav cargo test -p att-app 真实豆包输入法 -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn 真实豆包输入法_流式会话() {
+        let path = std::env::var("ATT_TEST_WAV").expect("需要 ATT_TEST_WAV 指向 16k 单声道音频");
+        let samples = att_core::audio::read_audio_16k_mono(std::path::Path::new(&path)).expect("读取测试音频失败");
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).with_ansi(false).try_init();
+        let config = StreamingConfig::DoubaoIme(stt::doubao_ime::DoubaoImeConfig::from_seconds(30));
+        let (outcome, stopped, _) = speak_with(config, &[samples], Duration::from_millis(100)).await;
+        println!("识别结果：{}（错误：{:?}，叫停录音：{stopped}）", outcome.text, outcome.error);
+        assert!(!stopped && outcome.error.is_none() && !outcome.text.is_empty());
+    }
+
+    #[test]
+    fn 重连间隔翻倍并封顶() {
+        assert_eq!(reconnect_delay(1), Duration::from_millis(300));
+        assert_eq!(reconnect_delay(2), Duration::from_millis(600));
+        assert_eq!(reconnect_delay(u32::MAX), Duration::from_secs(5));
     }
 
     /// 起一个保活任务并认领它握好手的连接。
@@ -3083,7 +3715,11 @@ mod tests {
         assert_eq!(record_hotkey_step(RecordToggle, Released, Phase::Recording, false), RecordHotkeyStep::Ignore);
         assert_eq!(record_hotkey_step(RecordToggle, Pressed, Phase::Recording, false), RecordHotkeyStep::Stop);
         assert_eq!(record_hotkey_step(RecordToggle, Pressed, Phase::Connecting, false), RecordHotkeyStep::Stop);
-        assert_eq!(record_hotkey_step(RecordToggle, Pressed, Phase::Finalizing, false), RecordHotkeyStep::Nudge);
+        assert_eq!(
+            record_hotkey_step(RecordToggle, Pressed, Phase::Finalizing, false),
+            RecordHotkeyStep::Start { held: false },
+            "收尾中按下是接着录，不能吞掉"
+        );
         assert_eq!(
             record_hotkey_step(RecordToggle, Pressed, Phase::Optimizing, false),
             RecordHotkeyStep::Start { held: false }
@@ -3201,6 +3837,118 @@ mod tests {
         assert_eq!(recorded_until(started, None, now), Duration::from_secs(2));
     }
 
+    fn part(samples: usize, text: &str, error: Option<&str>, cancelled: bool) -> SessionOutcome {
+        SessionOutcome { samples: vec![1; samples], text: text.into(), error: error.map(str::to_string), cancelled }
+    }
+
+    /// 一个处在收尾中的会话。
+    fn finalizing(id: u64, shown: &str) -> Active {
+        let live_text = LiveText::default();
+        live_text.show(shown);
+        Active {
+            id,
+            mode: Mode::Streaming,
+            capture: None,
+            cancel: None,
+            muted_by_us: false,
+            heard: Arc::default(),
+            live: Arc::default(),
+            quiet_end: None,
+            timed_out: false,
+            user_cancelled: false,
+            multi_drain_budget: None,
+            multi_drain_policy: None,
+            pending_release: None,
+            held: true,
+            voice_rewrite_selection: None,
+            started: Instant::now(),
+            stopped_at: None,
+            asr: AsrInfo { provider: "doubao_asr", language: "zh".into() },
+            captured_samples: Arc::default(),
+            focus_target: None,
+            _model_gate: None,
+            earlier: Vec::new(),
+            outcome: None,
+            live_text: Arc::new(live_text),
+        }
+    }
+
+    #[test]
+    fn 接着录_几截按先后拼成一段_误触的那截不计入() {
+        let merged = merge_outcomes([
+            part(3, "看看这两个需求。", None, false),
+            part(2, "", None, true),
+            part(4, "一个是丢字", Some("识别超时"), false),
+            part(1, "", Some("识别超时"), false),
+        ]);
+        assert_eq!(merged.samples.len(), 8);
+        assert_eq!(merged.text, "看看这两个需求。一个是丢字");
+        assert_eq!(merged.error.as_deref(), Some("识别超时"), "相同原因只报一次");
+        assert!(!merged.cancelled);
+    }
+
+    #[test]
+    fn 接着录_前一截留在后台识别_连按多次按先后排() {
+        let mut second = finalizing(2, "第二截");
+        second.earlier = into_earlier_parts(finalizing(1, "第一截，"));
+        assert_eq!(continued_text(&second), "第一截，第二截");
+        let parts = into_earlier_parts(second);
+        assert_eq!(parts.iter().map(|part| part.id).collect::<Vec<_>>(), [1, 2]);
+        assert!(parts.iter().all(|part| part.outcome.is_none()), "都还在等识别结果");
+        assert_eq!(earlier_text(&parts), "第一截，第二截");
+    }
+
+    #[test]
+    fn 接着录_前一截是误触或已取消_不等它也不带它的字() {
+        let mut quiet = finalizing(1, "");
+        quiet.quiet_end = Some("录音时间过短");
+        assert!(can_continue(&quiet) && continued_from_nothing(&quiet));
+        assert!(into_earlier_parts(quiet).is_empty());
+
+        let mut cancelled = finalizing(3, "不要的话");
+        cancelled.earlier = into_earlier_parts(finalizing(2, "也不要"));
+        cancelled.user_cancelled = true;
+        assert!(continued_from_nothing(&cancelled));
+        assert!(into_earlier_parts(cancelled).is_empty(), "取消的是整段录音");
+
+        // 接着录的那截只是误触：前面的仍要保留
+        let mut tapped = finalizing(5, "");
+        tapped.earlier = into_earlier_parts(finalizing(4, "要留下的话"));
+        tapped.quiet_end = Some("录音时间过短");
+        assert!(!continued_from_nothing(&tapped));
+        assert_eq!(continued_text(&tapped), "要留下的话");
+        assert_eq!(into_earlier_parts(tapped).len(), 1);
+    }
+
+    #[test]
+    fn 接着录_微信输入法与语音改写除外() {
+        let mut wetype = finalizing(1, "你好");
+        wetype.asr.provider = "wetype_asr";
+        assert!(!can_continue(&wetype), "输入法里同时只能有一场流式会话");
+        let mut rewrite = finalizing(1, "你好");
+        rewrite.voice_rewrite_selection = Some("原文".into());
+        assert!(!can_continue(&rewrite));
+    }
+
+    #[test]
+    fn 接着录_实时文字垫着前一截_定稿到了就换掉() {
+        let live = LiveText::after("看看这两个须求".into());
+        assert_eq!(live.show("一个是丢字"), "看看这两个须求一个是丢字");
+        live.set_before("看看这两个需求。".into());
+        assert_eq!(live.show("一个是丢字的问题"), "看看这两个需求。一个是丢字的问题");
+        assert_eq!(live.current(), "一个是丢字的问题");
+    }
+
+    #[test]
+    fn 看门狗取消的那截按超时保存_用户取消的不算() {
+        assert_eq!(
+            settle_timeout(part(1, "半截", None, true), true).error.as_deref(),
+            Some("识别超时，未等到识别结果")
+        );
+        assert!(!settle_timeout(part(1, "半截", None, true), true).cancelled);
+        assert!(settle_timeout(part(1, "半截", None, true), false).cancelled);
+    }
+
     #[test]
     fn 语音改写_松开缓冲内重新按下时继续本段() {
         let released = Instant::now() - Duration::from_millis(100);
@@ -3284,10 +4032,10 @@ mod tests {
     #[test]
     fn 收尾看门狗上限_覆盖各引擎自身超时() {
         let timeout = Duration::from_secs(120);
-        // 流式：建连 10 + 末包 6 + 关闭 2 + 余量 15
+        // 流式：松开后重连窗口 10 + 建连 10 + 末包 6 + 关闭 2 + 补识别 30/2 + 余量 15
         assert_eq!(
             finalize_budget(Mode::Streaming, Duration::from_secs(30), timeout, BatchPlan::Single),
-            Duration::from_secs(33)
+            Duration::from_secs(58)
         );
         // 多段：分段总等待 120 + 余量
         assert_eq!(

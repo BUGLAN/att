@@ -117,13 +117,14 @@ export function deriveFloatingView({ phase, mode, text, pending, draft, ok } = {
  * - 胶囊此前不在显示（待命 / 结果态 / 正在淡出）时进入工作态；
  * - 或在「轉」时直接回到「聽」：流式模式允许上一段优化转入后台、立即开始下一段，
  *   而同一次会话里「聽」只会在开头，不会跟在「轉」后面。
- * @param {{ wasActive: boolean, prevSeal: string, next: { active: boolean, seal: string } }} transition
+ *   例外：收尾中又按下录音键是接着上一截录（后端带 continued），胶囊和已出的字都留着。
+ * @param {{ wasActive: boolean, prevSeal: string, next: { active: boolean, seal: string }, continued?: boolean }} transition
  */
-export function startsNewSession({ wasActive, prevSeal, next }) {
+export function startsNewSession({ wasActive, prevSeal, next, continued = false }) {
   if (!next.active) {
     return false
   }
-  return !wasActive || (next.seal === 'listening' && prevSeal === 'converting')
+  return !wasActive || (next.seal === 'listening' && prevSeal === 'converting' && !continued)
 }
 
 /**

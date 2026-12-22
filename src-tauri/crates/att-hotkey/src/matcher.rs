@@ -4,6 +4,9 @@
 //!   有主键时按下的非修饰键恰好只有该主键，纯修饰键组合时不能有其他键按下。
 //! - 匹配成立且未锁存 → `Pressed`（锁存）；锁存后条件不再成立 → `Released`。
 //! - 纯修饰键组合锁存期间按下其他键：只要修饰键集合不变就保持（不误发 release）。
+//! - 纯修饰键组合锁存后只抬起一部分不算松开，全部抬起才 `Released`：实测按住 ⌘⌥ 说话时系统会报告
+//!   ⌘ 抬起 200~400ms 又按回（⌥ 一直按着），按「少一个就算松开」会把一句话从中间截断。
+//!   按下了组合以外的修饰键仍立即算松开（用户换去按别的快捷键了）。
 //! - 键自动重复不会重复触发（锁存去重，替代旧版 250ms 防抖）。
 
 use crate::{HotkeyAction, HotkeySpec, KeyPhase};
@@ -117,8 +120,10 @@ impl Matcher {
             }
             return None;
         }
-        let modifier_only_still_held =
-            self.spec.as_ref().map(|spec| spec.hid_key.is_none() && self.mods == spec.modifiers).unwrap_or(false);
+        let modifier_only_still_held = self
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.hid_key.is_none() && !self.mods.is_empty() && spec.modifiers.contains(&self.mods));
         if self.latched && modifier_only_still_held {
             return None;
         }
@@ -151,8 +156,32 @@ mod tests {
         // 锁存期间按其他键：修饰键不变就保持
         assert_eq!(m.on_key(49, None, true), None);
         assert_eq!(m.on_key(49, None, false), None);
-        assert_eq!(m.on_modifiers(CMD), Some(KeyPhase::Released));
-        assert_eq!(m.on_modifiers(ModSet::default()), None);
+        assert_eq!(m.on_modifiers(CMD), None, "只抬起一部分不算松开");
+        assert_eq!(m.on_modifiers(ModSet::default()), Some(KeyPhase::Released));
+        assert_eq!(m.on_modifiers(CMD), None, "松开后单按其中一个键不触发");
+    }
+
+    #[test]
+    fn 纯修饰键_按住期间一个键闪断_不打断也不重复触发() {
+        const ALT: ModSet = ModSet { ctrl: false, alt: true, shift: false, meta: false };
+        let mut m = Matcher::default();
+        m.set_spec(spec(CMD_ALT, None));
+        assert_eq!(m.on_modifiers(CMD_ALT), Some(KeyPhase::Pressed));
+        // 2026-12-14 日志：⌘ 抬起 381ms 又按回，⌥ 一直按着；期间的键态校正也读到只剩 ⌥
+        assert_eq!(m.on_modifiers(ALT), None);
+        assert_eq!(m.resync(ALT), None);
+        assert_eq!(m.on_modifiers(CMD_ALT), None, "按回来还是同一次按住");
+        assert_eq!(m.on_modifiers(ALT), None);
+        assert_eq!(m.on_modifiers(ModSet::default()), Some(KeyPhase::Released));
+    }
+
+    #[test]
+    fn 纯修饰键_按下组合以外的修饰键_立即算松开() {
+        let mut m = Matcher::default();
+        m.set_spec(spec(CMD_ALT, None));
+        m.on_modifiers(CMD_ALT);
+        let with_shift = ModSet { shift: true, ..CMD_ALT };
+        assert_eq!(m.on_modifiers(with_shift), Some(KeyPhase::Released));
     }
 
     #[test]

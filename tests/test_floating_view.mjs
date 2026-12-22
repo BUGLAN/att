@@ -254,6 +254,7 @@ test('新会话判定：从收起进入工作态，或流式在「轉」时直�
   assert.equal(startsNewSession({ wasActive: false, prevSeal: 'idle', next: listening }), true, '从待命开始')
   assert.equal(startsNewSession({ wasActive: false, prevSeal: 'success', next: listening }), true, '结果态停留中又按下')
   assert.equal(startsNewSession({ wasActive: true, prevSeal: 'converting', next: listening }), true, '上一段优化转入后台')
+  assert.equal(startsNewSession({ wasActive: true, prevSeal: 'converting', next: listening, continued: true }), false, '收尾中又按下：接着上一截录')
   assert.equal(startsNewSession({ wasActive: true, prevSeal: 'listening', next: listening }), false, '录音中的中间结果')
   assert.equal(startsNewSession({ wasActive: true, prevSeal: 'listening', next: converting }), false, '松开进入轉')
   assert.equal(startsNewSession({ wasActive: true, prevSeal: 'converting', next: success }), false, '结果态不是会话开头')

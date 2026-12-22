@@ -238,7 +238,7 @@ function applyState(payload = {}) {
   const next = view.value
   clearTimers()
 
-  if (startsNewSession({ wasActive, prevSeal, next })) {
+  if (startsNewSession({ wasActive, prevSeal, next, continued: state.value.continued === true })) {
     // 新一次会话：重建胶囊重放入场动效，并从最小尺寸重新生长
     sessionKey.value += 1
     sized.value = false

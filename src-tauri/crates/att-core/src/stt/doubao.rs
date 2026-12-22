@@ -233,6 +233,9 @@ pub struct FinishOutcome {
     pub complete: bool,
     /// 没收到末包时的降级原因；调用方应保留正文并展示或落库。
     pub warning: Option<String>,
+    /// 末尾的音频多半没被识别：末包发出后没等到任何来帧（写得进去、其实早断了的连接），
+    /// 或等末包时连接异常断开。实时录音据此重连补识别，批量识别只看 `warning`。
+    pub tail_lost: bool,
 }
 
 pub const INCOMPLETE_WARNING: &str = "识别可能不完整：未收到服务端末包";
@@ -482,6 +485,13 @@ impl DoubaoSession {
         Ok(())
     }
 
+    /// 服务端正常关闭了连接（close 1000，不带错误帧）：典型是长时间没人说话。已推音频的结果都给齐了，
+    /// 后面的音频要另开一场。
+    pub fn ended_by_server(&self) -> bool {
+        let state = self.shared.lock();
+        state.closed && state.error.is_none() && state.close_code == Some(1000)
+    }
+
     /// 当前整场文本（已确认 + 中间结果）。
     pub fn current_text(&self) -> String {
         self.shared.lock().final_text()
@@ -517,14 +527,15 @@ impl DoubaoSession {
     /// `quiet` 只适用于实时录音。批量识别传 `None`，一直等到服务端末包或 `timeout`，
     /// 避免音频里的长停顿被误判为结果已收完。
     pub async fn finish(mut self, timeout: Duration, quiet: Option<Duration>) -> Result<FinishOutcome, SttError> {
-        let alive = self.check_alive();
-        if alive.is_ok() {
+        let mut frames_before_last = None;
+        if self.check_alive().is_ok() {
             let tail = std::mem::take(&mut self.buffer);
             if let Err(error) = self.send_audio(&tail, true).await {
                 self.close().await;
                 return Err(error);
             }
             let baseline = self.shared.lock().frame_count;
+            frames_before_last = Some(baseline);
             let deadline = Instant::now() + timeout;
             loop {
                 let notified = self.shared.notify.notified();
@@ -549,6 +560,11 @@ impl DoubaoSession {
                 let _ = tokio::time::timeout(wait, notified).await;
             }
         }
+        let tail_lost = {
+            let state = self.shared.lock();
+            let no_reply = frames_before_last.is_none_or(|before| before == state.frame_count);
+            !state.server_final && (no_reply || (state.closed && state.close_code != Some(1000)))
+        };
         self.close().await;
         let state = self.shared.lock();
         if let Some(error) = &state.error {
@@ -559,6 +575,7 @@ impl DoubaoSession {
             text: state.final_text(),
             audio_duration_ms: state.audio_duration_ms,
             complete,
+            tail_lost,
             warning: (!complete).then(|| INCOMPLETE_WARNING.to_string()),
         })
     }

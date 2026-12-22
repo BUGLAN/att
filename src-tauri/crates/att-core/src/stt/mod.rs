@@ -34,6 +34,14 @@ use crate::state::CoreState;
 use local::LocalKind;
 use std::sync::Arc;
 
+/// 把先后两截识别文本接成一段：中文直接相连，衔接处两边都是西文时补一个空格。
+pub fn join_text(left: &str, right: &str) -> String {
+    let western = |c: char| c.is_ascii_graphic();
+    let gap = left.chars().next_back().is_some_and(western)
+        && right.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    format!("{left}{}{right}", if gap { " " } else { "" })
+}
+
 /// 微信输入法语音的轻量状态（不 attach，设置页可安全轮询）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct WetypeStatus {
@@ -502,6 +510,15 @@ pub async fn warmup_local(core: Arc<CoreState>, kind: LocalKind) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 接文本_中文直接相连_西文之间补空格() {
+        assert_eq!(join_text("看看这两个需求。", "呃，一个是"), "看看这两个需求。呃，一个是");
+        assert_eq!(join_text("use Rust.", "Then ship"), "use Rust. Then ship");
+        assert_eq!(join_text("改 README", "的标题"), "改 README的标题");
+        assert_eq!(join_text("", "你好"), "你好");
+        assert_eq!(join_text("你好", ""), "你好");
+    }
 
     #[test]
     fn 识别语言_不能指定语言的引擎记为自动检测() {

@@ -3,7 +3,8 @@
 //! 这条链路是纯云端协议，不注入、不依赖本机安装豆包输入法：
 //! 1. 模拟 Android 客户端向字节注册一个虚拟设备，取 device_id，再取 ASR token；
 //! 2. 连输入法语音 WebSocket，按 StartTask -> StartSession -> TaskRequest(20ms PCM 帧) -> FinishSession 发送；
-//! 3. 服务端在 result_json 里按段返回中间稿（累计）与最终稿；客户端自己按段累积，避免只拿到最后一段。
+//! 3. 服务端在 result_json 里按段返回中间稿与最终稿（每帧都是该段的完整文本，带分段序号）；
+//!    客户端按序号累积成整场文本（见 [`Accumulator`]）。
 //!
 //! 实测（2026-11-23）：服务端接受 audio_info.format = "pcm"（16k/单声道/PCM16），所以不需要 libopus。
 //! 非官方链路，协议/版本可能变化；错误文案只给可执行结论，不回显上游响应体。
@@ -15,6 +16,7 @@ use futures_util::stream::{SplitSink, SplitStream, StreamExt};
 use futures_util::FutureExt;
 use futures_util::SinkExt;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -325,9 +327,8 @@ enum Parsed {
     TaskStarted,
     SessionStarted,
     SessionFinished,
-    VadStart,
-    Interim(String),
-    Final(String),
+    /// 本帧更新的分段：(服务端的分段序号, 该段目前的完整文本)
+    Segments(Vec<(u64, String)>),
     Heartbeat,
     Other(String),
     /// 只保留失败事件名；上游其它字段只进脱敏后的 debug 日志。
@@ -374,103 +375,46 @@ fn parse_response(data: &[u8]) -> Result<Parsed, DoubaoImeError> {
             }
             let value: Value = serde_json::from_str(&msg.result_json)
                 .map_err(|_| DoubaoImeError::protocol("豆包输入法识别结果格式无效"))?;
-            let extra = value.get("extra").cloned().unwrap_or_else(|| json!({}));
             let Some(results) = value.get("results") else {
                 return Ok(Parsed::Heartbeat);
             };
-            if extra.get("vad_start").and_then(Value::as_bool) == Some(true) {
-                return Ok(Parsed::VadStart);
-            }
             let results = results.as_array().ok_or_else(|| DoubaoImeError::protocol("豆包输入法识别结果格式无效"))?;
-            let mut text = String::new();
-            let mut is_interim = true;
-            let mut vad_finished = false;
-            let mut nonstream = false;
+            let mut segments = Vec::new();
             for result in results {
-                if let Some(item) = result.get("text").and_then(Value::as_str) {
-                    if !item.is_empty() {
-                        text = item.to_string();
-                    }
+                let text = result.get("text").and_then(Value::as_str).unwrap_or_default();
+                if text.is_empty() {
+                    continue;
                 }
-                if result.get("is_interim").and_then(Value::as_bool) == Some(false) {
-                    is_interim = false;
-                }
-                if result.get("is_vad_finished").and_then(Value::as_bool) == Some(true) {
-                    vad_finished = true;
-                }
-                if result.get("extra").and_then(|item| item.get("nonstream_result")).and_then(Value::as_bool)
-                    == Some(true)
-                {
-                    nonstream = true;
-                }
+                let index = result
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| DoubaoImeError::protocol("豆包输入法识别结果缺少分段序号"))?;
+                segments.push((index, text.to_string()));
             }
-            if nonstream || (!is_interim && vad_finished) {
-                Ok(Parsed::Final(text))
-            } else {
-                Ok(Parsed::Interim(text))
-            }
+            Ok(if segments.is_empty() { Parsed::Heartbeat } else { Parsed::Segments(segments) })
         }
     }
 }
 
-/// 按段累积：中间稿用最新一条覆盖；新稿与旧稿没有公共前缀时视为新段，先提交旧稿。
-/// 收到最终稿时若它属于另一段，就保留前面累计的中间稿，避免只拿到最后一句。
+/// 按服务端的分段序号累积整场文本。
+///
+/// 2026-12 实测（真实服务、合成语音）：每帧的 `results[].text` 是该段从头到现在的完整文本，
+/// `index` 标明是第几段；同一段会反复整段改写，开头的字也会变（「看看…」→「呃，看看…」→「呵呵，看看…」）。
+/// 所以同序号覆盖、不同序号各存各的。不能靠文字像不像猜是不是同一段：首字一改写就会把整段重复一遍，
+/// 两段恰好同一个字开头又会把前一段盖掉。
 #[derive(Default)]
 struct Accumulator {
-    committed: String,
-    pending: String,
+    segments: BTreeMap<u64, String>,
 }
 
 impl Accumulator {
-    fn interim(&mut self, text: String) {
-        if !self.pending.is_empty() && !has_common_prefix(&self.pending, &text) {
-            let pending = std::mem::take(&mut self.pending);
-            self.committed.push_str(&pending);
-        }
-        self.pending = text;
-    }
-
-    fn final_result(&mut self, text: String) {
-        let pending = std::mem::take(&mut self.pending);
-        let segment = if text.is_empty() {
-            pending
-        } else if pending.is_empty() || has_common_prefix(&pending, &text) {
-            if pending.starts_with(&text) {
-                pending
-            } else {
-                text
-            }
-        } else {
-            self.committed.push_str(&pending);
-            text
-        };
-        self.committed.push_str(&segment);
-    }
-
-    fn vad_start(&mut self) {
-        if !self.pending.is_empty() {
-            let pending = std::mem::take(&mut self.pending);
-            self.committed.push_str(&pending);
-        }
+    fn update(&mut self, segments: Vec<(u64, String)>) {
+        self.segments.extend(segments);
     }
 
     fn snapshot(&self) -> String {
-        let mut text = self.committed.clone();
-        text.push_str(&self.pending);
-        text.trim().to_string()
+        self.segments.values().fold(String::new(), |text, segment| super::join_text(&text, segment)).trim().to_string()
     }
-
-    fn finish(&mut self) -> String {
-        if !self.pending.is_empty() {
-            let pending = std::mem::take(&mut self.pending);
-            self.committed.push_str(&pending);
-        }
-        self.committed.trim().to_string()
-    }
-}
-
-fn has_common_prefix(left: &str, right: &str) -> bool {
-    matches!((left.chars().next(), right.chars().next()), (Some(left), Some(right)) if left == right)
 }
 
 // ---------------- HTTP：注册设备 + 取 token ----------------
@@ -826,7 +770,11 @@ async fn transcribe_session(
             return Err(DoubaoImeError::input(super::TRANSCRIBE_CANCELLED));
         }
     }
-    session.finish_result(config.timeout).await
+    let text = session.finish_result(config.timeout).await?;
+    if text.is_empty() {
+        return Err(DoubaoImeError::server("豆包输入法语音会话已结束，但没有识别结果"));
+    }
+    Ok(text)
 }
 
 /// 同 [`transcribe_pcm`]，按已推送样本数回调进度；返回 false 时关闭当前会话并取消。
@@ -904,17 +852,17 @@ impl DoubaoImeSession {
         config: &DoubaoImeConfig,
         _language: &str,
         on_partial: Option<PartialCallback>,
-    ) -> Result<Self, String> {
-        config.ensure().map_err(|error| error.message)?;
-        let mut credentials = ensure_credentials(config).await.map_err(|error| error.message)?;
+    ) -> Result<Self, DoubaoImeError> {
+        config.ensure()?;
+        let mut credentials = ensure_credentials(config).await?;
         match Self::connect_with(config, &credentials, on_partial.clone()).await {
             Ok(session) => Ok(session),
             Err(error) if error.needs_fresh_device() => {
                 tracing::warn!("豆包输入法流式会话失败（{}），换一台新虚拟设备重试", error.message);
-                credentials = refresh_credentials(config).await.map_err(|error| error.message)?;
-                Self::connect_with(config, &credentials, on_partial).await.map_err(|error| error.user_facing().message)
+                credentials = refresh_credentials(config).await?;
+                Self::connect_with(config, &credentials, on_partial).await.map_err(DoubaoImeError::user_facing)
             }
-            Err(error) => Err(error.user_facing().message),
+            Err(error) => Err(error.user_facing()),
         }
     }
 
@@ -948,6 +896,11 @@ impl DoubaoImeSession {
 
     pub fn current_text(&self) -> String {
         self.accumulator.snapshot()
+    }
+
+    /// 服务端已经主动结束了会话（不是断线）：已推音频的结果都给齐了，后面的音频要另开一场。
+    pub fn ended_by_server(&self) -> bool {
+        self.session_finished
     }
 
     fn early_finish_error(&self) -> DoubaoImeError {
@@ -1048,18 +1001,8 @@ impl DoubaoImeSession {
                 self.session_finished = true;
                 Ok(Some("SessionFinished"))
             }
-            Parsed::VadStart => {
-                self.accumulator.vad_start();
-                self.emit();
-                Ok(None)
-            }
-            Parsed::Interim(text) => {
-                self.accumulator.interim(text);
-                self.emit();
-                Ok(None)
-            }
-            Parsed::Final(text) => {
-                self.accumulator.final_result(text);
+            Parsed::Segments(segments) => {
+                self.accumulator.update(segments);
                 self.emit();
                 Ok(None)
             }
@@ -1140,8 +1083,8 @@ impl DoubaoImeSession {
     }
 
     /// 边录边推一段 PCM（16k/mono/PCM16），并即时把中间稿回调出去。
-    pub async fn push(&mut self, samples: &[i16]) -> Result<(), String> {
-        self.push_samples(samples).await.map_err(|error| error.user_facing().message)
+    pub async fn push(&mut self, samples: &[i16]) -> Result<(), DoubaoImeError> {
+        self.push_samples(samples).await.map_err(DoubaoImeError::user_facing)
     }
 
     async fn push_samples(&mut self, samples: &[i16]) -> Result<(), DoubaoImeError> {
@@ -1178,9 +1121,9 @@ impl DoubaoImeSession {
         Ok(())
     }
 
-    /// 结束会话：补一个 LAST 帧 → FinishSession → 读到底，返回整段文本。
-    pub async fn finish(self, timeout: Duration) -> Result<String, String> {
-        self.finish_result(timeout).await.map_err(|error| error.user_facing().message)
+    /// 结束会话：补一个 LAST 帧 → FinishSession → 读到底，返回整段文本（没识别到字时为空串）。
+    pub async fn finish(self, timeout: Duration) -> Result<String, DoubaoImeError> {
+        self.finish_result(timeout).await.map_err(DoubaoImeError::user_facing)
     }
 
     async fn finish_result(mut self, timeout: Duration) -> Result<String, DoubaoImeError> {
@@ -1190,7 +1133,7 @@ impl DoubaoImeSession {
                 self.writer.send(Message::Close(Some(CloseFrame { code: CloseCode::Normal, reason: "".into() }))),
             )
             .await;
-            return self.finish_accumulator();
+            return Ok(self.current_text());
         }
         let deadline = Instant::now() + timeout + Duration::from_secs(3);
         let silent = vec![0i16; FRAME_SAMPLES];
@@ -1207,15 +1150,7 @@ impl DoubaoImeSession {
                 }
             }
         }
-        self.finish_accumulator()
-    }
-
-    fn finish_accumulator(mut self) -> Result<String, DoubaoImeError> {
-        let text = self.accumulator.finish();
-        if text.is_empty() {
-            return Err(DoubaoImeError::server("豆包输入法语音会话已结束，但没有识别结果"));
-        }
-        Ok(text)
+        Ok(self.current_text())
     }
 
     pub async fn cancel(mut self) {
@@ -1232,7 +1167,6 @@ impl DoubaoImeSession {
 mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
-    use std::collections::BTreeMap;
     use tokio::sync::oneshot;
 
     fn text_response(message_type: &str, status_message: &str, result_json: Option<&str>) -> Vec<u8> {
@@ -1290,67 +1224,82 @@ mod tests {
 
     #[test]
     fn 响应解析_中间稿_最终稿_失败() {
-        let interim =
-            text_response("ASRResponse", "", Some(r#"{"results":[{"text":"你好","is_interim":true}],"extra":{}}"#));
-        assert_eq!(parse_response(&interim).unwrap(), Parsed::Interim("你好".into()));
+        let interim = text_response(
+            "ASRResponse",
+            "",
+            Some(r#"{"results":[{"text":"你好","is_interim":true,"index":0}],"extra":{}}"#),
+        );
+        assert_eq!(parse_response(&interim).unwrap(), Parsed::Segments(vec![(0, "你好".into())]));
         let final_frame = text_response(
             "ASRResponse",
             "",
-            Some(r#"{"results":[{"text":"你好世界。","is_interim":false,"is_vad_finished":true}],"extra":{}}"#),
+            Some(
+                r#"{"results":[{"text":"你好世界。","is_interim":false,"is_vad_finished":true,"index":0},{"text":"我","is_interim":true,"index":1}],"extra":{}}"#,
+            ),
         );
-        assert_eq!(parse_response(&final_frame).unwrap(), Parsed::Final("你好世界。".into()));
+        assert_eq!(
+            parse_response(&final_frame).unwrap(),
+            Parsed::Segments(vec![(0, "你好世界。".into()), (1, "我".into())]),
+            "一帧带多段时每段都要收"
+        );
+        let blank = text_response("ASRResponse", "", Some(r#"{"results":[{"text":"","index":0}]}"#));
+        assert_eq!(parse_response(&blank).unwrap(), Parsed::Heartbeat, "空文本不清掉已出的字");
+        let unnumbered = text_response("ASRResponse", "", Some(r#"{"results":[{"text":"你好"}]}"#));
+        assert!(parse_response(&unnumbered).unwrap_err().message.contains("缺少分段序号"));
         let failed = text_response("SessionFailed", "鉴权失败", None);
         assert_eq!(parse_response(&failed).unwrap(), Parsed::Failed("SessionFailed".into()));
         let heartbeat = text_response("ASRResponse", "", Some(r#"{"extra":{"packet_number":1}}"#));
         assert_eq!(parse_response(&heartbeat).unwrap(), Parsed::Heartbeat);
     }
 
-    #[test]
-    fn 累积_最终稿延续中间稿时只取最终稿() {
+    fn accumulate(frames: &[(u64, &str)]) -> String {
         let mut accumulator = Accumulator::default();
-        accumulator.interim("今天天气不错".into());
-        accumulator.interim("今天天气不错，我们一起去公园散步".into());
-        accumulator.final_result("今天天气不错，我们一起去公园散步吧。".into());
-        assert_eq!(accumulator.finish(), "今天天气不错，我们一起去公园散步吧。");
+        for (index, text) in frames {
+            accumulator.update(vec![(*index, text.to_string())]);
+        }
+        accumulator.snapshot()
     }
 
     #[test]
-    fn 累积_新段中间稿无公共前缀时保留上一段() {
-        let mut accumulator = Accumulator::default();
-        accumulator.interim("好的。".into());
-        accumulator.interim("我们明天下午三点开会".into());
-        accumulator.final_result("我们明天下午三点开会。".into());
-        assert_eq!(accumulator.finish(), "好的。我们明天下午三点开会。");
+    fn 累积_同段首字被改写_不重复整段() {
+        // 2026-12-22 真实服务的返回顺序（合成语音）：同一段的开头在「看看 / 呃 / 呵呵」之间来回改写
+        assert_eq!(
+            accumulate(&[
+                (0, "看看这两个需求"),
+                (0, "呃，看看这两个需求，呃一个"),
+                (0, "呵呵，看看这两个需求，呃，一个是丢手"),
+                (0, "呃，看看这两个需求，呃，一个是丢首字的问题。"),
+                (1, "我"),
+                (1, "我们先改这个，我们再改那个。"),
+            ]),
+            "呃，看看这两个需求，呃，一个是丢首字的问题。我们先改这个，我们再改那个。"
+        );
     }
 
     #[test]
-    fn 累积_同长度修订中间稿时使用最新内容() {
-        let mut accumulator = Accumulator::default();
-        accumulator.interim("今天天汽不错".into());
-        accumulator.interim("今天天气不错".into());
-        accumulator.final_result("今天天气不错。".into());
-        assert_eq!(accumulator.finish(), "今天天气不错。");
+    fn 累积_两段同一个字开头_前一段不被盖掉() {
+        assert_eq!(
+            accumulate(&[(0, "呃，看看这两个需求"), (1, "呃"), (1, "呃，一个是丢首字的问题。")]),
+            "呃，看看这两个需求呃，一个是丢首字的问题。"
+        );
     }
 
     #[test]
-    fn 累积_最终稿只是末段短句时补上前面中间稿() {
-        let mut accumulator = Accumulator::default();
-        let long = "第一句话，今天天气不错。第二句话，明天开会。第五句话，谢谢大家的配合，我们。";
-        accumulator.interim(long.to_string());
-        accumulator.interim("明天".into());
-        accumulator.final_result("明天见。".into());
-        assert_eq!(accumulator.finish(), format!("{long}明天见。"));
+    fn 累积_前一段晚到的定稿_只改前一段() {
+        assert_eq!(accumulate(&[(0, "今天天汽不错"), (1, "明天见"), (0, "今天天气不错。")]), "今天天气不错。明天见");
     }
 
     fn response_with_interim(text: &str) -> Vec<u8> {
-        let payload = json!({ "results": [{ "text": text, "is_interim": true }], "extra": {} }).to_string();
+        let payload = json!({ "results": [{ "text": text, "is_interim": true, "index": 0 }], "extra": {} }).to_string();
         text_response("ASRResponse", "", Some(&payload))
     }
 
-    fn response_with_final(text: &str) -> Vec<u8> {
-        let payload =
-            json!({ "results": [{ "text": text, "is_interim": false, "is_vad_finished": true }], "extra": {} })
-                .to_string();
+    fn response_with_final(index: u64, text: &str) -> Vec<u8> {
+        let payload = json!({
+            "results": [{ "text": text, "is_interim": false, "is_vad_finished": true, "index": index }],
+            "extra": {},
+        })
+        .to_string();
         text_response("ASRResponse", "", Some(&payload))
     }
 
@@ -1417,12 +1366,12 @@ mod tests {
                     }
                     "FinishSession" => {
                         if behavior.large_interim {
-                            let _ = ws.send(Message::binary(response_with_final("结束。"))).await;
+                            let _ = ws.send(Message::binary(response_with_final(1, "结束。"))).await;
                         } else if behavior.final_extends {
-                            let _ = ws.send(Message::binary(response_with_final("你好世界。"))).await;
+                            let _ = ws.send(Message::binary(response_with_final(0, "你好世界。"))).await;
                         } else {
                             let _ = ws.send(Message::binary(response_with_interim("很长的前面内容。"))).await;
-                            let _ = ws.send(Message::binary(response_with_final("明天见。"))).await;
+                            let _ = ws.send(Message::binary(response_with_final(1, "明天见。"))).await;
                         }
                         let _ = ws.send(Message::binary(text_response("SessionFinished", "", None))).await;
                         break;
@@ -1483,7 +1432,7 @@ mod tests {
                             let _ = ws.send(Message::binary(response_with_interim("你好世界"))).await;
                         }
                         "FinishSession" => {
-                            let _ = ws.send(Message::binary(response_with_final("你好世界。"))).await;
+                            let _ = ws.send(Message::binary(response_with_final(0, "你好世界。"))).await;
                             let _ = ws.send(Message::binary(text_response("SessionFinished", "", None))).await;
                             break;
                         }
@@ -1545,7 +1494,7 @@ mod tests {
         let config = test_config(endpoint);
         let samples = vec![0i16; FRAME_SAMPLES * 2];
         let text = transcribe_pcm(&config, &samples).await.unwrap();
-        assert_eq!(text, "你好世界很长的前面内容。明天见。");
+        assert_eq!(text, "很长的前面内容。明天见。");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1682,7 +1631,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let error = session.push(&vec![0i16; FRAME_SAMPLES]).await.expect_err("服务端提前结束时应停止推流");
 
-        assert!(error.contains("服务端提前结束了本次会话"), "{error}");
+        assert!(error.message.contains("服务端提前结束了本次会话"), "{error}");
+        assert!(session.ended_by_server());
         assert_eq!(session.current_text(), "你好");
         let methods = timeout(Duration::from_secs(2), methods_rx).await.unwrap().unwrap();
         assert_eq!(methods.iter().filter(|method| *method == "TaskRequest").count(), 1);
