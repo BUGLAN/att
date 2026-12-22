@@ -5,7 +5,7 @@
 //! 订阅 `floating:state`、挂载时 `get_floating_state` 拉取最近状态、关闭走 `hide_floating_window`。
 //!
 //! 摇动唤出（设置里开启）：左右摇鼠标时在摇动处出现「錄」印章（[`summon`]），点一下在原地开始录音、
-//! 再点一下结束；几秒不点自动消失。其余方式开始的录音仍在屏幕底部居中。
+//! 再点一下结束；不点就按设置的秒数自动消失。其余方式开始的录音仍在屏幕底部居中。
 //! 点击不能让本应用变成前台：录音的输出目标是「开始时的前台应用」，被抢走焦点文字就进不了原输入框。
 //!
 //! 点击穿透：窗口比胶囊大一圈（给入场位移和生长留位置），透明的部分不能挡住下面应用的点击——
@@ -255,8 +255,8 @@ fn is_settled(state: Option<&Value>) -> bool {
     matches!(phase_of(state), "idle" | "complete" | "error" | "notice")
 }
 
-/// 摇动鼠标唤出：在摇动处显示一枚「錄」印章，等用户点。会话进行中、或已经唤出时忽略。
-pub(crate) fn summon(app: &AppHandle, x: f64, y: f64) {
+/// 摇动鼠标唤出：在摇动处显示一枚「錄」印章，等用户点，`hold` 这么久没点就收起。会话进行中、或已经唤出时忽略。
+pub(crate) fn summon(app: &AppHandle, x: f64, y: f64, hold: Duration) {
     if !is_settled(Some(&last_state())) {
         return;
     }
@@ -267,7 +267,7 @@ pub(crate) fn summon(app: &AppHandle, x: f64, y: f64) {
         // 上一段的结果还没收起：直接挪过来
         place(&window);
     }
-    update(app, json!({ "phase": "summon" }), true);
+    update(app, json!({ "phase": "summon", "hold_ms": hold.as_millis() as u64 }), true);
 }
 
 /// 点了唤出的印章：马上要开始的录音留在原地。

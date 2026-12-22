@@ -27,8 +27,6 @@ export const SUCCESS_HOLD_MS = 1400
 export const FAILURE_HOLD_MS = 3200
 // 切换预设的提示：读完预设名就收
 export const NOTICE_HOLD_MS = 1600
-// 摇动唤出的印章等人点多久（光标本来就停在它上面，悬停不延长）
-export const SUMMON_HOLD_MS = 4000
 
 /**
  * 声纹门限：后端 recording:level = RMS × 6（夹到 0..1），0.19 ≈ -30 dBFS。
@@ -86,13 +84,14 @@ function working(seal, { text = '', pending = '', busy = false }) {
 }
 
 /**
- * @param {{ phase?: string, mode?: string, text?: string, pending?: number, draft?: string, ok?: boolean }} state
+ * @param {{ phase?: string, mode?: string, text?: string, pending?: number, draft?: string, ok?: boolean, hold_ms?: number }} state
  *   pending：录音中 text 末尾未确认的字数（只有流式有，多段的分段结果都是定稿）
+ *   hold_ms：摇动唤出的印章多久没点就收起（设置里的秒数）
  *   draft：进入优化时的转写原文，照常显示；优化阶段的 text 一律不显示
  * @param {{ previousText?: string }} session 本次会话上一次显示的文字：
  *   松开后进入「轉」时后端不再带文字，沿用它撑住胶囊直到结束。
  */
-export function deriveFloatingView({ phase, mode, text, pending, draft, ok } = {}, { previousText = '' } = {}) {
+export function deriveFloatingView({ phase, mode, text, pending, draft, ok, hold_ms: holdMs } = {}, { previousText = '' } = {}) {
   switch (phase) {
     case 'recording':
       // 单段模式录完才识别：录音中只有印章
@@ -105,7 +104,8 @@ export function deriveFloatingView({ phase, mode, text, pending, draft, ok } = {
       return working('converting', { text: pending, busy: true })
     }
     case 'summon':
-      return { ...working('summon', {}), cancellable: false, hideAfterMs: SUMMON_HOLD_MS }
+      // 等人点多久由设置决定；光标本来就停在印章上，悬停不延长
+      return { ...working('summon', {}), cancellable: false, hideAfterMs: holdMs }
     case 'notice':
       return result('preset', NOTICE_HOLD_MS, '', String(text || ''))
     case 'complete':

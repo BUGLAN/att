@@ -7,7 +7,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { mouseShakeRoundOptions } from '../src/components/settings/mouseShake.mjs'
+import { MOUSE_SHAKE_HOLD_SECONDS, MOUSE_SHAKE_ROUNDS, optionsWithCurrent } from '../src/components/settings/mouseShake.mjs'
 import {
   NUMERIC_SETTINGS_DEFAULTS,
   TRANSIENT_CREDENTIAL_FIELDS,
@@ -37,7 +37,8 @@ const SERVER_SETTINGS = {
   silence_threshold: 2.5,
   silence_level: -35,
   mouse_shake_enabled: true,
-  mouse_shake_rounds: 1.5
+  mouse_shake_rounds: 1.5,
+  mouse_shake_hold_seconds: 5
 }
 
 test('往返：载荷的每个字段都由表单写出，数字字段都是有限数', () => {
@@ -136,14 +137,17 @@ test('快捷键按字段交给调用方归一', () => {
   }
 })
 
-test('摇动鼠标唤出：开关与阈值原样往返，旧数据缺字段为关闭、1 个来回', () => {
+test('摇动鼠标唤出：开关、阈值、自动消失秒数原样往返，旧数据缺字段为关闭、1 个来回、3 秒', () => {
   const payload = buildSettingsPayload(normalizeSettingsForm(SERVER_SETTINGS))
   assert.equal(payload.mouse_shake_enabled, true)
   assert.equal(payload.mouse_shake_rounds, 1.5)
+  assert.equal(payload.mouse_shake_hold_seconds, 5)
   const legacy = buildSettingsPayload(normalizeSettingsForm({}))
   assert.equal(legacy.mouse_shake_enabled, false)
   assert.equal(legacy.mouse_shake_rounds, 1)
+  assert.equal(legacy.mouse_shake_hold_seconds, 3)
 
-  assert.deepEqual(mouseShakeRoundOptions(1), [0.75, 1, 1.5, 2, 2.5, 3, 4])
-  assert.deepEqual(mouseShakeRoundOptions(1.25), [0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4], '不在档位里的值也要能显示')
+  assert.deepEqual(optionsWithCurrent(MOUSE_SHAKE_ROUNDS, 1), [0.75, 1, 1.5, 2, 2.5, 3, 4])
+  assert.deepEqual(optionsWithCurrent(MOUSE_SHAKE_ROUNDS, 1.25), [0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4], '不在档位里的值也要能显示')
+  assert.ok(MOUSE_SHAKE_HOLD_SECONDS.includes(3), '默认的 3 秒在档位里')
 })

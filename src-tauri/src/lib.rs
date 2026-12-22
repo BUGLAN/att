@@ -586,6 +586,7 @@ fn start_hotkey_listener(
 
 /// 摇动鼠标唤出录音：开关与阈值随设置即时生效，关闭时不监听鼠标。
 fn start_shake_watcher(app: tauri::AppHandle, core: Arc<CoreState>) {
+    let hold_core = core.clone();
     let rounds = move || {
         let settings = core.settings();
         settings.mouse_shake_enabled.then_some(settings.mouse_shake_rounds)
@@ -593,7 +594,8 @@ fn start_shake_watcher(app: tauri::AppHandle, core: Arc<CoreState>) {
     let on_shake = move |x, y| {
         // 不在鼠标监听线程里操作窗口：回调超时监听会被系统停用
         let app = app.clone();
-        std::thread::spawn(move || floating::summon(&app, x, y));
+        let hold = Duration::from_secs_f64(hold_core.settings().mouse_shake_hold_seconds);
+        std::thread::spawn(move || floating::summon(&app, x, y, hold));
     };
     if let Err(error) = att_hotkey::shake::watch(rounds, on_shake) {
         tracing::error!("摇动鼠标监听线程启动失败: {error}");

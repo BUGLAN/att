@@ -183,6 +183,7 @@ export const useSettingsStore = defineStore('settings', () => {
     silence_level: -40,
     mouse_shake_enabled: false,
     mouse_shake_rounds: 1,
+    mouse_shake_hold_seconds: 3,
     default_preset_id: null,
     last_used_preset_id: null
   })

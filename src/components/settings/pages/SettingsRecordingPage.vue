@@ -46,6 +46,14 @@
             <option v-for="rounds in shakeRoundOptions" :key="rounds" :value="rounds">{{ rounds }} 个来回</option>
           </BaseSelect>
         </div>
+        <div v-if="form.mouse_shake_enabled" class="setting-item" title="图标出现后，这么久没点就自动消失">
+          <div class="setting-info">
+            <span class="setting-label">不点击自动消失</span>
+          </div>
+          <BaseSelect v-model.number="form.mouse_shake_hold_seconds" aria-label="不点击自动消失">
+            <option v-for="seconds in shakeHoldOptions" :key="seconds" :value="seconds">{{ seconds }} 秒</option>
+          </BaseSelect>
+        </div>
       </div>
     </section>
   </div>
@@ -55,8 +63,9 @@
 import { computed, inject } from 'vue'
 import BaseSelect from '@/components/common/BaseSelect.vue'
 import { SETTINGS_CTX } from '../settingsContext.js'
-import { mouseShakeRoundOptions } from '../mouseShake.mjs'
+import { MOUSE_SHAKE_HOLD_SECONDS, MOUSE_SHAKE_ROUNDS, optionsWithCurrent } from '../mouseShake.mjs'
 
 const { form, audioInputDevices } = inject(SETTINGS_CTX)
-const shakeRoundOptions = computed(() => mouseShakeRoundOptions(form.value.mouse_shake_rounds))
+const shakeRoundOptions = computed(() => optionsWithCurrent(MOUSE_SHAKE_ROUNDS, form.value.mouse_shake_rounds))
+const shakeHoldOptions = computed(() => optionsWithCurrent(MOUSE_SHAKE_HOLD_SECONDS, form.value.mouse_shake_hold_seconds))
 </script>

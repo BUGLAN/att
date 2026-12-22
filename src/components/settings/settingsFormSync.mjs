@@ -143,7 +143,8 @@ export const NUMERIC_SETTINGS_DEFAULTS = Object.freeze({
   wetype_asr_pid: 0,
   silence_threshold: 1.5,
   silence_level: -40,
-  mouse_shake_rounds: 1
+  mouse_shake_rounds: 1,
+  mouse_shake_hold_seconds: 3
 })
 
 /** 有限数原样返回；空串、空白、非数字字符串、NaN / Infinity、null 都返回 null。 */
@@ -269,7 +270,8 @@ export function normalizeSettingsForm(value = {}, { previous = {}, normalizeHotk
     silence_threshold: value.silence_threshold ?? 1.5,
     silence_level: value.silence_level ?? -40,
     mouse_shake_enabled: value.mouse_shake_enabled === true,
-    mouse_shake_rounds: value.mouse_shake_rounds ?? 1
+    mouse_shake_rounds: value.mouse_shake_rounds ?? 1,
+    mouse_shake_hold_seconds: value.mouse_shake_hold_seconds ?? 3
   }
 }
 
@@ -346,7 +348,8 @@ export function buildSettingsPayload(form = {}, { saved = {}, normalizeHotkey = 
     silence_threshold: number('silence_threshold'),
     silence_level: number('silence_level'),
     mouse_shake_enabled: form.mouse_shake_enabled === true,
-    mouse_shake_rounds: number('mouse_shake_rounds')
+    mouse_shake_rounds: number('mouse_shake_rounds'),
+    mouse_shake_hold_seconds: number('mouse_shake_hold_seconds')
   }
 
   // 明文 Token 只在「用户确实输入了」时才提交：

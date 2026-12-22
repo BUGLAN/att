@@ -261,12 +261,13 @@ test('新会话判定：从收起进入工作态，或流式在「轉」时直�
 })
 
 test('摇动唤出：錄一枚、不能取消、到点自动收起；点了之后在同一枚胶囊上开始录音', () => {
-  const summon = deriveFloatingView({ phase: 'summon' })
+  const summon = deriveFloatingView({ phase: 'summon', hold_ms: 3000 })
   assert.equal(summon.glyph, '錄')
   assert.equal(summon.active, true)
   assert.equal(summon.text, '')
   assert.equal(summon.cancellable, false)
-  assert.equal(summon.hideAfterMs, 4000)
+  assert.equal(summon.hideAfterMs, 3000)
+  assert.equal(deriveFloatingView({ phase: 'summon', hold_ms: 8000 }).hideAfterMs, 8000, '时长跟着设置走')
 
   const listening = deriveFloatingView({ phase: 'recording', mode: 'streaming' })
   assert.equal(startsNewSession({ wasActive: false, prevSeal: 'idle', next: summon }), true, '唤出重放入场动效')

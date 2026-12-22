@@ -76,6 +76,8 @@ pub const CLIPBOARD_PANEL_WIDTH_RANGE: (i64, i64) = (720, 3840);
 
 /// 摇动鼠标唤出录音的阈值范围（左右来回的次数）。
 pub const MOUSE_SHAKE_ROUNDS_RANGE: (f64, f64) = (0.75, 4.0);
+/// 唤出的录音图标等人点击的时长范围（秒）。
+pub const MOUSE_SHAKE_HOLD_SECONDS_RANGE: (f64, f64) = (1.0, 30.0);
 
 /// 设置修订号：默认值变更需要升级旧数据时加一，并在 [`upgrade_legacy_defaults`] 里补一步。
 /// 2：豆包接入点改为 bigmodel_async；强制断句静音时长 0 → 800ms（0 时服务端按语义分段，
@@ -206,6 +208,8 @@ pub struct UserSettings {
     pub mouse_shake_enabled: bool,
     /// 摇几个来回才唤出，见 [`MOUSE_SHAKE_ROUNDS_RANGE`]
     pub mouse_shake_rounds: f64,
+    /// 唤出后多少秒不点就自动消失，见 [`MOUSE_SHAKE_HOLD_SECONDS_RANGE`]
+    pub mouse_shake_hold_seconds: f64,
     // ---- 提示词 ----
     pub default_preset_id: Option<String>,
     pub last_used_preset_id: Option<String>,
@@ -284,6 +288,7 @@ impl UserSettings {
             silence_level: -40,
             mouse_shake_enabled: false,
             mouse_shake_rounds: 1.0,
+            mouse_shake_hold_seconds: 3.0,
             default_preset_id: None,
             last_used_preset_id: None,
             rewrite_preset_id: None,
@@ -786,6 +791,14 @@ pub fn apply_settings_update(
                     return Err(format!("字段 mouse_shake_rounds 必须在 {min}~{max} 之间"));
                 }
                 settings.mouse_shake_rounds = rounds;
+            }
+            "mouse_shake_hold_seconds" => {
+                let seconds = value.as_f64().ok_or_else(|| type_error("数字"))?;
+                let (min, max) = MOUSE_SHAKE_HOLD_SECONDS_RANGE;
+                if !(min..=max).contains(&seconds) {
+                    return Err(format!("字段 mouse_shake_hold_seconds 必须在 {min}~{max} 秒之间"));
+                }
+                settings.mouse_shake_hold_seconds = seconds;
             }
 
             // ---- 布尔键 ----
@@ -1768,6 +1781,7 @@ mod tests {
         let mut settings: UserSettings = serde_json::from_value(json!({})).unwrap();
         assert!(!settings.mouse_shake_enabled);
         assert_eq!(settings.mouse_shake_rounds, 1.0);
+        assert_eq!(settings.mouse_shake_hold_seconds, 3.0);
 
         let body = json!({ "mouse_shake_enabled": true, "mouse_shake_rounds": 0.75 });
         apply_settings_update(&mut settings, &body, Platform::Macos, &crypto).unwrap();
@@ -1780,6 +1794,16 @@ mod tests {
             assert!(error.contains("mouse_shake_rounds"), "{error}");
         }
         assert_eq!(settings.mouse_shake_rounds, 0.75);
+
+        let body = json!({ "mouse_shake_hold_seconds": 5 });
+        apply_settings_update(&mut settings, &body, Platform::Macos, &crypto).unwrap();
+        assert_eq!(settings.mouse_shake_hold_seconds, 5.0);
+        for bad in [json!(0), json!(31), json!("3")] {
+            let body = json!({ "mouse_shake_hold_seconds": bad });
+            let error = apply_settings_update(&mut settings, &body, Platform::Macos, &crypto).unwrap_err();
+            assert!(error.contains("mouse_shake_hold_seconds"), "{error}");
+        }
+        assert_eq!(settings.mouse_shake_hold_seconds, 5.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
