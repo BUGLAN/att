@@ -8,6 +8,9 @@
 //! - macOS：只读的鼠标事件监听（只在开启时存在），系统有移动才回调，平时零开销；
 //! - Windows：开启时定时读光标位置，静止时放慢。不用 WH_MOUSE_LL：那个钩子串在系统的鼠标输入路径上，
 //!   本进程一卡，整个系统的光标跟着卡。
+//!
+//! 其他平台没有监听实现，判定逻辑只在单元测试里用到。
+#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
