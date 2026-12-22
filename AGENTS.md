@@ -45,7 +45,7 @@ src-tauri/
   crates/att-storage/  无业务依赖的原子文件 / JSON 原语，供 att-core 与本地引擎共用
   crates/att-server/   axum 数据面（仅回环），只提供前端在用的接口和 README 写明的外部转写接口
   crates/att-audio/    cpal 麦克风采集
-  crates/att-hotkey/   全局热键（macOS CGEventTap / Windows RegisterHotKey + WH_KEYBOARD_LL）
+  crates/att-hotkey/   全局热键（macOS CGEventTap / Windows RegisterHotKey + WH_KEYBOARD_LL）；摇动鼠标检测（shake.rs）
 src/                   Vue 前端；桌面能力与 HTTP 按 §3 第 5 条的包装层约定访问
 prompts/*.txt          内置提示词预设（只读，打包时作为资源随包）；用户自定义预设在 data/custom_prompts.json
 src-tauri/resources/sherpa-onnx/  打包时由 scripts/prepare-sherpa-onnx.mjs 下载的推理库（不入库，随包分发）
@@ -91,6 +91,7 @@ models/                本地模型（不入库）：faster-whisper-<短名>/（
 | 图片写剪贴板 | Windows 上必须自己写 `CF_DIB`(BI_RGB) + `CF_DIBV5`(BI_RGB) + `PNG`（`src-tauri/src/clipboard_image.rs`）；换回 arboard 的 BI_BITFIELDS 写法会让 Chromium 系应用粘不出图 |
 | 同时开着两个实例 | 开发态 `tauri dev` 与已安装版（任意版本）同时运行会一起响应全局热键，同一段录音各自识别、各自输出，输入框里出现两遍；单实例靠 single-instance 插件 + 应用数据目录的 `.instance.lock` 文件锁（`src-tauri/src/instance_lock.rs`），后启动的进程会直接退出。旧版本没有文件锁，开发前先退出已安装的版本 |
 | 新增模拟按键 | 自动输入 / 粘贴等自己发出的键盘事件必须打 `att_hotkey::SYNTHETIC_EVENT_TAG`（macOS `EVENT_SOURCE_USER_DATA`、Windows `dwExtraInfo`），否则热键监听会把它清零的修饰键当成用户松开，按住录音时被打断又自动开新一段 |
+| 悬浮窗不能抢焦点 | 点摇动唤出的印章会开始录音，输出目标取的是那一刻的前台应用；悬浮窗必须 `focusable(false)`，macOS 另要 `_setPreventsActivation:`（`src-tauri/src/floating.rs`），少一个点一下前台就变成本应用，文字进不了原输入框 |
 | 剪贴板偶发写失败 | 剪贴板同一时刻只允许一个线程打开，写入要重试；失败发生在 `EmptyClipboard` 之后会把用户剪贴板清空 |
 | 录音文件格式 | 新录音落盘为 FLAC（`audio::write_recording_16k`），旧录音仍是 WAV；读录音一律走 `audio::read_audio_16k_mono`（按扩展名分派），回放端点按扩展名给 Content-Type |
 | 记录 / 剪贴板列表有内存索引 | `RecordRepo` / `ClipboardRepo` 的列表、搜索、去重走 `storage::dir_index`，靠目录修改时间发现外部增删；别绕过仓库原地改写 `data/records/`、`data/clipboard/` 里的文件（原地改内容不会被发现，需重启） |

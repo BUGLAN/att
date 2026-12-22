@@ -4,11 +4,16 @@
 //! 页面 floating.html 里的 `window.floatingAPI` 由 floating.js 在 Tauri 下垫片实现：
 //! 订阅 `floating:state`、挂载时 `get_floating_state` 拉取最近状态、关闭走 `hide_floating_window`。
 //!
+//! 摇动唤出（设置里开启）：左右摇鼠标时在摇动处出现「錄」印章（[`summon`]），点一下在原地开始录音、
+//! 再点一下结束；几秒不点自动消失。其余方式开始的录音仍在屏幕底部居中。
+//! 点击不能让本应用变成前台：录音的输出目标是「开始时的前台应用」，被抢走焦点文字就进不了原输入框。
+//!
 //! 点击穿透：窗口比胶囊大一圈（给入场位移和生长留位置），透明的部分不能挡住下面应用的点击——
 //! 用户多半正对着屏幕底部的输入框说话。页面上报胶囊所在区域（`floating_hit_rect`），
 //! 窗口显示期间按光标是否落在胶囊上切换 `set_ignore_cursor_events`。
 
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -29,6 +34,13 @@ const HIT_MARGIN: f64 = 4.0;
 static LAST_STATE: Mutex<Option<Value>> = Mutex::new(None);
 /// 胶囊在窗口里的区域 [x, y, 宽, 高]（CSS px，相对窗口左上角）；None = 胶囊不可见，整窗穿透
 static HIT_RECT: Mutex<Option<[f64; 4]>> = Mutex::new(None);
+
+/// 只有一枚印章时，胶囊中心离窗口顶边多远：窗口高 − 贴底边距 8 − 胶囊 42 的一半（floating.css）
+const SEAL_CENTER_Y: f64 = HEIGHT - 8.0 - 21.0;
+/// 摇动唤出的位置（全局坐标：macOS 为点，Windows 为物理像素）；None = 屏幕底部居中
+static ANCHOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+/// 点了唤出的印章：接下来开始的这段录音留在原地
+static STAY: AtomicBool = AtomicBool::new(false);
 
 /// 窗口显示时唤醒点击穿透循环（Notify 会留住一次唤醒，不怕循环还没开始等）
 fn shown_signal() -> &'static Notify {
@@ -55,15 +67,17 @@ pub(crate) fn create(app: &AppHandle) -> tauri::Result<()> {
         // 不抢焦点的窗口上，✕ 第一下点击就要生效
         .accept_first_mouse(true)
         .shadow(false)
+        // 永远不接收键盘焦点：点唤出的印章时，输入光标要留在原来的输入框里
+        .focusable(false)
         .visible(false);
     // Windows：tao 0.37.1 起，用 `.focused(false)` 创建的窗口在后续 `show()` 时会被激活（tao PR #1342），
     // 悬浮窗一出现就抢走前台焦点，输出阶段复核「前台窗口仍是录音开始时的那个」必然失败（#100），
-    // 结果只写剪贴板、进不了原输入框。`.focusable(false)` 让 tao 给窗口加 `WS_EX_NOACTIVATE`，
+    // 结果只写剪贴板、进不了原输入框。上面的 `.focusable(false)` 让 tao 给窗口加 `WS_EX_NOACTIVATE`，
     // 显示（`ShowWindow(SW_SHOW)`）不再激活窗口；显隐仍走 `window.show()` / `hide()`，
     // 保证 tao 的可见性缓存与点击穿透循环一致。
-    #[cfg(windows)]
-    let builder = builder.focusable(false);
     let window = builder.build()?;
+    #[cfg(target_os = "macos")]
+    prevent_activation(&window);
     tracing::debug!(
         "悬浮窗创建成功：label={LABEL} size={:?} visible={:?}",
         window.outer_size().ok(),
@@ -71,6 +85,25 @@ pub(crate) fn create(app: &AppHandle) -> tauri::Result<()> {
     );
     tauri::async_runtime::spawn(click_through_loop(app.clone()));
     Ok(())
+}
+
+/// macOS：点这个窗口不激活本应用。`focusable(false)` 只管键盘焦点，普通窗口被点一下仍会把应用带到前台；
+/// 系统只给 NSPanel 开放了「点击不激活」，而 tao 建的是 NSWindow，这里直接设面板内部用的同一个开关
+/// （2026-12 实测：不设时点击后前台变成本应用，设了以后前台不变、点击照常收到）。
+#[cfg(target_os = "macos")]
+fn prevent_activation(window: &tauri::WebviewWindow) {
+    use objc2::runtime::AnyObject;
+    use objc2::{msg_send, sel};
+    let Ok(ns_window) = window.ns_window() else { return };
+    let ns_window = ns_window as *mut AnyObject;
+    unsafe {
+        let supported: bool = msg_send![ns_window, respondsToSelector: sel!(_setPreventsActivation:)];
+        if supported {
+            let _: () = msg_send![ns_window, _setPreventsActivation: true];
+        } else {
+            tracing::error!("系统不支持「点击不激活」，点悬浮窗会抢走前台焦点");
+        }
+    }
 }
 
 /// 页面上报胶囊区域（尺寸变化、进入 / 退出淡出时）。
@@ -158,6 +191,46 @@ fn position_bottom_center(window: &tauri::WebviewWindow) {
     let _ = window.set_position(tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32));
 }
 
+/// 放到该在的位置：摇动唤出的在摇动处，其余在屏幕底部居中。
+fn place(window: &tauri::WebviewWindow) {
+    let anchor = ANCHOR.lock().ok().and_then(|anchor| *anchor);
+    match anchor {
+        Some(point) => place_at(window, point, false),
+        None => position_bottom_center(window),
+    }
+}
+
+/// 让印章中心落在 `point`；`fit` 时整个窗口收进屏幕（录音后胶囊要向两侧展开，靠边时不能伸出去）。
+fn place_at(window: &tauri::WebviewWindow, point: (f64, f64), fit: bool) {
+    let Some(monitor) = window.monitor_from_point(point.0, point.1).ok().flatten() else {
+        tracing::warn!("悬浮窗定位：({:.0}, {:.0}) 不在任何显示器上，改到屏幕底部", point.0, point.1);
+        return position_bottom_center(window);
+    };
+    let scale = monitor.scale_factor();
+    let area = monitor.work_area();
+    // 与 position_bottom_center 同一套坐标换算：macOS 的全局坐标是点，Windows 是物理像素
+    let (unit, to_global) = if cfg!(target_os = "macos") { (1.0, 1.0 / scale) } else { (scale, 1.0) };
+    let area = [
+        area.position.x as f64 * to_global,
+        area.position.y as f64 * to_global,
+        area.size.width as f64 * to_global,
+        area.size.height as f64 * to_global,
+    ];
+    let (x, y) = anchored_origin(point, unit, fit.then_some(area));
+    tracing::debug!("悬浮窗定位：摇动处 ({:.0}, {:.0}) → ({x:.0}, {y:.0})", point.0, point.1);
+    #[cfg(target_os = "macos")]
+    let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+    #[cfg(not(target_os = "macos"))]
+    let _ = window.set_position(tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32));
+}
+
+/// 印章中心在 `point` 时窗口左上角的位置；`unit` 是一个 CSS 像素对应几个坐标单位，`area` 给了就收进去。
+fn anchored_origin(point: (f64, f64), unit: f64, area: Option<[f64; 4]>) -> (f64, f64) {
+    let (x, y) = (point.0 - WIDTH / 2.0 * unit, point.1 - SEAL_CENTER_Y * unit);
+    let Some([left, top, width, height]) = area else { return (x, y) };
+    (x.min(left + width - WIDTH * unit).max(left), y.min(top + height - HEIGHT * unit).max(top))
+}
+
 fn monitor_under_cursor(window: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
     let cursor = window.cursor_position().ok()?;
     // macOS：tao 把光标坐标按主显示器缩放放大成了物理像素，查显示器却按点比（CGDisplayBounds），先除回去
@@ -180,6 +253,40 @@ fn phase_of(state: Option<&Value>) -> &str {
 /// 会话已结束（待命 / 成 / 敗 / 切换预设的提示）：只有这时才允许悬浮窗自己收起。
 fn is_settled(state: Option<&Value>) -> bool {
     matches!(phase_of(state), "idle" | "complete" | "error" | "notice")
+}
+
+/// 摇动鼠标唤出：在摇动处显示一枚「錄」印章，等用户点。会话进行中、或已经唤出时忽略。
+pub(crate) fn summon(app: &AppHandle, x: f64, y: f64) {
+    if !is_settled(Some(&last_state())) {
+        return;
+    }
+    if let Ok(mut anchor) = ANCHOR.lock() {
+        *anchor = Some((x, y));
+    }
+    if let Some(window) = app.get_webview_window(LABEL).filter(|window| window.is_visible().unwrap_or(false)) {
+        // 上一段的结果还没收起：直接挪过来
+        place(&window);
+    }
+    update(app, json!({ "phase": "summon" }), true);
+}
+
+/// 点了唤出的印章：马上要开始的录音留在原地。
+pub(crate) fn stay() {
+    STAY.store(true, Ordering::SeqCst);
+}
+
+/// 新一段录音开始时的位置：点印章开始的留在原地（收进屏幕），别的方式开始的回到屏幕底部。
+fn settle_position(app: &AppHandle) {
+    let stay = STAY.swap(false, Ordering::SeqCst);
+    let Some(point) = ANCHOR.lock().ok().and_then(|mut anchor| if stay { *anchor } else { anchor.take() }) else {
+        return;
+    };
+    let Some(window) = app.get_webview_window(LABEL) else { return };
+    if stay {
+        place_at(&window, point, true);
+    } else {
+        position_bottom_center(&window);
+    }
 }
 
 /// 切换优化预设的提示：会话进行中不打断；空闲时弹出一枚「潤」+ 预设名，
@@ -220,7 +327,7 @@ fn show_window(app: &AppHandle) {
         return;
     };
     if !window.is_visible().unwrap_or(false) {
-        position_bottom_center(&window);
+        place(&window);
         tracing::debug!(
             "悬浮窗 show 前：pos={:?} size={:?} scale={:?}",
             window.outer_position().ok(),
@@ -244,9 +351,15 @@ pub(crate) fn update(app: &AppHandle, state: Value, show: bool) {
     // 先写状态、后判断可见性：与 [`dismiss`] 的复查配合，新会话不会被并发的收起藏掉。
     // 但要等窗口显示出来再推给页面：页面在隐藏期间收到新会话就会提前重建胶囊、播入场动效，
     // 窗口出现那一下会闪一帧；显示时页面仍是透明的待命态，胶囊才从透明淡入
+    let mut starting = false;
     if let Ok(mut last) = LAST_STATE.lock() {
+        let was_idle = is_settled(last.as_ref()) || phase_of(last.as_ref()) == "summon";
         let next = carry_live_text(state, last.as_ref());
+        starting = was_idle && phase_of(Some(&next)) == "recording";
         *last = Some(next);
+    }
+    if starting {
+        settle_position(app);
     }
     show_window(app);
     // 推此刻最新的状态：期间若有更新的写入（中间结果 / 收起），以它为准，页面不会收到倒序的旧状态
@@ -271,14 +384,18 @@ pub(crate) fn hide(app: &AppHandle) {
         tokio::time::sleep(HIDE_AFTER_FADE).await;
         // 与收起命令一样在主线程上跑：判断、隐藏、复查之间不会插进窗口的显示
         let main = app.clone();
-        let _ = app.run_on_main_thread(move || dismiss(&main));
+        let _ = app.run_on_main_thread(move || dismiss_when(&main, is_settled));
     });
 }
 
 /// 结果态停留到点后由页面发起的收起：只收已结束的会话。
 /// 页面的计时器与新一次录音是并发的——收起请求晚到时，新会话的悬浮窗不能被一起藏掉。
 pub(crate) fn dismiss(app: &AppHandle) {
-    if !publish(app, |last| is_settled(last).then(idle_state)) {
+    dismiss_when(app, |last| is_settled(last) || phase_of(last) == "summon");
+}
+
+fn dismiss_when(app: &AppHandle, allowed: impl FnOnce(Option<&Value>) -> bool) {
+    if !publish(app, |last| allowed(last).then(idle_state)) {
         return;
     }
     let Some(window) = app.get_webview_window(LABEL) else { return };
@@ -286,10 +403,15 @@ pub(crate) fn dismiss(app: &AppHandle) {
     // 隐藏途中新会话已经写入状态（它若在隐藏之前查过可见性就不会再 show）：恢复显示并补推最新状态。
     // 与 update 同序：先显示、再推给页面，免得页面在隐藏期间提前重建胶囊、显示时闪一帧
     if !is_settled(Some(&last_state())) {
-        position_bottom_center(&window);
+        place(&window);
         let _ = window.show();
         shown_signal().notify_one();
         publish(app, |last| last.cloned());
+    } else {
+        STAY.store(false, Ordering::SeqCst);
+        if let Ok(mut anchor) = ANCHOR.lock() {
+            *anchor = None;
+        }
     }
 }
 
@@ -345,7 +467,7 @@ pub(crate) fn from_recording_state(payload: &Value) -> Option<(Value, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{carry_live_text, from_recording_state, hits, is_settled};
+    use super::{anchored_origin, carry_live_text, from_recording_state, hits, is_settled};
     use serde_json::json;
 
     #[test]
@@ -390,12 +512,23 @@ mod tests {
     }
 
     #[test]
+    fn 摇动唤出_印章正中落在摇动处_录音时收进屏幕() {
+        // 窗口 360×64，印章中心在 (180, 35)
+        assert_eq!(anchored_origin((600.0, 400.0), 1.0, None), (420.0, 365.0));
+        assert_eq!(anchored_origin((1200.0, 800.0), 2.0, None), (840.0, 730.0), "Windows 200% 缩放按物理像素");
+        let area = [0.0, 30.0, 1440.0, 870.0];
+        assert_eq!(anchored_origin((600.0, 400.0), 1.0, Some(area)), (420.0, 365.0), "放得下就不动");
+        assert_eq!(anchored_origin((20.0, 40.0), 1.0, Some(area)), (0.0, 30.0));
+        assert_eq!(anchored_origin((1435.0, 898.0), 1.0, Some(area)), (1080.0, 836.0));
+    }
+
+    #[test]
     fn 只有已结束的会话允许自行收起() {
         assert!(is_settled(None));
         for phase in ["idle", "complete", "error"] {
             assert!(is_settled(Some(&json!({ "phase": phase }))), "{phase}");
         }
-        for phase in ["recording", "transcribing", "optimizing"] {
+        for phase in ["recording", "transcribing", "optimizing", "summon"] {
             assert!(!is_settled(Some(&json!({ "phase": phase }))), "{phase}");
         }
     }

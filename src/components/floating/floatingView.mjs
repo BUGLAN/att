@@ -9,10 +9,12 @@
 // 优化稿不回填悬浮窗（它停留很短，一闪而过反而突兀），优化结果直接打进输入框；
 // 流式录音中，末尾还没被服务端确认的那截（正在说的这句）带 pending，界面显示成淡白色；
 // 结果态（成 / 敗）只剩印章，停留片刻后隐藏；失败原因放在 title 里悬停可见。
+// 摇动鼠标唤出（summon）：摇动处出现一枚「錄」，点一下在原地变「聽」开始录音，再点一下结束；不点就自动消失。
 // 切换优化预设（notice）：空闲时弹出「潤」+ 预设名，停留片刻后收起；录音中不打断。
 
 export const SEALS = Object.freeze({
   idle: '錄',
+  summon: '錄',
   listening: '聽',
   converting: '轉',
   success: '成',
@@ -25,6 +27,8 @@ export const SUCCESS_HOLD_MS = 1400
 export const FAILURE_HOLD_MS = 3200
 // 切换预设的提示：读完预设名就收
 export const NOTICE_HOLD_MS = 1600
+// 摇动唤出的印章等人点多久（光标本来就停在它上面，悬停不延长）
+export const SUMMON_HOLD_MS = 4000
 
 /**
  * 声纹门限：后端 recording:level = RMS × 6（夹到 0..1），0.19 ≈ -30 dBFS。
@@ -100,6 +104,8 @@ export function deriveFloatingView({ phase, mode, text, pending, draft, ok } = {
       const pending = tailText(draft) || previousText
       return working('converting', { text: pending, busy: true })
     }
+    case 'summon':
+      return { ...working('summon', {}), cancellable: false, hideAfterMs: SUMMON_HOLD_MS }
     case 'notice':
       return result('preset', NOTICE_HOLD_MS, '', String(text || ''))
     case 'complete':

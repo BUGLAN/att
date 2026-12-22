@@ -259,3 +259,16 @@ test('新会话判定：从收起进入工作态，或流式在「轉」时直�
   assert.equal(startsNewSession({ wasActive: true, prevSeal: 'listening', next: converting }), false, '松开进入轉')
   assert.equal(startsNewSession({ wasActive: true, prevSeal: 'converting', next: success }), false, '结果态不是会话开头')
 })
+
+test('摇动唤出：錄一枚、不能取消、到点自动收起；点了之后在同一枚胶囊上开始录音', () => {
+  const summon = deriveFloatingView({ phase: 'summon' })
+  assert.equal(summon.glyph, '錄')
+  assert.equal(summon.active, true)
+  assert.equal(summon.text, '')
+  assert.equal(summon.cancellable, false)
+  assert.equal(summon.hideAfterMs, 4000)
+
+  const listening = deriveFloatingView({ phase: 'recording', mode: 'streaming' })
+  assert.equal(startsNewSession({ wasActive: false, prevSeal: 'idle', next: summon }), true, '唤出重放入场动效')
+  assert.equal(startsNewSession({ wasActive: true, prevSeal: 'summon', next: listening }), false, '原地变成聽，不重建胶囊')
+})

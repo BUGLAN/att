@@ -14,6 +14,9 @@ if (window.__TAURI_INTERNALS__ && !window.floatingAPI) {
     openSettings: () => import('@tauri-apps/api/core').then(({ invoke }) => invoke('open_main_settings')),
     // 失败态点胶囊：唤起主窗口看完整原因与记录
     openMain: () => import('@tauri-apps/api/core').then(({ invoke }) => invoke('open_main_window')),
+    // 点摇动唤出的印章开始录音（胶囊留在原地），再点一下结束
+    start: () => import('@tauri-apps/api/core').then(({ invoke }) => invoke('recording_start_summoned')),
+    stop: () => import('@tauri-apps/api/core').then(({ invoke }) => invoke('recording_stop')),
     // 胶囊上的 ✕：录音中取消录音，识别 / 优化中取消处理（已输入的字保留）
     cancel: () => import('@tauri-apps/api/core').then(({ invoke }) => invoke('recording_cancel')),
     // 录音音量 0..1（录音 Actor 约 25Hz 广播），驱动声纹

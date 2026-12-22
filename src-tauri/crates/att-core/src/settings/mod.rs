@@ -74,6 +74,9 @@ pub const AUDIO_RETENTION_DAYS_LIMIT: i64 = 3650;
 /// 剪贴板悬浮框最大宽度的允许范围（逻辑像素）；0 单独表示铺满屏幕。
 pub const CLIPBOARD_PANEL_WIDTH_RANGE: (i64, i64) = (720, 3840);
 
+/// 摇动鼠标唤出录音的阈值范围（左右来回的次数）。
+pub const MOUSE_SHAKE_ROUNDS_RANGE: (f64, f64) = (0.75, 4.0);
+
 /// 设置修订号：默认值变更需要升级旧数据时加一，并在 [`upgrade_legacy_defaults`] 里补一步。
 /// 2：豆包接入点改为 bigmodel_async；强制断句静音时长 0 → 800ms（0 时服务端按语义分段，
 ///    停顿后基本不确认，流式的未确认文字要到松开才变色）。
@@ -199,6 +202,10 @@ pub struct UserSettings {
     pub silence_threshold: f64, // 秒
     #[serde(default, deserialize_with = "deserialize_i64_lenient")]
     pub silence_level: i64, // dB
+    /// 左右摇动鼠标唤出录音图标；旧数据缺字段 = 关闭
+    pub mouse_shake_enabled: bool,
+    /// 摇几个来回才唤出，见 [`MOUSE_SHAKE_ROUNDS_RANGE`]
+    pub mouse_shake_rounds: f64,
     // ---- 提示词 ----
     pub default_preset_id: Option<String>,
     pub last_used_preset_id: Option<String>,
@@ -275,6 +282,8 @@ impl UserSettings {
             recording_mode: "single".into(),
             silence_threshold: 1.5,
             silence_level: -40,
+            mouse_shake_enabled: false,
+            mouse_shake_rounds: 1.0,
             default_preset_id: None,
             last_used_preset_id: None,
             rewrite_preset_id: None,
@@ -770,10 +779,19 @@ pub fn apply_settings_update(
                 let v = value.as_f64().ok_or_else(|| type_error("数字"))?;
                 settings.silence_threshold = v.clamp(0.0, 60.0);
             }
+            "mouse_shake_rounds" => {
+                let rounds = value.as_f64().ok_or_else(|| type_error("数字"))?;
+                let (min, max) = MOUSE_SHAKE_ROUNDS_RANGE;
+                if !(min..=max).contains(&rounds) {
+                    return Err(format!("字段 mouse_shake_rounds 必须在 {min}~{max} 之间"));
+                }
+                settings.mouse_shake_rounds = rounds;
+            }
 
             // ---- 布尔键 ----
             "sense_voice_use_itn" => set_bool(&mut settings.sense_voice_use_itn, value, &type_error)?,
             "pause_audio_on_recording" => set_bool(&mut settings.pause_audio_on_recording, value, &type_error)?,
+            "mouse_shake_enabled" => set_bool(&mut settings.mouse_shake_enabled, value, &type_error)?,
             "auto_optimize" => set_bool(&mut settings.auto_optimize, value, &type_error)?,
             "auto_copy_to_clipboard" => set_bool(&mut settings.auto_copy_to_clipboard, value, &type_error)?,
             "auto_download_updates" => set_bool(&mut settings.auto_download_updates, value, &type_error)?,
@@ -1740,6 +1758,28 @@ mod tests {
         let bad = serde_json::json!({ "silence_level": "loud" });
         let err = apply_settings_update(&mut settings, &bad, Platform::Windows, &crypto).unwrap_err();
         assert!(err.contains("silence_level") && err.contains("整数"), "错误信息应包含字段名与期望类型: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 更新_摇动唤出_阈值限定范围_旧数据默认关闭() {
+        let dir = temp_dir("mouse-shake");
+        let crypto = Crypto::load_or_create(&dir).unwrap();
+        let mut settings: UserSettings = serde_json::from_value(json!({})).unwrap();
+        assert!(!settings.mouse_shake_enabled);
+        assert_eq!(settings.mouse_shake_rounds, 1.0);
+
+        let body = json!({ "mouse_shake_enabled": true, "mouse_shake_rounds": 0.75 });
+        apply_settings_update(&mut settings, &body, Platform::Macos, &crypto).unwrap();
+        assert!(settings.mouse_shake_enabled);
+        assert_eq!(settings.mouse_shake_rounds, 0.75);
+
+        for bad in [json!(0.5), json!(5), json!("1")] {
+            let body = json!({ "mouse_shake_rounds": bad });
+            let error = apply_settings_update(&mut settings, &body, Platform::Macos, &crypto).unwrap_err();
+            assert!(error.contains("mouse_shake_rounds"), "{error}");
+        }
+        assert_eq!(settings.mouse_shake_rounds, 0.75);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

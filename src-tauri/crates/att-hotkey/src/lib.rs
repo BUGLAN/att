@@ -2,11 +2,14 @@
 //!
 //! 当前可用实现：[`listener`]——底层键盘监听（macOS CGEventTap / Windows WH_KEYBOARD_LL）
 //! + [`matcher`] 触发状态机（支持纯修饰键组合，如旧版默认的 Win+Alt）。
+//!
+//! [`shake`]：左右摇动鼠标的检测（唤出录音图标）。
 
 pub mod listener;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod matcher;
+pub mod shake;
 #[cfg(windows)]
 mod windows;
 

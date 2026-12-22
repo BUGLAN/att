@@ -1,6 +1,6 @@
 [package]
 name = "att-hotkey"
-description = "全局热键：底层键盘监听（macOS CGEventTap / Windows WH_KEYBOARD_LL）+ 触发匹配状态机"
+description = "全局热键：底层键盘监听（macOS CGEventTap / Windows WH_KEYBOARD_LL）+ 触发匹配状态机；摇动鼠标检测"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,6 +17,7 @@ core-foundation = "0.10"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }

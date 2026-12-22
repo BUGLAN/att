@@ -12,7 +12,7 @@ export const SETTINGS_SECTIONS = Object.freeze([
     group: '通用',
     label: '录音',
     desc: '输入设备与录音期间的系统行为。',
-    keywords: ['麦克风', '输入设备', '暂停其他音频', '静音']
+    keywords: ['麦克风', '输入设备', '暂停其他音频', '静音', '鼠标', '手势', '摇动', '阈值']
   },
   {
     id: 'hotkey',

@@ -257,6 +257,13 @@ pub(crate) fn recording_start(state: State<'_, AppState>) {
     state.recorder.start();
 }
 
+/// 点了摇动唤出的印章：开始录音，胶囊留在原地。
+#[tauri::command]
+pub(crate) fn recording_start_summoned(state: State<'_, AppState>) {
+    crate::floating::stay();
+    state.recorder.start();
+}
+
 #[tauri::command]
 pub(crate) fn recording_stop(state: State<'_, AppState>) {
     state.recorder.stop();

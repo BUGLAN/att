@@ -16,10 +16,10 @@
     <section
       :key="sessionKey"
       class="capsule"
-      :class="{ sized, settling: !view.active, leaving: leaving || view.seal === 'idle', clickable: view.seal === 'failure' && Boolean(reason) }"
+      :class="{ sized, settling: !view.active, leaving: leaving || view.seal === 'idle', clickable }"
       :data-seal="view.seal"
       :style="capsuleStyle"
-      :title="view.detail || undefined"
+      :title="capsuleTitle"
       role="status"
       aria-live="polite"
       @mouseenter="hovered = true"
@@ -56,7 +56,7 @@
         </Transition>
 
         <Transition name="slot" @before-leave="detachOnLeave">
-          <button v-if="showCancel" type="button" class="cancel" aria-label="取消（Esc）" title="取消（Esc）" @click="cancel">
+          <button v-if="showCancel" type="button" class="cancel" aria-label="取消（Esc）" title="取消（Esc）" @click.stop="cancel">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
           </button>
         </Transition>
@@ -69,7 +69,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { deriveFloatingView, glideToward, nextVoiceState, paceStep, reconcileLine, sealGlyphNudge, startsNewSession } from './floatingView.mjs'
 
-const SEAL_LABELS = { idle: '待命', listening: '录音中', converting: '处理中', success: '已完成', failure: '失败', preset: '已切换优化预设' }
+const SEAL_LABELS = { idle: '待命', summon: '点一下开始录音', listening: '录音中', converting: '处理中', success: '已完成', failure: '失败', preset: '已切换优化预设' }
 const WAVE_BARS = 7
 /** 安静时声纹收成的小点高度（px） */
 const WAVE_REST = 2
@@ -104,6 +104,8 @@ const sealEl = ref(null)
 const glyphNudges = ref({})
 const nudgeCache = new Map()
 let measureCtx = null
+/** 这段录音是点摇动唤出的印章开始的：点胶囊结束 */
+const summoned = ref(false)
 /** 本次会话是否已展开（出现过文字）；展开后保持到会话结束，不随字数伸缩 */
 const wide = ref(false)
 /** 当前是否有人在说话（音量过门限，带滞回，见 nextVoiceState） */
@@ -130,7 +132,20 @@ const reason = computed(() => {
   if (view.value.seal === 'failure') return view.value.detail
   return view.value.seal === 'preset' ? view.value.notice : ''
 })
-const showCancel = computed(() => view.value.cancellable && (expanded.value || hovered.value))
+// 点印章开始的录音光标正停在胶囊上：悬停就露出 ✕ 会让紧接着的一下点成取消，等展开后（✕ 在最右边）再出现
+const showCancel = computed(() => view.value.cancellable && (expanded.value || (hovered.value && !summoned.value)))
+/** 点一下胶囊会做什么：start 开始录音 / stop 结束录音 / main 唤起主窗口看失败原因 */
+const clickAction = computed(() => {
+  if (view.value.seal === 'summon') return 'start'
+  if (view.value.seal === 'listening' && summoned.value) return 'stop'
+  return view.value.seal === 'failure' && reason.value ? 'main' : ''
+})
+const clickable = computed(() => Boolean(clickAction.value))
+const capsuleTitle = computed(() => {
+  if (clickAction.value === 'start') return '点一下开始录音'
+  if (clickAction.value === 'stop') return '点一下结束录音'
+  return view.value.detail || undefined
+})
 // 声纹：录音中音量第一次过门限时出现（不必等出字）
 const showWave = computed(() => voiced.value && view.value.seal === 'listening')
 // 音量 0..1 偏小，开方放大低音量段的起伏；安静时收成一排小点
@@ -251,6 +266,11 @@ function applyState(payload = {}) {
     lastText.value = ''
   }
   leaving.value = false
+  if (next.seal === 'summon') {
+    summoned.value = false
+  } else if (next.seal === 'listening' && prevSeal !== 'listening') {
+    summoned.value = wasActive && prevSeal === 'summon'
+  }
 
   if (next.active && next.text) {
     wide.value = true
@@ -258,7 +278,7 @@ function applyState(payload = {}) {
     lastText.value = next.text
   }
 
-  if (next.hideAfterMs && !hovered.value) {
+  if (next.hideAfterMs && (!hovered.value || next.seal === 'summon')) {
     scheduleHide(next.hideAfterMs)
   }
 }
@@ -272,7 +292,11 @@ function scheduleHide(delay) {
 }
 
 function onCapsuleClick() {
-  if (view.value.seal === 'failure' && reason.value) {
+  if (clickAction.value === 'start') {
+    window.floatingAPI?.start?.()
+  } else if (clickAction.value === 'stop') {
+    window.floatingAPI?.stop?.()
+  } else if (clickAction.value === 'main') {
     window.floatingAPI?.openMain?.()
   }
 }
@@ -396,7 +420,7 @@ watch(hitRect, (rect) => {
 
 // 结果态悬停：暂停收起；移开后再停留一会儿（已开始淡出的不拦）
 watch(hovered, (now) => {
-  if (!view.value.hideAfterMs || leaving.value) {
+  if (!view.value.hideAfterMs || leaving.value || view.value.seal === 'summon') {
     return
   }
   if (now) {

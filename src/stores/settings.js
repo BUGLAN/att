@@ -181,6 +181,8 @@ export const useSettingsStore = defineStore('settings', () => {
     recording_mode: 'single',
     silence_threshold: 1.5,
     silence_level: -40,
+    mouse_shake_enabled: false,
+    mouse_shake_rounds: 1,
     default_preset_id: null,
     last_used_preset_id: null
   })

@@ -249,6 +249,7 @@ pub fn run() {
             let recorder = recording::RecordingController::spawn(app.handle().clone(), core.clone());
             let hotkey_error = start_hotkey_listener(app.handle().clone(), core.clone(), recorder.clone());
             spawn_local_model_idle_monitor(core.clone(), recorder.clone());
+            start_shake_watcher(app.handle().clone(), core.clone());
 
             // 状态先注册：保证窗口首屏的 invoke 一定能取到 State
             // （shutdown_tx 放进 AppState 随应用存活，防止数据面被误关）
@@ -345,6 +346,7 @@ pub fn run() {
             commands::floating_hit_rect,
             commands::debug_log,
             commands::recording_start,
+            commands::recording_start_summoned,
             commands::recording_stop,
             commands::recording_cancel,
             commands::recording_get_state,
@@ -579,6 +581,22 @@ fn start_hotkey_listener(
             tracing::warn!("全局快捷键不可用: {message}");
             Some(message)
         }
+    }
+}
+
+/// 摇动鼠标唤出录音：开关与阈值随设置即时生效，关闭时不监听鼠标。
+fn start_shake_watcher(app: tauri::AppHandle, core: Arc<CoreState>) {
+    let rounds = move || {
+        let settings = core.settings();
+        settings.mouse_shake_enabled.then_some(settings.mouse_shake_rounds)
+    };
+    let on_shake = move |x, y| {
+        // 不在鼠标监听线程里操作窗口：回调超时监听会被系统停用
+        let app = app.clone();
+        std::thread::spawn(move || floating::summon(&app, x, y));
+    };
+    if let Err(error) = att_hotkey::shake::watch(rounds, on_shake) {
+        tracing::error!("摇动鼠标监听线程启动失败: {error}");
     }
 }
 

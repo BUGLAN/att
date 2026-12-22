@@ -26,14 +26,37 @@
           </label>
         </div>
       </div>
+
+      <div class="settings-group">
+        <h3 class="settings-group-title">鼠标手势</h3>
+        <div class="setting-item" title="左右摇动鼠标，在鼠标处出现录音图标：点一下开始，再点一下结束">
+          <div class="setting-info">
+            <span class="setting-label">摇动鼠标唤出录音</span>
+          </div>
+          <label class="toggle-switch">
+            <input v-model="form.mouse_shake_enabled" type="checkbox" aria-label="摇动鼠标唤出录音">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <div v-if="form.mouse_shake_enabled" class="setting-item" title="左右摇几个来回才唤出：越少越灵敏，也越容易误触">
+          <div class="setting-info">
+            <span class="setting-label">摇动阈值</span>
+          </div>
+          <BaseSelect v-model.number="form.mouse_shake_rounds" aria-label="摇动阈值">
+            <option v-for="rounds in shakeRoundOptions" :key="rounds" :value="rounds">{{ rounds }} 个来回</option>
+          </BaseSelect>
+        </div>
+      </div>
     </section>
   </div>
 </template>
 
 <script setup>
-import { inject } from 'vue'
+import { computed, inject } from 'vue'
 import BaseSelect from '@/components/common/BaseSelect.vue'
 import { SETTINGS_CTX } from '../settingsContext.js'
+import { mouseShakeRoundOptions } from '../mouseShake.mjs'
 
 const { form, audioInputDevices } = inject(SETTINGS_CTX)
+const shakeRoundOptions = computed(() => mouseShakeRoundOptions(form.value.mouse_shake_rounds))
 </script>
