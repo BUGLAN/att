@@ -63,18 +63,27 @@ impl ShakeDetector {
     }
 }
 
-/// 在后台线程上监听摇动。`rounds` 返回当前阈值（来回数），`None` = 功能关闭；
-/// `on_shake` 收到摇动中心的全局坐标（macOS 为点，Windows 为物理像素），在监听线程上调用，不要阻塞。
+/// 监听到的鼠标动作；坐标是全局坐标（macOS 为点，Windows 为物理像素）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MouseAction {
+    /// 摇够了：摇动的中心
+    Shake(f64, f64),
+    /// 按下左键或右键（点别处时收起唤出的图标用）
+    Press(f64, f64),
+}
+
+/// 在后台线程上监听鼠标。`rounds` 返回当前阈值（来回数），`None` = 功能关闭；
+/// `on_action` 在监听线程上调用，不要阻塞。
 pub fn watch(
     rounds: impl Fn() -> Option<f64> + Send + 'static,
-    on_shake: impl Fn(f64, f64) + Send + 'static,
+    on_action: impl Fn(MouseAction) + Send + 'static,
 ) -> std::io::Result<()> {
-    std::thread::Builder::new().name("att-shake".into()).spawn(move || platform::run(rounds, on_shake)).map(|_| ())
+    std::thread::Builder::new().name("att-shake".into()).spawn(move || platform::run(rounds, on_action)).map(|_| ())
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{ShakeDetector, SETTINGS_INTERVAL};
+    use super::{MouseAction, ShakeDetector, SETTINGS_INTERVAL};
     use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoop};
     use core_graphics::event::{
         CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType, CallbackResult,
@@ -82,7 +91,7 @@ mod platform {
     use std::cell::{Cell, RefCell};
     use std::time::Instant;
 
-    pub fn run(rounds: impl Fn() -> Option<f64>, on_shake: impl Fn(f64, f64)) {
+    pub fn run(rounds: impl Fn() -> Option<f64>, on_action: impl Fn(MouseAction)) {
         let mut reported = false;
         loop {
             let Some(initial) = rounds() else {
@@ -93,7 +102,7 @@ mod platform {
             let detector = RefCell::new(ShakeDetector::default());
             // 系统会停用回调超时的监听：退出这一轮重建，否则摇动从此没反应
             let disabled = Cell::new(false);
-            // 按住键移动时系统发的是「拖拽」事件，不会进 MouseMoved；按下本身用来作废之前的轨迹
+            // 按住键移动时系统发的是「拖拽」事件，不会进 MouseMoved；按下会作废之前的轨迹
             let events = vec![CGEventType::MouseMoved, CGEventType::LeftMouseDown, CGEventType::RightMouseDown];
             let listened = CGEventTap::with_enabled(
                 CGEventTapLocation::Session,
@@ -107,11 +116,15 @@ mod platform {
                             let shaken =
                                 detector.borrow_mut().moved(Instant::now(), point.x, point.y, threshold.get(), 1.0);
                             if let Some((x, y)) = shaken {
-                                on_shake(x, y);
+                                on_action(MouseAction::Shake(x, y));
                             }
                         }
                         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => disabled.set(true),
-                        _ => detector.borrow_mut().clear(),
+                        _ => {
+                            detector.borrow_mut().clear();
+                            let point = event.location();
+                            on_action(MouseAction::Press(point.x, point.y));
+                        }
                     }
                     CallbackResult::Keep
                 },
@@ -139,7 +152,7 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::{ShakeDetector, SETTINGS_INTERVAL};
+    use super::{MouseAction, ShakeDetector, SETTINGS_INTERVAL};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
@@ -150,17 +163,20 @@ mod platform {
     const ACTIVE_INTERVAL: Duration = Duration::from_millis(10);
     const IDLE_INTERVAL: Duration = Duration::from_millis(60);
     const SETTLED: Duration = Duration::from_millis(400);
+    /// 摇出图标后一直快读这么久（盖过图标最长的停留时间 30 秒）：点别处要马上收起
+    const AWAIT_PRESS: Duration = Duration::from_secs(35);
 
     fn cursor() -> Option<(i32, i32)> {
         let mut point = POINT { x: 0, y: 0 };
         (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
     }
 
-    fn pressed() -> bool {
-        [VK_LBUTTON, VK_RBUTTON].iter().any(|vk| unsafe { GetAsyncKeyState(i32::from(*vk)) } < 0)
+    /// 左键或右键正按着，或上次读取之后按过（最低位）：静止时读得慢，快速点一下可能两次读取之间就松开了。
+    fn pressed() -> [bool; 2] {
+        [VK_LBUTTON, VK_RBUTTON].map(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } != 0)
     }
 
-    pub fn run(rounds: impl Fn() -> Option<f64>, on_shake: impl Fn(f64, f64)) {
+    pub fn run(rounds: impl Fn() -> Option<f64>, on_action: impl Fn(MouseAction)) {
         loop {
             let Some(mut threshold) = rounds() else {
                 std::thread::sleep(SETTINGS_INTERVAL);
@@ -170,8 +186,10 @@ mod platform {
             let scale = f64::from(unsafe { GetDpiForSystem() }) / 96.0;
             let mut detector = ShakeDetector::default();
             let mut last = cursor();
+            let mut was_pressed = pressed();
             let mut moved_at = Instant::now();
             let mut checked_at = Instant::now();
+            let mut shaken_at: Option<Instant> = None;
             loop {
                 if checked_at.elapsed() >= SETTINGS_INTERVAL {
                     checked_at = Instant::now();
@@ -181,16 +199,23 @@ mod platform {
                     }
                 }
                 let now = cursor();
-                if pressed() {
+                let [left, right] = pressed();
+                let [was_left, was_right] = std::mem::replace(&mut was_pressed, [left, right]);
+                if left || right {
                     detector.clear();
+                    if let Some((x, y)) = now.filter(|_| (left && !was_left) || (right && !was_right)) {
+                        on_action(MouseAction::Press(f64::from(x), f64::from(y)));
+                    }
                 } else if let Some((x, y)) = now.filter(|_| now != last) {
                     moved_at = Instant::now();
                     if let Some((x, y)) = detector.moved(moved_at, f64::from(x), f64::from(y), threshold, scale) {
-                        on_shake(x, y);
+                        shaken_at = Some(Instant::now());
+                        on_action(MouseAction::Shake(x, y));
                     }
                 }
                 last = now;
-                std::thread::sleep(if moved_at.elapsed() < SETTLED { ACTIVE_INTERVAL } else { IDLE_INTERVAL });
+                let fast = moved_at.elapsed() < SETTLED || shaken_at.is_some_and(|at| at.elapsed() < AWAIT_PRESS);
+                std::thread::sleep(if fast { ACTIVE_INTERVAL } else { IDLE_INTERVAL });
             }
             tracing::info!("摇动鼠标唤出录音：已关闭");
         }
@@ -199,7 +224,7 @@ mod platform {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod platform {
-    pub fn run(_: impl Fn() -> Option<f64>, _: impl Fn(f64, f64)) {}
+    pub fn run(_: impl Fn() -> Option<f64>, _: impl Fn(super::MouseAction)) {}
 }
 
 #[cfg(test)]

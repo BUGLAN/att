@@ -5,7 +5,7 @@
 //! 订阅 `floating:state`、挂载时 `get_floating_state` 拉取最近状态、关闭走 `hide_floating_window`。
 //!
 //! 摇动唤出（设置里开启）：左右摇鼠标时在摇动处出现「錄」印章（[`summon`]），点一下在原地开始录音、
-//! 再点一下结束；不点就按设置的秒数自动消失。其余方式开始的录音仍在屏幕底部居中。
+//! 再点一下结束；点别处、或过了设置的秒数还没点就消失。其余方式开始的录音仍在屏幕底部居中。
 //! 点击不能让本应用变成前台：录音的输出目标是「开始时的前台应用」，被抢走焦点文字就进不了原输入框。
 //!
 //! 点击穿透：窗口比胶囊大一圈（给入场位移和生长留位置），透明的部分不能挡住下面应用的点击——
@@ -121,19 +121,21 @@ fn hits(rect: [f64; 4], x: f64, y: f64) -> bool {
 /// 光标相对窗口左上角的 CSS px 坐标。
 fn cursor_in_window(window: &tauri::WebviewWindow, primary_scale: f64) -> Option<(f64, f64)> {
     let cursor = window.cursor_position().ok()?;
+    // macOS：tao 把光标按主显示器缩放放大成了物理像素，先除回点；Windows 本来就是全局物理像素
+    let unit = if cfg!(target_os = "macos") { primary_scale } else { 1.0 };
+    point_in_window(window, (cursor.x / unit, cursor.y / unit))
+}
+
+/// 全局坐标（macOS 为点，Windows 为物理像素）换成相对窗口左上角的 CSS px。
+fn point_in_window(window: &tauri::WebviewWindow, point: (f64, f64)) -> Option<(f64, f64)> {
     let origin = window.inner_position().ok()?;
     let scale = window.scale_factor().ok()?;
-    // macOS：tao 的光标按主显示器缩放、窗口位置按窗口所在屏缩放各自放大成物理像素，先各自除回点（= CSS px）
-    #[cfg(target_os = "macos")]
-    let point =
-        (cursor.x / primary_scale - origin.x as f64 / scale, cursor.y / primary_scale - origin.y as f64 / scale);
-    // Windows：两者都是全局物理像素，相减后按窗口缩放换成 CSS px
-    #[cfg(not(target_os = "macos"))]
-    let point = {
-        let _ = primary_scale;
-        ((cursor.x - origin.x as f64) / scale, (cursor.y - origin.y as f64) / scale)
-    };
-    Some(point)
+    // macOS：窗口位置按所在屏缩放放大过，除回点（= CSS px）再相减；Windows：先相减再按窗口缩放换成 CSS px
+    Some(if cfg!(target_os = "macos") {
+        (point.0 - origin.x as f64 / scale, point.1 - origin.y as f64 / scale)
+    } else {
+        ((point.0 - origin.x as f64) / scale, (point.1 - origin.y as f64) / scale)
+    })
 }
 
 /// 窗口显示期间轮询光标：落在胶囊上才接收鼠标，其余透明部分让点击穿透到下面的应用。
@@ -270,6 +272,25 @@ pub(crate) fn summon(app: &AppHandle, x: f64, y: f64, hold: Duration) {
     update(app, json!({ "phase": "summon", "hold_ms": hold.as_millis() as u64 }), true);
 }
 
+/// 正显示着摇动唤出、还没点的印章。
+pub(crate) fn is_summoned() -> bool {
+    phase_of(Some(&last_state())) == "summon"
+}
+
+/// 唤出的印章还没点时，在 `(x, y)`（全局坐标）按下了左键或右键：点的是别处就收起，点在印章上由页面处理。
+pub(crate) fn press_elsewhere(app: &AppHandle, x: f64, y: f64) {
+    let Some(window) = app.get_webview_window(LABEL) else { return };
+    let rect = HIT_RECT.lock().ok().and_then(|rect| *rect);
+    let on_seal = match (rect, point_in_window(&window, (x, y))) {
+        (Some(rect), Some((x, y))) => hits(rect, x, y),
+        _ => false,
+    };
+    // 取坐标要等主线程，期间印章可能已被点开始录音：收起只对仍在等点的印章生效
+    if !on_seal && publish(app, |last| (phase_of(last) == "summon").then(idle_state)) {
+        hide_after_fade(app);
+    }
+}
+
 /// 点了唤出的印章：马上要开始的录音留在原地。
 pub(crate) fn stay() {
     STAY.store(true, Ordering::SeqCst);
@@ -379,6 +400,11 @@ pub(crate) fn update_partial(app: &AppHandle, state: Value) {
 /// 淡出期间若已开始新一次录音，[`dismiss`] 见会话未结束就不再隐藏。
 pub(crate) fn hide(app: &AppHandle) {
     publish(app, |_| Some(idle_state()));
+    hide_after_fade(app);
+}
+
+/// 已推待命态：等胶囊淡完隐藏窗口，期间有了新会话就不藏。
+fn hide_after_fade(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(HIDE_AFTER_FADE).await;

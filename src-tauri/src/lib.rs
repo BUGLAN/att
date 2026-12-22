@@ -586,18 +586,26 @@ fn start_hotkey_listener(
 
 /// 摇动鼠标唤出录音：开关与阈值随设置即时生效，关闭时不监听鼠标。
 fn start_shake_watcher(app: tauri::AppHandle, core: Arc<CoreState>) {
+    use att_hotkey::shake::MouseAction;
     let hold_core = core.clone();
     let rounds = move || {
         let settings = core.settings();
         settings.mouse_shake_enabled.then_some(settings.mouse_shake_rounds)
     };
-    let on_shake = move |x, y| {
-        // 不在鼠标监听线程里操作窗口：回调超时监听会被系统停用
-        let app = app.clone();
-        let hold = Duration::from_secs_f64(hold_core.settings().mouse_shake_hold_seconds);
-        std::thread::spawn(move || floating::summon(&app, x, y, hold));
+    // 不在鼠标监听线程里操作窗口：回调超时监听会被系统停用
+    let on_action = move |action| match action {
+        MouseAction::Shake(x, y) => {
+            let app = app.clone();
+            let hold = Duration::from_secs_f64(hold_core.settings().mouse_shake_hold_seconds);
+            std::thread::spawn(move || floating::summon(&app, x, y, hold));
+        }
+        MouseAction::Press(x, y) if floating::is_summoned() => {
+            let app = app.clone();
+            std::thread::spawn(move || floating::press_elsewhere(&app, x, y));
+        }
+        MouseAction::Press(..) => {}
     };
-    if let Err(error) = att_hotkey::shake::watch(rounds, on_shake) {
+    if let Err(error) = att_hotkey::shake::watch(rounds, on_action) {
         tracing::error!("摇动鼠标监听线程启动失败: {error}");
     }
 }
