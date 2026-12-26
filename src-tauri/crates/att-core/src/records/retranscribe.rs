@@ -4,6 +4,7 @@
 //!   再把记录置为 `transcribing`、在后台任务里识别；前端按记录状态轮询结果。
 //! - 识别成功覆盖原文并清空优化结果（与「重新录一次」语义一致，不保留多个版本）；
 //!   失败只把状态标成 failed 并写明原因，原有文字不动，可以换引擎再试。
+//! - 识别期间记录仍可编辑：写回时在锁内与受理时的文字比对，改过就保留修改、不写识别结果，按失败提示。
 //! - 同一条记录同时只跑一个；应用中途退出时，下次启动由 [`recover_interrupted`] 把卡在识别中的记录标成失败。
 
 use super::{Record, RecordError, RecordStatus};
@@ -17,6 +18,9 @@ use std::time::Instant;
 pub const INTERRUPTED: &str = "重新识别被中断（应用已退出），可以再次重新识别";
 /// 识别结果为空时写进记录的原因（与录音收尾的提示一致）。
 pub const EMPTY_RESULT: &str = "没有识别到语音内容";
+
+/// 识别期间用户改了文字、识别结果没有写入时写进记录的原因。
+pub const EDITED_MEANWHILE: &str = "识别期间文字被修改过，已保留修改，识别结果没有写入";
 
 /// 进行中的重新识别（记录 id 集合，只在内存里）。
 #[derive(Default)]
@@ -44,6 +48,26 @@ impl RetranscribeJobs {
 
     pub fn is_any_active(&self) -> bool {
         !self.lock().is_empty()
+    }
+}
+
+/// 受理时的文字：写回前与记录现状比对，判断识别期间有没有改过正文（收藏等其他字段不算）。
+struct TextBaseline {
+    raw_text: String,
+    optimized_text: String,
+}
+
+impl TextBaseline {
+    fn of(record: &Record) -> Self {
+        Self {
+            raw_text: record.raw_text.clone().unwrap_or_default(),
+            optimized_text: record.optimized_text.clone().unwrap_or_default(),
+        }
+    }
+
+    fn is_edited(&self, record: &Record) -> bool {
+        record.raw_text.as_deref().unwrap_or_default() != self.raw_text
+            || record.optimized_text.as_deref().unwrap_or_default() != self.optimized_text
     }
 }
 
@@ -127,6 +151,8 @@ fn normalize_provider(requested: Option<&str>, current: &str) -> String {
 ///
 /// `provider` 为空时用当前设置的引擎。须在 tokio 运行时里调用（识别任务 spawn 在当前运行时上）。
 pub async fn start(core: Arc<CoreState>, id: &str, provider: Option<&str>) -> Result<Record, RetranscribeError> {
+    // 先于解码取：解码期间保存的修改同样要保留
+    let baseline = TextBaseline::of(&core.records.get(id)?);
     let audio = core.records.audio_file(id)?.ok_or(RetranscribeError::NoAudio)?;
     let settings = core.settings();
     let provider = normalize_provider(provider, &settings.asr_provider);
@@ -169,18 +195,18 @@ pub async fn start(core: Arc<CoreState>, id: &str, provider: Option<&str>) -> Re
     tracing::info!("重新识别开始（记录 {id}，{}，{:.1}s）", engine.label(), samples.len() as f64 / 16_000.0);
     tokio::spawn(async move {
         let guard = guard;
-        run(&guard.core, &guard.id, engine, language, samples).await;
+        run(&guard.core, &guard.id, &baseline, engine, language, samples).await;
     });
     Ok(marked)
 }
 
 /// 后台识别并写回记录。
-async fn run(core: &CoreState, id: &str, engine: Engine, language: String, samples: Vec<i16>) {
+async fn run(core: &CoreState, id: &str, baseline: &TextBaseline, engine: Engine, language: String, samples: Vec<i16>) {
     let started = Instant::now();
     let result = engine.transcribe_pcm(&language, &samples).await;
     let elapsed = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
     let provider = engine.provider();
-    match core.records.patch(id, |record| apply_outcome(record, provider, &language, result, elapsed)) {
+    match core.records.patch(id, |record| apply_outcome(record, baseline, provider, &language, result, elapsed)) {
         Ok(record) => {
             tracing::info!("重新识别结束（记录 {id}，{}，{}，{elapsed:.2}s）", engine.label(), record.status.as_str())
         }
@@ -191,13 +217,23 @@ async fn run(core: &CoreState, id: &str, engine: Engine, language: String, sampl
 
 /// 把识别结果写进记录：成功覆盖原文、清空优化结果；失败（含识别出空文本）只改状态与原因。
 /// 两种情况都记下这次用的引擎与语言。
+///
+/// 识别成功但期间改过文字时不写入：文字、识别信息都保持现状，只把状态标成失败并写明原因。
+/// 须在 [`RecordRepo::patch`](super::RecordRepo::patch) 的闭包里调用，比对与写回才在同一次加锁内。
 fn apply_outcome(
     record: &mut Record,
+    baseline: &TextBaseline,
     provider: &str,
     language: &str,
     result: Result<BatchTranscript, String>,
     elapsed: f64,
 ) {
+    let recognized = matches!(&result, Ok(transcript) if !transcript.text.trim().is_empty());
+    if recognized && baseline.is_edited(record) {
+        record.status = RecordStatus::Failed;
+        record.error = Some(EDITED_MEANWHILE.into());
+        return;
+    }
     record.engine = Some(provider.to_string());
     record.language = Some(language.to_string());
     match result {
@@ -244,6 +280,7 @@ pub fn recover_interrupted(core: &CoreState) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::records::RecordUpdate;
 
     fn core(tag: &str) -> (Arc<CoreState>, std::path::PathBuf) {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -269,8 +306,10 @@ mod tests {
     #[test]
     fn 识别成功_覆盖原文并清空优化结果() {
         let mut record = sample_record("rec-a", "a.flac");
+        let baseline = TextBaseline::of(&record);
         apply_outcome(
             &mut record,
+            &baseline,
             "deepseek_asr",
             "zh",
             Ok(BatchTranscript { text: "新原文".into(), warning: None }),
@@ -290,7 +329,8 @@ mod tests {
     #[test]
     fn 识别失败或为空_只改状态与原因_原文不动() {
         let mut failed = sample_record("rec-b", "b.flac");
-        apply_outcome(&mut failed, "doubao_asr", "en", Err("网络连接失败".into()), 0.5);
+        let baseline = TextBaseline::of(&failed);
+        apply_outcome(&mut failed, &baseline, "doubao_asr", "en", Err("网络连接失败".into()), 0.5);
         assert_eq!(failed.status, RecordStatus::Failed);
         assert_eq!(failed.error.as_deref(), Some("网络连接失败"));
         assert_eq!(failed.raw_text.as_deref(), Some("旧原文"), "失败不能丢掉原有文字");
@@ -299,7 +339,14 @@ mod tests {
         assert_eq!(failed.language.as_deref(), Some("en"));
 
         let mut empty = sample_record("rec-c", "c.flac");
-        apply_outcome(&mut empty, "whisper", "zh", Ok(BatchTranscript { text: "  ".into(), warning: None }), 0.5);
+        apply_outcome(
+            &mut empty,
+            &baseline,
+            "whisper",
+            "zh",
+            Ok(BatchTranscript { text: "  ".into(), warning: None }),
+            0.5,
+        );
         assert_eq!(empty.status, RecordStatus::Failed);
         assert_eq!(empty.error.as_deref(), Some(EMPTY_RESULT));
         assert_eq!(empty.raw_text.as_deref(), Some("旧原文"));
@@ -362,5 +409,116 @@ mod tests {
         assert_eq!(core.records.get("rec-done").unwrap().status, RecordStatus::Optimized);
         core.retranscribe.finish("rec-running");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 走完整的受理 → 识别 → 写回：上游延迟返回，识别期间先执行 `during`，返回结束后的记录（已删除为 None）。
+    async fn retranscribe_while(
+        tag: &str,
+        status: u16,
+        during: impl FnOnce(&crate::records::RecordRepo, &Record),
+    ) -> Option<Record> {
+        use crate::llm::testing::{stub_routes, StubRoute};
+        let reply = StubRoute::json("POST /v1/tools/asr", status, r#"{"text":"新识别的短稿"}"#)
+            .after(std::time::Duration::from_millis(400));
+        let (base, _requests) = stub_routes(vec![reply]).await;
+        let (core, dir) = core(tag);
+        core.apply_settings_update(&serde_json::json!({
+            "deepseek_asr_api_key": "sk-test-123456",
+            "deepseek_asr_endpoint": format!("{base}/v1/tools/asr"),
+        }))
+        .unwrap();
+        let audio = core.records.audio_dir().join("rec-a.flac");
+        crate::audio::write_recording_16k(&audio, &vec![1000i16; 16_000]).unwrap();
+        core.records.insert(sample_record("rec-a", "rec-a.flac")).unwrap();
+
+        let marked = start(core.clone(), "rec-a", Some("deepseek_asr")).await.unwrap();
+        assert_eq!(marked.status, RecordStatus::Transcribing);
+        during(&core.records, &marked);
+        assert!(core.retranscribe.is_active("rec-a"), "修改必须发生在识别期间");
+        for _ in 0..200 {
+            if !core.retranscribe.is_active("rec-a") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!core.retranscribe.is_active("rec-a"), "识别没有结束");
+        let record = core.records.get("rec-a").ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        record
+    }
+
+    #[tokio::test]
+    async fn 识别期间手改原文_保留修改并提示冲突() {
+        let record = retranscribe_while("edit-raw", 200, |records, marked| {
+            let update = RecordUpdate {
+                raw_text: Some("手改原文".into()),
+                is_modified: Some(true),
+                revision: Some(marked.revision),
+                ..Default::default()
+            };
+            records.update("rec-a", update).unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(record.raw_text.as_deref(), Some("手改原文"));
+        assert_eq!(record.optimized_text.as_deref(), Some("旧优化"));
+        assert_eq!(record.optimize_time, Some(0.8));
+        assert!(record.is_modified);
+        assert_eq!(record.status, RecordStatus::Failed, "退出识别中，沿用失败提示");
+        assert_eq!(record.error.as_deref(), Some(EDITED_MEANWHILE));
+        assert_eq!(record.engine, None, "文字不是这次识别出来的，不改识别信息");
+    }
+
+    #[tokio::test]
+    async fn 识别期间手改优化稿_保留修改并提示冲突() {
+        let record = retranscribe_while("edit-optimized", 200, |records, _| {
+            let update = RecordUpdate {
+                optimized_text: Some("手改优化稿".into()),
+                is_modified: Some(true),
+                ..Default::default()
+            };
+            records.update("rec-a", update).unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(record.raw_text.as_deref(), Some("旧原文"));
+        assert_eq!(record.optimized_text.as_deref(), Some("手改优化稿"));
+        assert!(record.is_modified);
+        assert_eq!(record.status, RecordStatus::Failed);
+        assert_eq!(record.error.as_deref(), Some(EDITED_MEANWHILE));
+    }
+
+    #[tokio::test]
+    async fn 识别期间只改收藏_不算冲突_照常写回() {
+        let record = retranscribe_while("favorite", 200, |records, _| {
+            records.update("rec-a", RecordUpdate { is_favorite: Some(true), ..Default::default() }).unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(record.is_favorite, "收藏保留");
+        assert_eq!(record.raw_text.as_deref(), Some("新识别的短稿"));
+        assert_eq!(record.optimized_text, None);
+        assert!(!record.is_modified);
+        assert_eq!(record.status, RecordStatus::Transcribed);
+        assert_eq!(record.error, None);
+    }
+
+    #[tokio::test]
+    async fn 识别期间手改且识别失败_保留修改_原因是识别失败() {
+        let record = retranscribe_while("edit-failed", 401, |records, _| {
+            records.update("rec-a", RecordUpdate { raw_text: Some("手改原文".into()), ..Default::default() }).unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(record.raw_text.as_deref(), Some("手改原文"));
+        assert_eq!(record.optimized_text.as_deref(), Some("旧优化"));
+        assert_eq!(record.status, RecordStatus::Failed);
+        assert!(record.error.as_deref().is_some_and(|error| error != EDITED_MEANWHILE), "{:?}", record.error);
+    }
+
+    #[tokio::test]
+    async fn 识别期间记录已删除_不会重新写出来() {
+        let record = retranscribe_while("deleted", 200, |records, _| records.delete("rec-a").unwrap()).await;
+        assert!(record.is_none());
     }
 }
