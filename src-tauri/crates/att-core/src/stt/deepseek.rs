@@ -18,7 +18,7 @@ pub const DEFAULT_ENDPOINT: &str = "https://api.deepseek.com/v1/tools/asr";
 pub const MAX_CHUNK_SECONDS: usize = 115;
 pub const SAMPLE_RATE: usize = 16_000;
 pub const MAX_CHUNK_SAMPLES: usize = MAX_CHUNK_SECONDS * SAMPLE_RATE;
-/// 尾块不足 1 秒时直接跳过：单独发一次请求既容易触发上游格式校验，也会放大最长录音的切块数。
+/// 切块后最后一块至少 1 秒：单独上传亚秒残块容易触发上游格式校验，不够时从上一块末尾匀过来。
 pub const MIN_TAIL_SAMPLES: usize = SAMPLE_RATE;
 /// 单个分段最多请求 3 次（首次 + 两次重试）；只重试暂时性错误。
 pub const MAX_ATTEMPTS_PER_CHUNK: usize = 3;
@@ -27,6 +27,7 @@ const RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 const _: () = {
     assert!(MAX_CHUNK_SAMPLES / SAMPLE_RATE < 120);
     assert!(MAX_CHUNK_SAMPLES * 2 < 8 * 1024 * 1024);
+    assert!(MIN_TAIL_SAMPLES < MAX_CHUNK_SAMPLES);
 };
 
 /// 一段识别结果在整段音频中的位置（秒）。
@@ -182,32 +183,22 @@ pub async fn transcribe_wav_detailed(config: &DeepSeekConfig, wav: Vec<u8>) -> R
     Ok(value.get("text").and_then(serde_json::Value::as_str).unwrap_or("").trim().to_string())
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct ChunkPlan {
-    ranges: Vec<Range<usize>>,
-    skipped_tail: usize,
+/// 切块：所有采样恰好覆盖一次，每块不超过 `chunk_samples`；多于一块且末块不足 `min_tail_samples` 时，
+/// 把最后一个分界前移，让末块补足到 `min_tail_samples`（要求 `min_tail_samples < chunk_samples`）。
+fn plan_chunks(samples_len: usize, chunk_samples: usize, min_tail_samples: usize) -> Vec<Range<usize>> {
+    let count = samples_len.div_ceil(chunk_samples);
+    let boundary = |index: usize| match index {
+        0 => 0,
+        _ if index == count => samples_len,
+        _ if index + 1 == count => (index * chunk_samples).min(samples_len - min_tail_samples),
+        _ => index * chunk_samples,
+    };
+    (0..count).map(|index| boundary(index)..boundary(index + 1)).collect()
 }
 
-/// 切块：每块不超过 `chunk_samples`；最后一个不足 1 秒的残块跳过，避免单独上传亚秒 WAV。
-fn plan_chunks(samples_len: usize, chunk_samples: usize, min_tail_samples: usize) -> ChunkPlan {
-    if samples_len == 0 || chunk_samples == 0 {
-        return ChunkPlan { ranges: Vec::new(), skipped_tail: samples_len };
-    }
-    if samples_len <= chunk_samples {
-        return ChunkPlan { ranges: std::iter::once(0..samples_len).collect(), skipped_tail: 0 };
-    }
-    let mut used = (samples_len / chunk_samples) * chunk_samples;
-    let tail = samples_len - used;
-    if tail >= min_tail_samples {
-        used += tail;
-    }
-    let ranges = (0..used).step_by(chunk_samples).map(|start| start..(start + chunk_samples).min(used)).collect();
-    ChunkPlan { ranges, skipped_tail: samples_len - used }
-}
-
-/// 录音整段 PCM 的切块范围：115.1 秒只发一块（丢掉 0.1 秒尾块），230.1 秒只发两块。
+/// 录音整段 PCM 的切块范围：115.1 秒切成 114.1 + 1 秒，230.1 秒切成 115 + 114.1 + 1 秒。
 pub fn chunk_ranges(samples_len: usize) -> Vec<Range<usize>> {
-    plan_chunks(samples_len, MAX_CHUNK_SAMPLES, MIN_TAIL_SAMPLES).ranges
+    plan_chunks(samples_len, MAX_CHUNK_SAMPLES, MIN_TAIL_SAMPLES)
 }
 
 /// 单个分段的重试：只重试暂时性错误，最多 `MAX_ATTEMPTS_PER_CHUNK` 次。
@@ -263,21 +254,11 @@ async fn transcribe_pcm_with_limits(
 ) -> Result<PcmTranscript, String> {
     config.ensure()?;
     let plan = plan_chunks(samples.len(), chunk_samples, min_tail_samples);
-    let total = plan.ranges.len();
+    let total = plan.len();
     let mut transcript = PcmTranscript::default();
-    if plan.skipped_tail > 0 {
-        let warning = format!(
-            "末尾 {:.1} 秒音频未上传（不足 {:.1} 秒，避免单独切块）",
-            plan.skipped_tail as f64 / SAMPLE_RATE as f64,
-            min_tail_samples as f64 / SAMPLE_RATE as f64
-        );
-        tracing::warn!("{warning}");
-        transcript.warnings.push(warning);
-    }
-
     let mut succeeded = 0usize;
     let mut failures = Vec::new();
-    for (index, range) in plan.ranges.into_iter().enumerate() {
+    for (index, range) in plan.into_iter().enumerate() {
         if !on_chunk(range.start, samples.len()) {
             return Err(super::TRANSCRIBE_CANCELLED.to_string());
         }
@@ -351,10 +332,13 @@ mod tests {
     fn 切块数与串行上传次数一致() {
         assert_eq!(chunk_count(0), 0);
         assert_eq!(chunk_count(MAX_CHUNK_SAMPLES), 1);
-        assert_eq!(chunk_count(MAX_CHUNK_SAMPLES + 1), 1, "亚秒尾块跳过，不再单独上传");
+        assert_eq!(chunk_count(MAX_CHUNK_SAMPLES + 1), 2, "多出一个样本也要上传");
 
         assert_eq!(chunk_count_for_duration(Duration::from_secs(115)), 1);
+        assert_eq!(chunk_count_for_duration(Duration::from_millis(115_100)), 2);
+        assert_eq!(chunk_count_for_duration(Duration::from_millis(115_900)), 2);
         assert_eq!(chunk_count_for_duration(Duration::from_secs(116)), 2);
+        assert_eq!(chunk_count_for_duration(Duration::from_millis(230_100)), 3);
         assert_eq!(chunk_count_for_duration(Duration::from_secs(600)), 6);
         assert_eq!(chunk_count_for_duration(Duration::from_secs(1800)), 16);
         assert_eq!(chunk_count_for_duration(Duration::from_secs(7200)), 63);
@@ -381,34 +365,58 @@ mod tests {
     }
 
     #[test]
-    fn 切块计划_115点1和230点1秒都跳过亚秒尾块() {
-        let one = plan_chunks(MAX_CHUNK_SAMPLES + 1_600, MAX_CHUNK_SAMPLES, MIN_TAIL_SAMPLES);
-        assert_eq!(one.ranges, vec![0..MAX_CHUNK_SAMPLES]);
-        assert_eq!(one.skipped_tail, 1_600);
+    fn 切块计划_不足一秒的尾音并入末块_所有采样恰好覆盖一次() {
+        const S: usize = SAMPLE_RATE;
+        // 每块的终点；115.1 / 115.9 / 230.1 秒由倒数第二块让出一截，末块正好 1 秒
+        for (samples, expected_ends) in [
+            (115 * S, vec![115 * S]),
+            (115 * S + S / 10, vec![114 * S + S / 10, 115 * S + S / 10]),
+            (115 * S + S * 9 / 10, vec![114 * S + S * 9 / 10, 115 * S + S * 9 / 10]),
+            (116 * S, vec![115 * S, 116 * S]),
+            (230 * S + S / 10, vec![115 * S, 229 * S + S / 10, 230 * S + S / 10]),
+        ] {
+            let ends: Vec<usize> = chunk_ranges(samples).into_iter().map(|range| range.end).collect();
+            assert_eq!(ends, expected_ends, "{samples} 样本");
+        }
 
-        let two = plan_chunks(MAX_CHUNK_SAMPLES * 2 + 1_600, MAX_CHUNK_SAMPLES, MIN_TAIL_SAMPLES);
-        assert_eq!(two.ranges.len(), 2);
-        assert_eq!(two.ranges[0], 0..MAX_CHUNK_SAMPLES);
-        assert_eq!(two.ranges[1], MAX_CHUNK_SAMPLES..MAX_CHUNK_SAMPLES * 2);
-        assert_eq!(two.skipped_tail, 1_600);
-
-        let one_second_tail = plan_chunks(MAX_CHUNK_SAMPLES + SAMPLE_RATE, MAX_CHUNK_SAMPLES, MIN_TAIL_SAMPLES);
-        assert_eq!(one_second_tail.ranges.len(), 2, "满 1 秒的尾块仍然保留");
-        assert_eq!(one_second_tail.skipped_tail, 0);
+        for samples in (1..=4 * MAX_CHUNK_SAMPLES + 2 * S).step_by(997) {
+            let ranges = chunk_ranges(samples);
+            let mut covered = 0;
+            for range in &ranges {
+                assert_eq!(range.start, covered, "{samples} 样本：块之间有空隙或重叠");
+                assert!(!range.is_empty() && range.len() <= MAX_CHUNK_SAMPLES, "{samples} 样本：{range:?}");
+                covered = range.end;
+            }
+            assert_eq!(covered, samples, "{samples} 样本没有全部覆盖");
+            assert!(ranges.last().unwrap().len() >= MIN_TAIL_SAMPLES.min(samples), "{samples} 样本：末块过短");
+        }
     }
 
     #[tokio::test]
-    async fn 长录音_115点1和230点1秒实际上传次数为一和二() {
-        for (samples, expected) in [(MAX_CHUNK_SAMPLES + 1_600, 1usize), (MAX_CHUNK_SAMPLES * 2 + 1_600, 2)] {
+    async fn 长录音_亚秒尾音也上传且没有警告() {
+        for (samples, expected) in [(MAX_CHUNK_SAMPLES + 1_600, 2usize), (MAX_CHUNK_SAMPLES * 2 + 1_600, 3)] {
             let (base, mut requests) =
                 stub_routes(vec![StubRoute::json("POST /v1/tools/asr", 200, r#"{"text":"片段"}"#)]).await;
             let transcript = transcribe_pcm_detailed(&config(&base), &vec![0i16; samples]).await.unwrap();
             assert_eq!(transcript.segments.len(), expected);
-            assert_eq!(transcript.text.lines().count(), expected);
-            assert_eq!(transcript.warnings.len(), 1, "亚秒尾块应给出跳过警告");
-            assert!(transcript.warnings[0].contains("0.1 秒"), "{:?}", transcript.warnings);
+            assert_eq!(transcript.segments.last().unwrap().end, samples as f64 / SAMPLE_RATE as f64);
+            assert!(transcript.warnings.is_empty(), "{:?}", transcript.warnings);
             assert_eq!(request_count(&mut requests), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn 尾音不足最短时长_上传的采样不丢不重() {
+        // 每个采样是两个相同的 ASCII 字母，可以直接在请求体里认出来
+        let samples = [0x4141i16, 0x4242, 0x4343, 0x4444, 0x4545];
+        let (base, mut requests) =
+            stub_routes(vec![StubRoute::json("POST /v1/tools/asr", 200, r#"{"text":"片段"}"#)]).await;
+        transcribe_pcm_with_limits(&config(&base), &samples, 4, 2, &mut |_, _| true).await.unwrap();
+        let first = requests.recv().await.unwrap();
+        assert!(first.contains("AABBCC") && !first.contains("DD"), "{first}");
+        let second = requests.recv().await.unwrap();
+        assert!(second.contains("DDEE") && !second.contains("CC"), "{second}");
+        assert_eq!(request_count(&mut requests), 0);
     }
 
     #[test]

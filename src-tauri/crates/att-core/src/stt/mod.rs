@@ -185,7 +185,7 @@ pub struct LocalHandle {
 
 /// 整段批量识别的结果：正文 + 可选降级原因。
 ///
-/// DeepSeek 长录音按 115 秒切块；部分分段失败或尾块不足 1 秒被跳过时，
+/// DeepSeek 长录音按 115 秒切块；部分分段失败时，
 /// 仍返回已经识别出的正文，同时把缺段原因带给录音链路，避免界面把降级当完整成功。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchTranscript {
@@ -561,14 +561,16 @@ mod tests {
 
     #[tokio::test]
     async fn deepseek_分段降级_engine_保留正文并返回_warning() {
-        let (base, _requests) = crate::llm::testing::stub_routes(vec![crate::llm::testing::StubRoute::json(
-            "POST /v1/tools/asr",
-            200,
-            r#"{"text":"片段"}"#,
-        )])
+        use crate::llm::testing::{stub_routes, StubRoute};
+
+        let (base, _requests) = stub_routes(vec![
+            StubRoute::json("POST /v1/tools/asr", 400, r#"{"error":"bad"}"#).when_body("BBBBBBBB"),
+            StubRoute::json("POST /v1/tools/asr", 200, r#"{"text":"片段"}"#),
+        ])
         .await;
-        // 115 秒 + 0.1 秒：尾块按规则跳过，正文仍应返回，同时带出可见的降级原因
-        let samples = vec![0i16; deepseek::MAX_CHUNK_SAMPLES + 1_600];
+        // 第二块识别失败：第一块的正文仍应返回，同时带出可见的降级原因
+        let mut samples = vec![0i16; deepseek::MAX_CHUNK_SAMPLES];
+        samples.extend(vec![0x4242i16; deepseek::SAMPLE_RATE]);
         let engine = Engine::DeepSeek(deepseek::DeepSeekConfig {
             api_key: "sk-test-123456".into(),
             endpoint: format!("{base}/v1/tools/asr"),
@@ -577,8 +579,8 @@ mod tests {
 
         let transcript = engine.transcribe_pcm("zh", &samples).await.expect("桩识别失败");
         assert_eq!(transcript.text, "片段");
-        let warning = transcript.warning.expect("尾块跳过必须带降级原因");
-        assert!(warning.contains("0.1 秒"), "{warning}");
+        let warning = transcript.warning.expect("分段失败必须带降级原因");
+        assert!(warning.contains("第 2/2 段"), "{warning}");
     }
 
     #[cfg(not(feature = "local-engines"))]
