@@ -3472,7 +3472,7 @@ mod tests {
                         packets += 1;
                         // 头 4 字节 + 长度 4 字节，其余是 i16 音频；flags 的 bit1 = 末包
                         samples.lock().unwrap()[index]
-                            .extend(data[8..].chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])));
+                            .extend(data[8..].as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)));
                         let last = data[1] & 0b0010 != 0;
                         if matches!(script, StubConn::DelayedFinal) {
                             if last {
