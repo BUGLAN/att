@@ -131,8 +131,46 @@ pub struct Partial {
 /// 中间结果回调。
 pub type PartialCallback = Arc<dyn Fn(Partial) + Send + Sync>;
 
+/// 同一条连接上连续定稿的文字和对应的音频结束位置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmedPrefix {
+    pub text: String,
+    pub samples: usize,
+}
+
+impl ConfirmedPrefix {
+    fn from_result(result: &sauc::ResultFrame, sent: usize) -> Option<Self> {
+        let mut text = String::new();
+        let mut end = 0;
+        for sentence in &result.utterances {
+            if !sentence.definite
+                || sentence.text.trim().is_empty()
+                || sentence.start_ms < end
+                || sentence.end_ms <= sentence.start_ms
+            {
+                break;
+            }
+            if ms_to_samples(sentence.end_ms).is_none_or(|n| n > sent) {
+                break;
+            }
+            text.push_str(&sentence.text);
+            end = sentence.end_ms;
+        }
+        if text.is_empty() || (!result.text.is_empty() && !result.text.starts_with(&text)) {
+            return None;
+        }
+        Some(Self { text: text.trim().to_owned(), samples: ms_to_samples(end)? })
+    }
+}
+
+fn ms_to_samples(ms: i64) -> Option<usize> {
+    usize::try_from(ms).ok()?.checked_mul(sauc::SAMPLE_RATE as usize / 1000)
+}
+
 #[derive(Default)]
 struct TranscriptState {
+    sent_samples: usize,
+    confirmed: Option<ConfirmedPrefix>,
     committed: Vec<String>,
     pending: String,
     server_text: String,
@@ -186,6 +224,12 @@ impl TranscriptState {
     }
 
     fn apply_result(&mut self, result: sauc::ResultFrame) {
+        // 无句级信息的回包不推进断点。累计文本被修订时不能沿用冲突的旧前缀。
+        if !result.utterances.is_empty() {
+            self.confirmed = ConfirmedPrefix::from_result(&result, self.sent_samples);
+        } else if !result.text.is_empty() {
+            self.confirmed = self.confirmed.take().filter(|p| result.text.starts_with(&p.text));
+        }
         if result.audio_duration_ms > 0 {
             self.audio_duration_ms = self.audio_duration_ms.max(result.audio_duration_ms);
         }
@@ -263,6 +307,15 @@ impl WarmKey {
 /// 只有按时长计费的资源（`*.duration`）才预热：按并发计费（`*.concurrent`）时预热连接会多占一路并发。
 pub fn warm_allowed(config: &DoubaoConfig) -> bool {
     config.resource_id.trim().ends_with(".duration")
+}
+
+/// 收尾会消耗会话，保留只读进度以便在收尾失败时取回最后一个断点。
+pub struct SessionProgress(Arc<Shared>);
+
+impl SessionProgress {
+    pub fn confirmed_prefix(&self) -> Option<ConfirmedPrefix> {
+        self.0.lock().confirmed.clone()
+    }
 }
 
 pub struct DoubaoSession {
@@ -485,8 +538,11 @@ impl DoubaoSession {
         Ok(())
     }
 
-    /// 服务端正常关闭了连接（close 1000，不带错误帧）：典型是长时间没人说话。已推音频的结果都给齐了，
-    /// 后面的音频要另开一场。
+    pub fn progress(&self) -> SessionProgress {
+        SessionProgress(self.shared.clone())
+    }
+
+    /// 关闭码 1000 只表示正常关闭，不能作为音频已全部识别的依据。
     pub fn ended_by_server(&self) -> bool {
         let state = self.shared.lock();
         state.closed && state.error.is_none() && state.close_code == Some(1000)
@@ -512,6 +568,8 @@ impl DoubaoSession {
     }
 
     async fn send_audio(&mut self, pcm: &[i16], last: bool) -> Result<(), SttError> {
+        // 读任务可能在 send 返回前就拿到响应，先登记本帧允许确认的上界。
+        self.shared.lock().sent_samples += pcm.len();
         if let Err(error) = self.writer.send(Message::binary(sauc::build_audio_request(pcm, last))).await {
             let state = self.shared.lock();
             if state.closed || state.error.is_some() {
@@ -563,7 +621,7 @@ impl DoubaoSession {
         let tail_lost = {
             let state = self.shared.lock();
             let no_reply = frames_before_last.is_none_or(|before| before == state.frame_count);
-            !state.server_final && (no_reply || (state.closed && state.close_code != Some(1000)))
+            !state.server_final && (no_reply || state.closed)
         };
         self.close().await;
         let state = self.shared.lock();
@@ -873,6 +931,34 @@ mod tests {
         assert_eq!(outcome.text, "你好");
         assert!(!outcome.complete);
         assert_eq!(outcome.warning.as_deref(), Some(INCOMPLETE_WARNING));
+    }
+
+    #[test]
+    fn 断点要求连续定稿和有效时间戳且不能越过已发音频() {
+        let sentence = |start_ms, end_ms, definite| sauc::Utterance { text: "好".into(), start_ms, end_ms, definite };
+        let mut state = TranscriptState { sent_samples: 16_000, ..Default::default() };
+        let first = sentence(0, 300, true);
+        let second = sentence(350, 600, true);
+        for bad in
+            [sentence(300, 0, true), sentence(300, 1001, true), sentence(300, 400, false), sentence(200, 500, true)]
+        {
+            state.apply_result(sauc::ResultFrame {
+                text: "好好好".into(),
+                utterances: vec![first.clone(), bad, second.clone()],
+                ..Default::default()
+            });
+            assert_eq!(state.confirmed, Some(ConfirmedPrefix { text: "好".into(), samples: 4800 }));
+        }
+        state.apply_result(sauc::ResultFrame {
+            text: "好好".into(),
+            utterances: vec![first, second],
+            ..Default::default()
+        });
+        assert_eq!(state.confirmed, Some(ConfirmedPrefix { text: "好好".into(), samples: 9600 }));
+        state.apply_result(sauc::ResultFrame { text: "好好再见".into(), ..Default::default() });
+        assert_eq!(state.confirmed.as_ref().unwrap().samples, 9600);
+        state.apply_result(sauc::ResultFrame { text: "改稿".into(), ..Default::default() });
+        assert!(state.confirmed.is_none());
     }
 
     #[test]

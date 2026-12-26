@@ -43,7 +43,7 @@
 //! 预热槽只在 Actor 里推进。微信输入法没有预热：每次流式录音都由输入法内的常驻编码器新建一条 voice_id。
 //!
 //! 说到一半断线（见 [`StreamRun`]）：录音不停，后台重连并把没定稿的音频补发过去，松开时照常收尾。
-//! 服务端正常结束会话（长时间没说话）时已出的字算定稿，从断点另开一场接着识别。只有重连也没用的错误
+//! 豆包仅保留有可靠时间戳的连续定稿前缀，从该句末尾恢复。只有重连也没用的错误
 //! （鉴权、额度、参数）和一开始就连不上才停止录音、当场报错。微信输入法不重连，仍是出错即停。
 //!
 //! 收尾中又按下录音键（见 [`EarlierPart`]）：当成同一段话接着录，识别完按先后拼成一条记录、一次输出。
@@ -2427,7 +2427,7 @@ impl StreamingSession {
         }
     }
 
-    /// 服务端主动结束了会话（不是断线）：已推音频的结果都给齐了，后面的音频要另开一场。
+    /// 服务端主动结束了会话，剩余音频需要另开连接。
     fn ended_by_server(&self) -> bool {
         match self {
             StreamingSession::Doubao(session) => session.ended_by_server(),
@@ -2621,7 +2621,7 @@ async fn streaming_task(
 /// 出字进度：识别回调与会话任务共用。
 #[derive(Default)]
 struct StreamProgress {
-    /// 已经定稿的前文：服务端正常结束过的会话给出的文字
+    /// 前面各条连接中不再补发的音频对应的文字。
     settled: String,
     /// 界面上正显示的整场文字；断线时靠它保住已出的字
     shown: String,
@@ -2686,7 +2686,7 @@ impl StreamRun {
     /// 把还没交出去的音频推给当前连接。
     async fn push_rest(&mut self) -> Result<(), StreamError> {
         let Some(session) = self.session.as_mut() else { return Ok(()) };
-        // 一秒一秒地推并记下推到哪了：中途断开时据此知道服务端听到了哪里
+        // pushed 仅用于本地发送，不代表服务端识别进度。
         for chunk in self.all[self.pushed..].chunks(SAMPLE_RATE as usize) {
             session.push(chunk).await?;
             self.pushed += chunk.len();
@@ -2732,42 +2732,58 @@ impl StreamRun {
         self.retry_at = Some(Instant::now() + delay);
     }
 
-    /// 当前连接不能用了：决定从哪里、什么时候接着识别。
+    fn advance_prefix(&mut self, prefix: doubao::ConfirmedPrefix) {
+        self.offset += prefix.samples;
+        let mut progress = self.progress();
+        progress.settled = stt::join_text(&progress.settled, &prefix.text);
+        if !progress.shown.starts_with(&progress.settled) {
+            progress.shown = progress.settled.clone();
+        }
+    }
+
     fn interrupted(&mut self, error: StreamError) {
         self.connect = None;
         self.ack_deadline = None;
-        let mut ended = false;
-        let mut text = String::new();
         if let Some(session) = self.session.take() {
-            ended = session.ended_by_server();
-            text = session.current_text();
-            // 死连接上发关闭帧可能卡住，别挡着重连
+            let ended = session.ended_by_server();
+            let prefix = match &session {
+                StreamingSession::Doubao(s) => s.progress().confirmed_prefix(),
+                // 输入法没有分句时间戳，沿用其 SessionFinished 的切换策略。
+                StreamingSession::DoubaoIme(_) if ended => {
+                    let samples = (self.pushed - self.offset).saturating_sub(stt::sauc::STREAM_CHUNK_SAMPLES);
+                    let text = session.current_text();
+                    (samples > 0
+                        && (!text.trim().is_empty() || !has_voice(&self.all[self.offset..self.offset + samples])))
+                    .then_some(doubao::ConfirmedPrefix { samples, text })
+                }
+                _ => None,
+            };
+            let unused = self.reused && session.current_text().trim().is_empty();
             tokio::spawn(session.cancel());
-        }
-        if self.reused && text.trim().is_empty() {
-            tracing::info!("预热连接推流失败（{}），改为新建", error.message);
-            return self.reconnect();
-        }
-        // 服务端正常结束：听到的都给了结果，从断点接着识别。会话里可能还压着不足一帧没发出去，往回退一帧
-        let heard_to = self.pushed.saturating_sub(stt::sauc::STREAM_CHUNK_SAMPLES);
-        if ended && heard_to > self.offset && (!text.trim().is_empty() || !has_voice(&self.all[self.offset..heard_to]))
-        {
-            tracing::info!("服务端结束了本场识别，从 {:.1}s 处另开一场", heard_to as f64 / SAMPLE_RATE);
-            {
-                let mut progress = self.progress();
-                progress.settled = stt::join_text(&progress.settled, &text);
-                progress.shown = progress.settled.clone();
+            if let Some(prefix) = prefix {
+                self.advance_prefix(prefix);
+                if ended && self.may_reconnect() {
+                    self.failures = 0;
+                    return self.reconnect();
+                }
+            } else if unused && error.transient {
+                return self.reconnect();
             }
-            self.offset = heard_to;
-            self.failures = 0;
-            return self.reconnect();
         }
         self.retry_later(error);
     }
 
     /// 之前的都已定稿，剩下的音频里又没人说话：不必再识别。
     fn nothing_left(&self) -> bool {
-        self.offset > 0 && !has_voice(&self.all[self.offset..]) && {
+        if self.offset == 0 {
+            return false;
+        }
+        let remaining = &self.all[self.offset..];
+        let silent = match self.config {
+            StreamingConfig::Doubao(_) => remaining.iter().all(|&x| x == 0),
+            _ => !has_voice(remaining),
+        };
+        silent && {
             let progress = self.progress();
             progress.shown == progress.settled
         }
@@ -2785,8 +2801,18 @@ impl StreamRun {
         let timeout = self.config.finish_timeout() + Duration::from_secs_f64(backlog);
         // 补发的音频服务端要追一阵，中间可能停顿：只认末包，不按「静默多久」判定收完
         let quiet = (!self.resent).then_some(doubao::FINISH_QUIET);
+        let progress = match &session {
+            StreamingSession::Doubao(s) => Some(s.progress()),
+            _ => None,
+        };
+        let resume = |run: &mut Self| {
+            if let Some(prefix) = progress.and_then(|progress| progress.confirmed_prefix()) {
+                run.advance_prefix(prefix);
+            }
+        };
         match session.finish(timeout, quiet).await {
             Ok(done) if done.tail_lost && self.may_reconnect() => {
+                resume(self);
                 self.retry_later(StreamError { message: "收尾时连接没有回应".into(), transient: true });
                 None
             }
@@ -2798,6 +2824,7 @@ impl StreamRun {
                 Some((if keep_shown { shown } else { text }, done.warning))
             }
             Err(error) => {
+                resume(self);
                 self.retry_later(error);
                 None
             }
@@ -3307,6 +3334,8 @@ mod tests {
         DropAfter(usize),
         /// 收到第几个音频包、回完结果后正常关闭（close 1000，长时间没人说话）
         EndAfter(usize),
+        /// 只处理五包，故意延后响应，可选保留有时间戳的确认前缀。
+        DelayedCut { confirmed_ms: Option<usize>, normal: bool },
         /// 收到末包就断开 TCP，不回结果
         DropOnLast,
         /// 全量请求回错误帧：参数无效，重连也没用
@@ -3314,7 +3343,11 @@ mod tests {
     }
 
     fn stub_result_frame(text: &str, last: bool) -> Vec<u8> {
-        let body = json!({ "result": { "text": text } }).to_string().into_bytes();
+        stub_json_frame(json!({ "result": { "text": text } }), last)
+    }
+
+    fn stub_json_frame(payload: serde_json::Value, last: bool) -> Vec<u8> {
+        let body = payload.to_string().into_bytes();
         // 头：版本 1 / 头长 1，full server response + 序号标志（末包 0b0011），JSON 不压缩
         let mut frame = vec![0x11, if last { 0x93 } else { 0x91 }, 0x10, 0x00];
         frame.extend_from_slice(&(if last { -1i32 } else { 1 }).to_be_bytes());
@@ -3329,8 +3362,8 @@ mod tests {
         (endpoint, accepted)
     }
 
-    /// 同上，另外记下每条连接收到了多少采样。
-    async fn stub_doubao_counting(scripts: Vec<StubConn>) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<usize>>>) {
+    /// 记录每条连接实际处理的 PCM，逐采样检查补发起点。
+    async fn stub_doubao_counting(scripts: Vec<StubConn>) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<Vec<i16>>>>) {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
         use tokio_tungstenite::tungstenite::Message;
@@ -3344,7 +3377,7 @@ mod tests {
             loop {
                 let Ok((stream, _)) = listener.accept().await else { return };
                 let index = counter.fetch_add(1, Ordering::SeqCst);
-                samples.lock().unwrap().push(0);
+                samples.lock().unwrap().push(Vec::new());
                 let script = scripts[index.min(scripts.len() - 1)];
                 let samples = samples.clone();
                 tokio::spawn(async move {
@@ -3376,14 +3409,46 @@ mod tests {
                         }
                         packets += 1;
                         // 头 4 字节 + 长度 4 字节，其余是 i16 音频；flags 的 bit1 = 末包
-                        samples.lock().unwrap()[index] += (data.len() - 8) / 2;
+                        samples.lock().unwrap()[index]
+                            .extend(data[8..].chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])));
                         let last = data[1] & 0b0010 != 0;
                         if last && matches!(script, StubConn::DropOnLast) {
                             return;
                         }
+                        if let StubConn::DelayedCut { confirmed_ms, normal } = script {
+                            if packets < 5 {
+                                continue;
+                            }
+                            tokio::time::sleep(Duration::from_millis(70)).await;
+                            let mut result = json!({"text":"好临时稿"});
+                            if let Some(end) = confirmed_ms {
+                                result["utterances"] = json!([
+                                    {"text":"好","definite":true,"start_time":0,"end_time":end},
+                                    {"text":"临时稿","definite":false,"start_time":end,"end_time":500}
+                                ]);
+                            }
+                            let _ = ws.send(Message::binary(stub_json_frame(json!({"result":result}), false))).await;
+                            if normal {
+                                let _ = ws.close(Some(CloseFrame { code: CloseCode::Normal, reason: "".into() })).await;
+                                while let Some(Ok(_)) = ws.next().await {}
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            return;
+                        }
                         let text = if let StubConn::Says(text) = script { text } else { "你好世界" };
                         let is_final = last && !matches!(script, StubConn::NoFinal);
-                        let _ = ws.send(Message::binary(stub_result_frame(text, is_final))).await;
+                        let response = if matches!(script, StubConn::EndAfter(limit) if packets == limit) {
+                            stub_json_frame(
+                                json!({"result":{"text":text,"utterances":[
+                                    {"text":text, "definite":true, "start_time":0, "end_time":packets*100}
+                                ]}}),
+                                false,
+                            )
+                        } else {
+                            stub_result_frame(text, is_final)
+                        };
+                        let _ = ws.send(Message::binary(response)).await;
                         match script {
                             StubConn::DropAfter(limit) if packets >= limit => return,
                             StubConn::EndAfter(limit) if packets >= limit => {
@@ -3416,6 +3481,14 @@ mod tests {
         config: doubao::DoubaoConfig,
         warm: Option<WarmReceiver>,
     ) -> (SessionOutcome, Vec<String>) {
+        run_buffered_session(config, warm, vec![0i16; 8000]).await
+    }
+
+    async fn run_buffered_session(
+        config: doubao::DoubaoConfig,
+        warm: Option<WarmReceiver>,
+        samples: Vec<i16>,
+    ) -> (SessionOutcome, Vec<String>) {
         let (audio_tx, audio_rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = oneshot::channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -3424,7 +3497,7 @@ mod tests {
         let on_text: StreamingCallback = Arc::new(move |partial: StreamingPartial| {
             sink.lock().unwrap().push(partial.text);
         });
-        audio_tx.send(vec![0i16; 8000]).unwrap();
+        audio_tx.send(samples).unwrap();
         drop(audio_tx);
         let session =
             streaming_session(7, StreamingConfig::Doubao(config), "zh".into(), warm, audio_rx, cancel_rx, on_text, tx);
@@ -3491,12 +3564,61 @@ mod tests {
         assert_eq!(outcome.error, None);
         assert_eq!(outcome.samples.len(), 32_000);
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
-        assert_eq!(received.lock().unwrap()[1], 32_000, "断线前后的音频都要重新识别");
+        assert_eq!(received.lock().unwrap()[1], audio.concat(), "断线前后的音频都要重新识别");
         assert!(texts.iter().all(|text| text == "你好世界"), "补识别期间已出的字不能缩回去：{texts:?}");
     }
 
     #[tokio::test]
-    async fn 服务端正常结束会话_已出的字定稿_后面的话接着识别() {
+    async fn 延迟正常关闭_无可靠断点时补发全部采样且不拼接中间稿() {
+        let (endpoint, _, received) = stub_doubao_counting(vec![
+            StubConn::DelayedCut { confirmed_ms: None, normal: true },
+            StubConn::Says("好再见"),
+        ])
+        .await;
+        let audio: Vec<i16> = (0..32_000).map(|i| i as i16).collect();
+        let (outcome, stopped, _) = speak(endpoint, std::slice::from_ref(&audio), Duration::from_millis(8)).await;
+        assert!(!stopped);
+        assert_eq!(outcome.text, "好再见");
+        assert_eq!(outcome.error, None);
+        let received = received.lock().unwrap();
+        assert_eq!(received[0].len(), 8000);
+        assert_eq!(received[1], audio);
+    }
+
+    #[tokio::test]
+    async fn 掉线后补发又中断_断点逐次累加并保留真实重复() {
+        let (endpoint, _, received) = stub_doubao_counting(vec![
+            StubConn::DelayedCut { confirmed_ms: Some(325), normal: false },
+            StubConn::DelayedCut { confirmed_ms: Some(250), normal: true },
+            StubConn::Says("再见"),
+        ])
+        .await;
+        let audio: Vec<i16> = (0..32_000).map(|i| i as i16).collect();
+        let (outcome, stopped, _) = speak(endpoint, std::slice::from_ref(&audio), Duration::from_millis(8)).await;
+        assert!(!stopped);
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.text, "好好再见");
+        let received = received.lock().unwrap();
+        assert_eq!(received[0], audio[..8000]);
+        assert_eq!(received[1], audio[5200..13200]);
+        assert_eq!(received[2], audio[9200..]);
+    }
+
+    #[tokio::test]
+    async fn 两分钟定稿后连接结束_只补最后一秒() {
+        let (endpoint, _, received) =
+            stub_doubao_counting(vec![StubConn::EndAfter(1200), StubConn::Says("，再见。")]).await;
+        let mut samples = vec![10i16; 120 * 16000];
+        let tail = voiced_second();
+        samples.extend_from_slice(&tail);
+        let (result, _) = run_buffered_session(stub_config(endpoint), None, samples).await;
+        assert_eq!(result.error, None);
+        assert_eq!(result.text, "你好世界，再见。");
+        assert_eq!(received.lock().unwrap()[1], tail);
+    }
+
+    #[tokio::test]
+    async fn 服务端正常结束会话_从已确认的句末接着识别() {
         let (endpoint, accepted, received) =
             stub_doubao_counting(vec![StubConn::EndAfter(5), StubConn::Says("，再见。")]).await;
         let audio = [voiced_second(), voiced_second()];
@@ -3505,15 +3627,14 @@ mod tests {
         assert_eq!(outcome.text, "你好世界，再见。");
         assert_eq!(outcome.error, None);
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
-        let resent = received.lock().unwrap()[1];
-        assert!((16_000..=27_200).contains(&resent), "只从断点往后识别，且断点往回退一帧：{resent}");
+        assert_eq!(received.lock().unwrap()[1], audio.concat()[8000..]);
         assert_eq!(texts.last().unwrap(), "你好世界，再见。");
     }
 
     #[tokio::test]
     async fn 服务端正常结束会话_后面没人说话_直接用已出的字() {
         let (endpoint, _) = stub_doubao(vec![StubConn::EndAfter(9), StubConn::Says("噪声")]).await;
-        let audio = [voiced_second(), vec![0i16; 1600]];
+        let audio = [voiced_second()[..14400].to_vec(), vec![0i16; 3200]];
         let (outcome, stopped, _) = speak(endpoint, &audio, Duration::from_millis(5)).await;
         assert!(!stopped);
         assert!(outcome.text.starts_with("你好世界"), "{}", outcome.text);
@@ -3529,7 +3650,7 @@ mod tests {
         assert_eq!(outcome.text, "你好世界，再见。");
         assert_eq!(outcome.error, None);
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
-        assert_eq!(received.lock().unwrap()[1], 16_000);
+        assert_eq!(received.lock().unwrap()[1], voiced_second());
     }
 
     #[tokio::test]
