@@ -9,6 +9,7 @@
 //! - 转写完成存进记录集：无音频的文本记录，`source_file` 是原文件名；记录 id 记在缓存引擎桶的 `record_id`，
 //!   同一文件同一引擎只建一条（记录还在就只更新校对稿，被删了才重建），响应里带 `record_id`；
 //! - 缓存 `data/transcribe_file_cache.json`（与 Python 同格式：sha256 → engines → 引擎桶 → 校对变体）；
+//!   识别不完整的结果带 `warnings`，随响应和记录（`asr_warnings`）保留，但再次转写不命中它；
 //! - 引擎：豆包（官方流式、网页匿名、输入法虚拟设备）、DeepSeek、微信输入法；本地 Whisper、
 //!   Qwen3-ASR、SenseVoice（sherpa-onnx ONNX）走 [`crate::stt::transcribe_local`]，分段时间戳原样返回。
 
@@ -250,6 +251,11 @@ fn cache_bucket(core: &CoreState, engine: &str, language: &str) -> String {
     format!("{engine}|{}|{}", model.trim(), language.trim())
 }
 
+/// 识别结果是否完整：带 `warnings`（缺段、没收到末包）的不算，相同文件再转要重新识别。
+fn bucket_is_complete(bucket: &Value) -> bool {
+    bucket.get("warnings").and_then(Value::as_array).is_none_or(|warnings| warnings.is_empty())
+}
+
 /// 校对变体是否完整：有窗口保留了原文（`fallback_batches` 非空）的不算，命中时要重新校对。
 fn variant_is_complete(variant: &Value) -> bool {
     variant.get("fallback_batches").and_then(Value::as_array).is_none_or(|batches| batches.is_empty())
@@ -474,17 +480,17 @@ impl FileTranscriber {
         }
     }
 
-    /// 按（内容哈希, 引擎桶键）查缓存；命中刷新最近使用时间。桶键见 [`cache_bucket`]。
+    /// 按（内容哈希, 引擎桶键）查缓存；命中刷新最近使用时间，识别不完整的不算命中。桶键见 [`cache_bucket`]。
     fn cache_lookup(&self, core: &CoreState, hash: &str, bucket_key: &str) -> Option<Value> {
         self.with_cache(core, |cache| {
             let entry = cache.get_mut(hash)?.as_object_mut()?;
-            let bucket = entry.get("engines")?.get(bucket_key)?.clone();
+            let bucket = entry.get("engines")?.get(bucket_key).filter(|bucket| bucket_is_complete(bucket))?.clone();
             entry.insert("_last_used".into(), json!(now_secs()));
             Some(bucket)
         })
     }
 
-    /// 写入引擎桶；按整文件条目做 LRU 淘汰（最近使用时间最旧的先淘汰）。
+    /// 写入引擎桶（覆盖旧结果，沿用它对应的记录 id）；按整文件条目做 LRU 淘汰（最近使用时间最旧的先淘汰）。
     fn cache_store(&self, core: &CoreState, hash: &str, bucket_key: &str, payload: &Value) {
         self.with_cache(core, |cache| {
             let entry = cache.entry(hash.to_string()).or_insert_with(|| json!({ "engines": {} }));
@@ -495,6 +501,9 @@ impl FileTranscriber {
             if let Some(object) = bucket.as_object_mut() {
                 object.retain(|k, _| !k.starts_with('_'));
                 object.insert("cached_at".into(), json!(now_secs()));
+                if let Some(record_id) = entry["engines"][bucket_key].get("record_id").cloned() {
+                    object.insert("record_id".into(), record_id);
+                }
             }
             entry["engines"][bucket_key] = bucket;
             entry["_last_used"] = json!(now_secs());
@@ -731,7 +740,7 @@ pub async fn handle(core: Arc<CoreState>, request: TranscribeRequest) -> Result<
         if !request.proofread || variant.is_some() {
             tracing::info!("文件转写缓存命中: {}（{engine}）", path.display());
             let payload = shape_payload(&cached, request.want_segments, true, variant.as_ref());
-            return Ok(Outcome::Result(save_record(&core, &request, &path, &hash, engine, payload)));
+            return Ok(Outcome::Result(save_record(&core, &request, &path, &hash, engine, payload, false)));
         }
         // ASR 命中但校对变体缺失 → 走 202 只跑校对阶段
     }
@@ -772,12 +781,26 @@ async fn run_transcription_locked(
     if samples.is_empty() {
         return Err(TranscribeError::new(415, "无法解码：没有音频数据"));
     }
+    recognize_samples(core, samples, language, hash, engine, hook).await
+}
+
+/// 识别解码后的音频并写缓存（[`run_transcription_locked`] 的后半段）。
+///
+/// 不完整的结果（带 `warnings`）也写进缓存文件，只为记住对应的记录；查缓存时不算命中，见 [`bucket_is_complete`]。
+async fn recognize_samples(
+    core: &Arc<CoreState>,
+    samples: Vec<i16>,
+    language: &str,
+    hash: &str,
+    engine: &str,
+    hook: &AsrHook,
+) -> Result<Value, TranscribeError> {
     // ffprobe 的 duration 可能来自容器估算。解码后的样本数才是实际交给识别引擎的音频长度，
     // 记录、校对时间窗和前端进度都必须以它为准。
     let duration = decoded_duration_seconds(samples.len());
     hook.set_total_seconds(duration);
     hook.tick(0.0);
-    let (payload, cacheable) = match crate::stt::local_kind(engine) {
+    let payload = match crate::stt::local_kind(engine) {
         // 本地引擎（Whisper / Qwen3-ASR）：分段时间戳原样进入 payload，供校对窗口与前端使用
         Some(kind) => {
             let chunk_hook = hook.clone();
@@ -796,36 +819,26 @@ async fn run_transcription_locked(
                 .iter()
                 .map(|segment| json!({ "start": segment.start, "end": segment.end, "text": segment.text }))
                 .collect::<Vec<_>>();
-            (
-                json!({
-                    "text": transcript.text,
-                    "duration_seconds": if duration > 0.0 { duration } else { transcript.duration },
-                    "engine": model_label,
-                    "segments": segments,
-                }),
-                true,
-            )
+            json!({
+                "text": transcript.text,
+                "duration_seconds": if duration > 0.0 { duration } else { transcript.duration },
+                "engine": model_label,
+                "segments": segments,
+            })
         }
         None => match engine {
-            "deepseek_asr" => (hook.token.run(run_deepseek(core, &samples, duration, hook)).await?, true),
-            "doubao_web_asr" => (hook.token.run(run_doubao_web(core, &samples, duration, hook)).await?, true),
-            "doubao_ime_asr" => (hook.token.run(run_doubao_ime(core, &samples, duration, hook)).await?, true),
-            "wetype_asr" => (hook.token.run(run_wetype(core, &samples, duration, hook)).await?, true),
+            "deepseek_asr" => hook.token.run(run_deepseek(core, &samples, duration, hook)).await?,
+            "doubao_web_asr" => hook.token.run(run_doubao_web(core, &samples, duration, hook)).await?,
+            "doubao_ime_asr" => hook.token.run(run_doubao_ime(core, &samples, duration, hook)).await?,
+            "wetype_asr" => hook.token.run(run_wetype(core, &samples, duration, hook)).await?,
             _ => hook.token.run(run_doubao(core, language, &samples, duration, engine, hook)).await?,
         },
     };
     if hook.token.is_cancelled() {
         return Err(TranscribeError::cancelled());
     }
-    store_transcription_cache(core, hash, &cache_bucket(core, engine, language), &payload, cacheable);
+    core.transcriber.cache_store(core, hash, &cache_bucket(core, engine, language), &payload);
     Ok(payload)
-}
-
-/// 不完整结果仍可返回给调用方，但不能进入文件转写缓存，否则重跑会继续命中截断正文。
-fn store_transcription_cache(core: &CoreState, hash: &str, bucket_key: &str, payload: &Value, cacheable: bool) {
-    if cacheable {
-        core.transcriber.cache_store(core, hash, bucket_key, payload);
-    }
 }
 
 /// 豆包路径：按单会话上限分段推流，段偏移拼成时间戳。
@@ -836,7 +849,7 @@ async fn run_doubao(
     duration: f64,
     engine: &str,
     hook: &AsrHook,
-) -> Result<(Value, bool), TranscribeError> {
+) -> Result<Value, TranscribeError> {
     let config = crate::stt::doubao_config(core);
     let session_samples = DOUBAO_SESSION_SECONDS * SAMPLE_RATE;
     let mut segments = Vec::new();
@@ -882,7 +895,7 @@ async fn run_doubao(
     if !warnings.is_empty() {
         payload["warnings"] = json!(warnings);
     }
-    Ok((payload, warnings.is_empty()))
+    Ok(payload)
 }
 
 /// DeepSeek 路径：接口单次最长 120 秒，按 115 秒切块顺序识别，段偏移拼成时间戳。
@@ -1173,7 +1186,9 @@ async fn execute_job(
     cancel: &CancelToken,
 ) -> Result<Value, TranscribeError> {
     let bucket_key = cache_bucket(core, engine, &request.language);
-    let mut payload = match core.transcriber.cache_lookup(core, hash, &bucket_key) {
+    let cached = core.transcriber.cache_lookup(core, hash, &bucket_key);
+    let recognized = cached.is_none();
+    let mut payload = match cached {
         Some(bucket) => bucket,
         None => {
             // 解码前先刷新一次心跳，避免长文件在拿到真实时长前被前端判成停滞。
@@ -1234,13 +1249,15 @@ async fn execute_job(
         payload["proofread"] = result.meta();
     }
     let payload = shape_payload(&payload, request.want_segments, false, None);
-    Ok(save_record(core, request, path, hash, engine, payload))
+    Ok(save_record(core, request, path, hash, engine, payload, recognized))
 }
 
 /// 把转写结果存进记录集，并在响应里带上 `record_id`。
 ///
 /// 无音频的文本记录：`raw_text` 是识别原文，校对成功时 `optimized_text` 是校对稿；`source_file` 是原文件名。
 /// 同一文件同一引擎桶（引擎 + 模型 + 识别语言）只建一条：记录 id 记在缓存引擎桶里，记录还在时只在有新校对稿时更新它，被删了才重建。
+/// `recognized` 表示这次重新识别过音频（不是取自缓存）：已有记录是上次没识别完整的，整条换成这次的结果；
+/// 用户改过的不覆盖，另建一条。
 /// 存记录失败只写日志，不影响转写结果。
 fn save_record(
     core: &CoreState,
@@ -1249,6 +1266,7 @@ fn save_record(
     hash: &str,
     engine: &str,
     mut payload: Value,
+    recognized: bool,
 ) -> Value {
     use crate::records::{Record, RecordStatus};
 
@@ -1266,10 +1284,38 @@ fn save_record(
         _ => text.clone(),
     };
     let optimized_text = proofread_applied.then(|| text.clone());
+    let duration = payload.get("duration_seconds").and_then(Value::as_f64).unwrap_or(0.0);
+    let status = if optimized_text.is_some() { RecordStatus::Optimized } else { RecordStatus::Transcribed };
+    let asr_warnings: Vec<String> = payload
+        .get("warnings")
+        .and_then(Value::as_array)
+        .map(|warnings| warnings.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
 
     let bucket_key = cache_bucket(core, engine, &request.language);
-    let existing = core.transcriber.bucket_record_id(core, hash, &bucket_key).filter(|id| core.records.get(id).is_ok());
+    let existing = core
+        .transcriber
+        .bucket_record_id(core, hash, &bucket_key)
+        .filter(|id| core.records.get(id).is_ok_and(|record| !(recognized && record.is_modified)));
     let record_id = match existing {
+        Some(id) if recognized => {
+            let outcome = core.records.patch(&id, |record| {
+                record.raw_text = Some(raw_text.clone());
+                record.optimized_text = optimized_text.clone();
+                record.optimize_time = None;
+                record.duration = duration;
+                record.status = status;
+                record.error = None;
+                record.asr_warnings = asr_warnings.clone();
+                if proofread_tokens > 0 {
+                    record.optimize_tokens = Some(record.optimize_tokens.unwrap_or(0).saturating_add(proofread_tokens));
+                }
+            });
+            if let Err(error) = outcome {
+                tracing::warn!("更新文件转写记录 {id} 失败：{error}");
+            }
+            Some(id)
+        }
         Some(id) => {
             // 已有记录：只在这次带来了新的校对稿时更新（用户改过的不覆盖）
             let stale = |record: &Record| {
@@ -1301,14 +1347,15 @@ fn save_record(
             let source_file = path.file_name().map(|name| name.to_string_lossy().into_owned());
             let record = Record {
                 id: id.clone(),
-                duration: payload.get("duration_seconds").and_then(Value::as_f64).unwrap_or(0.0),
-                status: if optimized_text.is_some() { RecordStatus::Optimized } else { RecordStatus::Transcribed },
+                duration,
+                status,
                 raw_text: Some(raw_text),
                 optimized_text,
                 engine: Some(engine.to_string()),
                 language: Some(crate::stt::effective_language(engine, &request.language)),
                 source_file,
                 optimize_tokens: (proofread_tokens > 0).then_some(proofread_tokens),
+                asr_warnings,
                 ..Default::default()
             };
             match core.records.insert(record) {
@@ -1406,7 +1453,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 豆包未收到末包时保留警告但不写文件转写缓存() {
+    async fn 豆包未收到末包_警告进结果与记录_重试不命中缓存() {
         let dir = std::env::temp_dir().join(format!("att-ft-incomplete-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let core = Arc::new(CoreState::init(&dir, crate::Platform::Macos).unwrap());
@@ -1417,16 +1464,146 @@ mod tests {
         }))
         .unwrap();
 
-        let samples = vec![0i16; 2_000];
-        let (payload, cacheable) =
-            run_doubao(&core, "zh", &samples, 0.125, "doubao_asr", &AsrHook::none()).await.unwrap();
+        let payload =
+            recognize_samples(&core, vec![0i16; 2_000], "zh", "incomplete-hash", "doubao_asr", &AsrHook::none())
+                .await
+                .unwrap();
         assert_eq!(payload["text"], "半截结果");
         assert!(payload["warnings"][0].as_str().unwrap().contains("识别可能不完整"));
-        assert!(!cacheable, "未收到末包的结果不能缓存");
 
         let bucket = cache_bucket(&core, "doubao_asr", "zh");
-        store_transcription_cache(&core, "incomplete-hash", &bucket, &payload, cacheable);
-        assert!(core.transcriber.cache_lookup(&core, "incomplete-hash", &bucket).is_none());
+        assert!(core.transcriber.cache_lookup(&core, "incomplete-hash", &bucket).is_none(), "未收到末包的结果不能复用");
+
+        let request = file_request("doubao_asr");
+        let path = PathBuf::from("/media/a.mp3");
+        let payload = shape_payload(&payload, true, false, None);
+        let saved = save_record(&core, &request, &path, "incomplete-hash", "doubao_asr", payload, true);
+        assert_eq!(saved["segments"].as_array().unwrap().len(), 1, "已有分段照常返回");
+        let record = core.records.get(saved["record_id"].as_str().unwrap()).unwrap();
+        assert_eq!(record.raw_text.as_deref(), Some("半截结果"));
+        assert_eq!(json!(record.asr_warnings), saved["warnings"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn file_request(engine: &str) -> TranscribeRequest {
+        TranscribeRequest {
+            path: String::new(),
+            language: "zh".into(),
+            want_segments: true,
+            engine: engine.into(),
+            proofread: false,
+            proofread_model_id: None,
+            proofread_options: None,
+            async_job: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn deepseek_某一块失败_警告保留_重试重新识别并补全同一条记录() {
+        use crate::llm::testing::{stub_routes, StubRoute};
+
+        let dir = std::env::temp_dir().join(format!("att-ft-deepseek-{}", uuid::Uuid::new_v4()));
+        let core = Arc::new(CoreState::init(&dir, crate::Platform::Macos).unwrap());
+        // 两块：第二块的采样都是 "BB"，桩据此让它失败
+        let mut samples = vec![0x4141i16; crate::stt::deepseek::MAX_CHUNK_SAMPLES];
+        samples.extend(vec![0x4242i16; 2 * SAMPLE_RATE]);
+        let request = file_request("deepseek_asr");
+        let path = PathBuf::from("/media/访谈.mp3");
+        let bucket = cache_bucket(&core, "deepseek_asr", "zh");
+        let transcribe = async |routes: Vec<StubRoute>| {
+            let (base, _requests) = stub_routes(routes).await;
+            core.apply_settings_update(
+                &json!({ "deepseek_asr_api_key": "sk-test", "deepseek_asr_endpoint": format!("{base}/v1/tools/asr") }),
+            )
+            .unwrap();
+            let payload =
+                recognize_samples(&core, samples.clone(), "zh", "h1", "deepseek_asr", &AsrHook::none()).await.unwrap();
+            save_record(&core, &request, &path, "h1", "deepseek_asr", shape_payload(&payload, true, false, None), true)
+        };
+        let first_ok = || StubRoute::json("POST /v1/tools/asr", 200, r#"{"text":"前半段"}"#).when_body("AAAA");
+
+        let broken = StubRoute::json("POST /v1/tools/asr", 400, "{}").when_body("BBBB");
+        let partial = transcribe(vec![broken, first_ok()]).await;
+        assert_eq!(partial["text"], "前半段");
+        assert_eq!(partial["segments"].as_array().unwrap().len(), 1);
+        assert!(partial["warnings"][0].as_str().unwrap().contains("第 2/2 段识别失败"), "{partial}");
+        assert!(partial.get("proofread").is_none(), "识别警告不混进校对信息");
+        let id = partial["record_id"].as_str().unwrap().to_string();
+        assert_eq!(json!(core.records.get(&id).unwrap().asr_warnings), partial["warnings"]);
+        assert!(core.transcriber.cache_lookup(&core, "h1", &bucket).is_none(), "缺段的结果不能当成功缓存复用");
+
+        // 重试拿到完整结果：补全同一条记录、清掉警告，之后命中缓存
+        let whole = StubRoute::json("POST /v1/tools/asr", 200, r#"{"text":"后半段"}"#).when_body("BBBB");
+        let complete = transcribe(vec![whole, first_ok()]).await;
+        assert_eq!(complete["text"], "前半段\n后半段");
+        assert!(complete.get("warnings").is_none());
+        assert_eq!(complete["record_id"], json!(id), "同一文件同一引擎只有一条记录");
+        let record = core.records.get(&id).unwrap();
+        assert_eq!(record.raw_text.as_deref(), Some("前半段\n后半段"));
+        assert!(record.asr_warnings.is_empty());
+        assert_eq!(core.records.list(None, 10, 0).len(), 1);
+        let cached = core.transcriber.cache_lookup(&core, "h1", &bucket).expect("完整结果命中缓存");
+        assert_eq!(cached["record_id"], json!(id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 重新识别不覆盖用户改过的记录_另存一条() {
+        let dir = std::env::temp_dir().join(format!("att-ft-edited-{}", uuid::Uuid::new_v4()));
+        let core = CoreState::init(&dir, crate::Platform::Macos).unwrap();
+        let request = file_request("deepseek_asr");
+        let path = PathBuf::from("/media/访谈.mp3");
+        let bucket = cache_bucket(&core, "deepseek_asr", "zh");
+        let save = |entry: Value| {
+            core.transcriber.cache_store(&core, "h1", &bucket, &entry);
+            let payload = save_record(
+                &core,
+                &request,
+                &path,
+                "h1",
+                "deepseek_asr",
+                shape_payload(&entry, true, false, None),
+                true,
+            );
+            payload["record_id"].as_str().unwrap().to_string()
+        };
+        let edited = save(json!({ "text": "半截", "segments": [], "warnings": ["第 2/2 段识别失败"] }));
+        core.records
+            .patch(&edited, |record| {
+                record.raw_text = Some("半截，手工补全".into());
+                record.is_modified = true;
+            })
+            .unwrap();
+        let fresh = save(json!({ "text": "完整正文", "segments": [] }));
+        assert_ne!(fresh, edited);
+        assert_eq!(core.records.get(&edited).unwrap().raw_text.as_deref(), Some("半截，手工补全"));
+        assert_eq!(core.records.get(&fresh).unwrap().raw_text.as_deref(), Some("完整正文"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 旧缓存里缺段的结果不再命中_完整的照常命中() {
+        let dir = std::env::temp_dir().join(format!("att-ft-old-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 旧版本写下的缓存：DeepSeek 缺段结果带着 warnings 进了缓存
+        std::fs::write(
+            dir.join("transcribe_file_cache.json"),
+            json!({
+                "h1": { "engines": { "deepseek_asr||auto": { "text": "半截", "warnings": ["第 2/2 段识别失败"] } } },
+                "h2": { "engines": { "deepseek_asr||auto": { "text": "完整" } } },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let core = CoreState::init(&dir, crate::Platform::Macos).unwrap();
+        let bucket = cache_bucket(&core, "deepseek_asr", "zh");
+        assert!(core.transcriber.cache_lookup(&core, "h1", &bucket).is_none());
+        assert_eq!(core.transcriber.cache_lookup(&core, "h2", &bucket).unwrap()["text"], "完整");
+
+        // 旧记录没有 asr_warnings 字段：照常读，按识别完整处理
+        let mut old = serde_json::to_value(crate::records::Record::default()).unwrap();
+        old.as_object_mut().unwrap().remove("asr_warnings");
+        assert!(serde_json::from_value::<crate::records::Record>(old).unwrap().asr_warnings.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1813,7 +1990,8 @@ mod tests {
         let entry = json!({ "text": "原文", "duration_seconds": 61.5, "engine": "whisper:large-v3", "segments": [] });
         core.transcriber.cache_store(&core, "h1", &cache_bucket(&core, "whisper", "zh"), &entry);
 
-        let first = save_record(&core, &request, &path, "h1", "whisper", shape_payload(&entry, false, false, None));
+        let first =
+            save_record(&core, &request, &path, "h1", "whisper", shape_payload(&entry, false, false, None), false);
         let id = first["record_id"].as_str().unwrap().to_string();
         let record = core.records.get(&id).unwrap();
         assert_eq!(record.source_file.as_deref(), Some("周会 录音.mp4"), "只存文件名，不含目录");
@@ -1825,14 +2003,15 @@ mod tests {
         assert_eq!(record.engine.as_deref(), Some("whisper"));
 
         // 缓存命中再转一次：不重复建
-        let again = save_record(&core, &request, &path, "h1", "whisper", shape_payload(&entry, false, true, None));
+        let again =
+            save_record(&core, &request, &path, "h1", "whisper", shape_payload(&entry, false, true, None), false);
         assert_eq!(again["record_id"], json!(id));
         assert_eq!(core.records.list(None, 10, 0).len(), 1);
 
         // 之后开了校对：同一条记录补上校对稿
         let variant = json!({ "text": "校对稿", "windows": 1, "requests": 1, "total_tokens": 18 });
         let proofread = shape_payload(&entry, false, false, Some(&variant));
-        save_record(&core, &request, &path, "h1", "whisper", proofread);
+        save_record(&core, &request, &path, "h1", "whisper", proofread, false);
         let record = core.records.get(&id).unwrap();
         assert_eq!(record.raw_text.as_deref(), Some("原文"));
         assert_eq!(record.optimized_text.as_deref(), Some("校对稿"));
@@ -1841,22 +2020,30 @@ mod tests {
         assert_eq!(core.records.list(None, 10, 0).len(), 1);
 
         // 缓存变体再次命中只复用结果，不把历史 token 重复记账。
-        save_record(&core, &request, &path, "h1", "whisper", shape_payload(&entry, false, true, Some(&variant)));
+        save_record(&core, &request, &path, "h1", "whisper", shape_payload(&entry, false, true, Some(&variant)), false);
         assert_eq!(core.records.get(&id).unwrap().optimize_tokens, Some(18));
 
         // 记录被删了：再转时重建
         core.records.delete(&id).unwrap();
-        let rebuilt = save_record(&core, &request, &path, "h1", "whisper", shape_payload(&entry, false, true, None));
+        let rebuilt =
+            save_record(&core, &request, &path, "h1", "whisper", shape_payload(&entry, false, true, None), false);
         assert_ne!(rebuilt["record_id"], json!(id));
         assert_eq!(core.records.list(None, 10, 0).len(), 1);
         // 换引擎是另一条
         core.transcriber.cache_store(&core, "h1", &cache_bucket(&core, "doubao_asr", "zh"), &entry);
-        save_record(&core, &request, &path, "h1", "doubao_asr", shape_payload(&entry, false, false, None));
+        save_record(&core, &request, &path, "h1", "doubao_asr", shape_payload(&entry, false, false, None), false);
         assert_eq!(core.records.list(None, 10, 0).len(), 2);
         // 豆包网页与官方豆包必须使用独立缓存桶 / 记录，不能相互覆盖
         core.transcriber.cache_store(&core, "h1", &cache_bucket(&core, "doubao_web_asr", "zh"), &entry);
-        let web =
-            save_record(&core, &request, &path, "h1", "doubao_web_asr", shape_payload(&entry, false, false, None));
+        let web = save_record(
+            &core,
+            &request,
+            &path,
+            "h1",
+            "doubao_web_asr",
+            shape_payload(&entry, false, false, None),
+            false,
+        );
         assert_eq!(core.records.list(None, 10, 0).len(), 3);
         assert_ne!(web["record_id"], json!(id));
         assert!(core.transcriber.cache_lookup(&core, "h1", &cache_bucket(&core, "doubao_asr", "zh")).is_some());

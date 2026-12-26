@@ -68,6 +68,12 @@ test('行内状态：没听到人声的记录带原因标记', () => {
   assert.equal(recordStatusMeta({ status: 'transcribed', error: '网络错误' }), null)
 })
 
+test('行内状态：文件转写识别不完整的记录带原因标记', () => {
+  const meta = recordStatusMeta({ status: 'optimized', is_modified: true, asr_warnings: ['第 1/3 段识别失败', '第 3/3 段识别失败'] })
+  assert.deepEqual(meta, { text: '识别不完整', dot: 'warn', title: '第 1/3 段识别失败\n第 3/3 段识别失败' })
+  assert.equal(recordStatusMeta({ status: 'transcribed', asr_warnings: [] }), null)
+})
+
 test('日期筛选：预设换算成本地日期范围，自定义可只填一端、颠倒自动对调', () => {
   const at = new Date(2026, 10, 21, 0, 30) // 2026-11-21 00:30，本地时间
   assert.equal(localDateString(at), '2026-11-21')

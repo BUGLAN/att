@@ -231,7 +231,7 @@
         <h3 class="settings-group-title">
           结果
           <span class="ui-title-aside ui-meta" :title="result.path">
-            <span class="ui-dot ok"></span>{{ resultMeta }}
+            <span class="ui-dot" :class="result.warnings.length ? 'warn' : 'ok'"></span>{{ resultMeta }}
           </span>
         </h3>
         <div class="ui-tabs transcribe-tabs">
@@ -250,6 +250,10 @@
             </button>
             <ExportFormatMenu :formats="exportFormats" :disabled="!result.text" @select="handleExport" />
           </span>
+        </div>
+
+        <div v-if="result.warnings.length" class="settings-note warn" role="status" :title="result.warnings.join('\n')">
+          <span>{{ recognitionWarningText(result.warnings) }}</span>
         </div>
 
         <p v-if="activeResultTab === 'text'" class="transcribe-text">{{ result.text || '（没有识别到语音内容）' }}</p>
@@ -293,6 +297,9 @@
             <span class="ui-row-title">{{ item.fileName }}</span>
             <span class="ui-row-desc ui-clamp-2">{{ item.text.slice(0, 80) || '（空）' }}</span>
           </span>
+          <span v-if="item.warnings.length" class="ui-meta" :title="item.warnings.join('\n')">
+            <span class="ui-dot warn"></span>识别不完整
+          </span>
           <span class="ui-meta ui-mono">{{ item.engineKey || 'whisper' }} · {{ formatDuration(item.durationSeconds) }}</span>
         </button>
       </div>
@@ -311,6 +318,7 @@ import {
   buildProofreadDiff,
   formatDuration,
   queueSummary,
+  recognitionWarningText,
   transcribeEngineOptions
 } from '@/composables/transcribe/fileTranscribeModel.mjs'
 import {

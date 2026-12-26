@@ -28,6 +28,8 @@ import {
   jobProgressSignature,
   nextQueuedItem,
   pollTranscribeJob,
+  recognitionWarningText,
+  recordToTranscribeResult,
   queueSummary,
   removeQueueItem,
   submitTranscribeRequest,
@@ -315,6 +317,16 @@ test('normalizeTranscribeResult：归一字段并兜底缺省', () => {
   assert.deepEqual(view.segments, [{ start: 0, end: 1 }])
   assert.equal(view.rawText, '')            // 无校对字段时的缺省
   assert.equal(view.proofread, null)
+  assert.deepEqual(view.warnings, [])
+
+  // 识别警告与「校对保留原文」是两回事：各自保留
+  const partial = normalizeTranscribeResult({
+    text: '前半段', segments: [{ start: 0, end: 115, text: '前半段' }], warnings: ['第 2/2 段识别失败'],
+    proofread: { applied: true, fallback_batches: [] }
+  })
+  assert.deepEqual(partial.warnings, ['第 2/2 段识别失败'])
+  assert.deepEqual(partial.proofread.fallbackBatches, [])
+  assert.equal(partial.segments.length, 1)
 
   // 校对字段归一（M2）
   const proofed = normalizeTranscribeResult({
@@ -445,4 +457,19 @@ test('clearFinishedQueueItems：只留排队中与转写中的', () => {
   const queue = ['pending', 'running', 'done', 'failed', 'cancelled'].map((status, index) => ({ id: String(index), status }))
   assert.deepEqual(clearFinishedQueueItems(queue).map((item) => item.status), ['pending', 'running'])
   assert.equal(QUEUE_STATUS_LABELS.cancelled, '已取消')
+})
+
+test('recognitionWarningText：说明识别不完整的原因，多条时只写第一条和条数', () => {
+  assert.equal(recognitionWarningText([]), '')
+  assert.equal(recognitionWarningText(undefined), '')
+  assert.equal(recognitionWarningText(['第 2/2 段识别失败']), '识别不完整：第 2/2 段识别失败')
+  assert.equal(recognitionWarningText(['第 1/3 段识别失败', '第 3/3 段识别失败']), '识别不完整：第 1/3 段识别失败（共 2 处）')
+})
+
+test('recordToTranscribeResult：历史记录带上识别警告，旧记录没有该字段按完整处理', () => {
+  const record = { id: 'r1', source_file: 'a.mp3', raw_text: '前半段', asr_warnings: ['第 2/2 段识别失败'] }
+  const view = recordToTranscribeResult(record)
+  assert.deepEqual(view.warnings, ['第 2/2 段识别失败'])
+  assert.equal(view.text, '前半段')
+  assert.deepEqual(recordToTranscribeResult({ ...record, asr_warnings: undefined }).warnings, [])
 })

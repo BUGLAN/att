@@ -580,6 +580,19 @@ export function fileNameOf(path) {
   return parts.length ? parts[parts.length - 1] : ''
 }
 
+function warningList(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item) : []
+}
+
+/** 结果区的识别警告（缺段、没收到末包；与「校对保留原文」无关）；识别完整时为空串。 */
+export function recognitionWarningText(warnings) {
+  const list = warningList(warnings)
+  if (!list.length) {
+    return ''
+  }
+  return `识别不完整：${list[0]}${list.length > 1 ? `（共 ${list.length} 处）` : ''}`
+}
+
 /**
  * 把同步结果 / 任务结果归一成页面视图模型；未知形状返回 null。
  */
@@ -603,6 +616,7 @@ export function normalizeTranscribeResult(payload, { path = '' } = {}) {
     engineKey: String(payload.engine ?? '').split(':')[0],
     cached: Boolean(payload.cached),
     segments: Array.isArray(payload.segments) ? payload.segments : [],
+    warnings: warningList(payload.warnings),
     rawText: typeof payload.raw_text === 'string' ? payload.raw_text : '',
     proofread: payload.proofread && typeof payload.proofread === 'object'
       ? {
@@ -643,6 +657,7 @@ export function recordToTranscribeResult(record) {
     cached: false,
     fromRecord: true,
     segments: [],
+    warnings: warningList(record.asr_warnings),
     rawText: optimized ? raw : '',
     proofread: optimized ? { applied: true, llmModel: '', windows: 0, fallbackBatches: [] } : null
   }
