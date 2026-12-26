@@ -3282,8 +3282,8 @@ mod tests {
     };
     use super::{
         keep_warm, reconnect_delay, streaming_session, warm_backoff, Cmd, SessionOutcome, StreamingCallback,
-        StreamingPartial, WarmReceiver, WarmSender, RECONNECT_AFTER_RELEASE, WARM_ACK_TIMEOUT, WARM_CONNECT_WAIT,
-        WARM_HEALTHY, WARM_RETRY_MAX, WARM_TICK,
+        StreamingPartial, WarmReceiver, WarmSender, FIRST_CONNECT_ATTEMPTS, RECONNECT_AFTER_RELEASE,
+        RECONNECT_DELAY_MAX, WARM_ACK_TIMEOUT, WARM_CONNECT_WAIT, WARM_HEALTHY, WARM_RETRY_MAX, WARM_TICK,
     };
     use att_core::settings::hotkey::HotkeyAction::{ClipboardPanel, Record, RecordToggle, VoiceRewriteSelection};
     use att_core::settings::hotkey::ModSet;
@@ -3393,6 +3393,8 @@ mod tests {
         DropOnLast,
         /// 全量请求回错误帧：参数无效，重连也没用
         Reject,
+        /// TCP 接上后隔这么久直接断开、不做 WebSocket 握手（建连失败，耗时由桩决定，不看系统拒连快慢）
+        FailHandshakeAfter(Duration),
     }
 
     fn stub_result_frame(text: &str, last: bool) -> Vec<u8> {
@@ -3434,6 +3436,10 @@ mod tests {
                 let script = scripts[index.min(scripts.len() - 1)];
                 let samples = samples.clone();
                 tokio::spawn(async move {
+                    if let StubConn::FailHandshakeAfter(delay) = script {
+                        tokio::time::sleep(delay).await;
+                        return;
+                    }
                     let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                     let mut requested = false;
                     let mut packets = 0;
@@ -3884,14 +3890,56 @@ mod tests {
 
     #[tokio::test]
     async fn 一开始就连不上_很快叫停并报原因() {
-        let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("ws://{}", unused.local_addr().unwrap());
-        drop(unused);
-        let audio = [voiced_second(), voiced_second()];
-        let (outcome, stopped, _) = speak(endpoint, &audio, Duration::from_millis(100)).await;
-        assert!(stopped, "从没连上过：录音途中就要告诉用户");
+        let (endpoint, accepted) = stub_doubao(vec![StubConn::FailHandshakeAfter(Duration::ZERO)]).await;
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let config = StreamingConfig::Doubao(stub_config(endpoint));
+        let on_text: StreamingCallback = Arc::new(|_| {});
+        let session = tokio::spawn(streaming_session(7, config, "zh".into(), None, audio_rx, cancel_rx, on_text, tx));
+        audio_tx.send(voiced_second()).unwrap();
+        // 一直不松开，等到叫停为止：叫停必须发生在录音期间，而不是松开后的收尾里
+        let first =
+            tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.expect("从没连上过：录音途中就要告诉用户");
+        assert!(matches!(first, Some(Cmd::Failed(7))));
+        assert_eq!(accepted.load(Ordering::SeqCst), FIRST_CONNECT_ATTEMPTS as usize);
+        // 叫停到真正停下采集之间还会来音频，也要带回
+        audio_tx.send(voiced_second()).unwrap();
+        drop(audio_tx);
+        tokio::time::timeout(Duration::from_secs(5), session).await.expect("已叫停，松开后应立即结束").unwrap();
+        let Some(Cmd::Done(7, outcome)) = rx.recv().await else { panic!("会话应回报结果") };
+        assert!(!outcome.cancelled);
         assert!(outcome.error.unwrap().contains("无法连接豆包语音服务"));
-        assert_eq!(outcome.samples.len(), 32_000);
+        assert_eq!(outcome.samples, [voiced_second(), voiced_second()].concat());
+        assert_eq!(accepted.load(Ordering::SeqCst), FIRST_CONNECT_ATTEMPTS as usize, "叫停后不再重连");
+    }
+
+    #[tokio::test]
+    async fn 建连慢到松开后才失败_限时重试后收尾_保留音频() {
+        // 每次建连都拖 1 秒才失败：说 0.6 秒就松开，第一次失败落在松开之后
+        let (endpoint, accepted) = stub_doubao(vec![StubConn::FailHandshakeAfter(Duration::from_secs(1))]).await;
+        let audio = voiced_second()[..9600].to_vec();
+        let started = Instant::now();
+        let (outcome, stopped, _) = speak(endpoint, std::slice::from_ref(&audio), Duration::from_millis(100)).await;
+        assert!(!stopped, "已经松开了，不用再叫停录音");
+        assert!(outcome.error.unwrap().contains("无法连接豆包语音服务"));
+        assert_eq!(outcome.samples, audio);
+        assert!(accepted.load(Ordering::SeqCst) > 1, "松开后还要再试几次");
+        assert!(started.elapsed() < RECONNECT_AFTER_RELEASE + RECONNECT_DELAY_MAX + Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn 建连慢到松开后才失败_重连成功照常出字() {
+        let (endpoint, accepted, received) =
+            stub_doubao_counting(vec![StubConn::FailHandshakeAfter(Duration::from_secs(1)), StubConn::Alive]).await;
+        let audio = voiced_second()[..9600].to_vec();
+        let (outcome, stopped, _) = speak(endpoint, std::slice::from_ref(&audio), Duration::from_millis(100)).await;
+        assert!(!stopped);
+        assert_eq!(outcome.text, "你好世界");
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.samples, audio);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(received.lock().unwrap()[1], 9600);
     }
 
     #[tokio::test]
