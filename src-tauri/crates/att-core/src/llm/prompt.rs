@@ -1,10 +1,5 @@
-//! 提示词组装（移植自 Python `app/llm/prompt_builder.py`）：预设模板 → system / user 两条消息，正文进 XML 信封。
-//!
-//! 1. system / user 分离：规则放 system，正文只出现在 user 消息里，防止正文里的话被当成新指令；
-//! 2. 信封隔离：正文包进 `<transcript>…</transcript>`，中和正文里伪造的开/闭标签；
-//!    超长正文不在这里截断：调用方先按 [`MAX_ENVELOPE_CHARS`] 拒绝（静默截断会让尾部从结果里消失）；
-//! 3. 用户词表（设置 `asr_hotwords`）：非空时作为「仅用于纠错」的参考块追加在 system 正文之后；
-//! 4. 安全约定尾块：统一追加在 system 末尾。
+//! 预设、纠错词表与安全约束放入 system，转写正文仅放入 user 的 `<transcript>` 中。
+//! 正文里的同名标签要转义，防止提前结束正文。
 
 use super::gateway::ChatMessage;
 
@@ -13,7 +8,7 @@ use super::gateway::ChatMessage;
 pub const MAX_ENVELOPE_CHARS: usize = 16_000;
 const TAG: &str = "transcript";
 
-/// 预设缺失时的内置兜底提示词（与 Python `TextOptimizer.DEFAULT_PROMPT` 逐字一致）。
+/// 未找到预设时使用的提示词。
 pub const DEFAULT_PROMPT: &str = "# 角色
 你是语音转写文本的整理器。输入是 ASR 识别出的口语文字，你的任务只有一个：
 把这段文字整理成可以直接阅读、继续编辑的书面文本。

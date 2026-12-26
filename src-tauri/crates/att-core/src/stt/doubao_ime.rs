@@ -3,8 +3,7 @@
 //! 这条链路是纯云端协议，不注入、不依赖本机安装豆包输入法：
 //! 1. 模拟 Android 客户端向字节注册一个虚拟设备，取 device_id，再取 ASR token；
 //! 2. 连输入法语音 WebSocket，按 StartTask -> StartSession -> TaskRequest(20ms PCM 帧) -> FinishSession 发送；
-//! 3. 服务端在 result_json 里按段返回中间稿与最终稿（每帧都是该段的完整文本，带分段序号）；
-//!    客户端按序号累积成整场文本（见 [`Accumulator`]）。
+//! 3. `result_json` 每次返回整段中间稿或最终稿。按分段序号更新，同段新稿覆盖旧稿。
 //!
 //! 实测（2026-11-23）：服务端接受 audio_info.format = "pcm"（16k/单声道/PCM16），所以不需要 libopus。
 //! 非官方链路，协议/版本可能变化；错误文案只给可执行结论，不回显上游响应体。

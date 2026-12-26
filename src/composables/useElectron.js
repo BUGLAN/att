@@ -1,15 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { api as httpApi } from '@/api/client'
 
-/**
- * 桌面能力包装层（Tauri 2）。
- *
- * 形状兼容约定：
- * - 导出面与旧 Electron 版完全一致，组件/composable 零改动
- * - `isElectron` 名称保留（语义 = 「桌面环境」），新增 `isDesktop` 别名
- * - 事件通道名沿用旧名（paste-text / clipboard:changed …），Rust 侧事件桥按同名发射
- * - 录音走 `recording.*`（Rust 录音 Actor），全局快捷键在 Rust 侧直达 Actor，悬浮窗也由 Actor 驱动
- */
+// Tauri 桌面调用的统一入口。isElectron 是 isDesktop 的兼容名称。
 
 const isElectron = typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__
 const isDesktop = isElectron
@@ -18,8 +10,7 @@ function toPlainObject(value) {
   return value == null ? value : JSON.parse(JSON.stringify(value))
 }
 
-// 同步平台推断（旧版读 window.electronAPI.platform 是同步的；Tauri invoke 是异步，
-// 这里用 UA 做同步推断供默认值场景）
+// 默认值初始化不能等待异步 invoke，先按 UA 判断平台。
 function detectPlatformSync() {
   if (typeof navigator === 'undefined') return 'web'
   const ua = navigator.userAgent
@@ -28,8 +19,6 @@ function detectPlatformSync() {
   if (ua.includes('Linux')) return 'linux'
   return 'web'
 }
-
-// ---------------- Tauri 事件通道管理（对齐旧 removeAllListeners 语义）----------------
 
 const channelUnlisteners = new Map()
 // 每个通道的「清空代次」：listen 是异步的，注册尚未完成时被 removeAllListeners 清空，

@@ -1,15 +1,4 @@
-/**
- * 「转文字」页的纯逻辑模型（不依赖 Vue / 浏览器全局，可在 Node 里直接测试）。
- *
- * 覆盖四块：
- * 1. 请求构造与响应归一 —— 与后端 POST /api/transcribe 契约一一对应；
- * 2. 202 异步任务的轮询策略 —— 1s 起步、逐次退避到 5s；进度停滞 15 分钟则取消并等待终态；
- *    取消 1 分钟内得不到确认就报错结束，旧任务确认结束前同一文件不重新提交；
- * 3. 识别 / 校对进度的展示与多文件排队；
- * 4. 展示格式化 —— 时长、文件名、扩展名预检。
- */
-
-// 与后端 file_transcription_service 的可识别扩展名保持一致（仅用于前端预检提示，后端仍是权威）
+// 媒体扩展名仅用于界面预检，实际校验见 att-core 的 transcribe::media。
 export const SUPPORTED_MEDIA_EXTENSIONS = [
   '.mp4', '.flv', '.webm', '.mkv', '.mov', '.avi', '.m4v', '.ts',
   '.wav', '.mp3', '.m4a', '.flac', '.ogg', '.opus', '.aac', '.wma', '.amr'
@@ -23,11 +12,7 @@ export const JOB_CANCEL_POLL_DELAY_MS = 400
 // 取消后连续这么久没能确认（取消请求没送达，或读不到任务状态）就不再等
 export const JOB_CANCEL_CONFIRM_MS = 60 * 1000
 
-/**
- * 识别引擎下拉的元数据（与后端 engine 参数一一对应）。
- * 文件转写只支持这几个引擎（后端 att-core transcribe::resolve_engine），ChatGPT 听写不在其中。
- * 豆包网页语音匿名可用，无需密钥。
- */
+// 对应 transcribe::resolve_engine 支持的引擎。ChatGPT 听写仅用于录音。
 export const TRANSCRIBE_ENGINES = [
   {
     value: 'doubao_asr',
@@ -164,7 +149,7 @@ export function buildTranscribeRequest({
     engine: defaultTranscribeEngine(engine),
     proofread: Boolean(proofread)
   }
-  // 一律走后台任务：拿得到识别进度、可以取消（缓存命中仍直接返回结果）
+  // 后台任务可查看进度和取消，缓存命中时仍直接返回结果。
   if (asyncJob) {
     request.async_job = true
   }

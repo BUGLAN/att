@@ -1,22 +1,5 @@
-//! 本地 Qwen3-ASR / SenseVoice 引擎（ONNX 版，走 sherpa-onnx）。
-//!
-//! 与 Python 版的差异：
-//!
-//! | Python（transformers/vLLM） | 本 crate（sherpa-onnx + ONNX） |
-//! | --- | --- |
-//! | `Qwen3ASRModel.from_pretrained(...)`（torch，1.7B） | ONNX 导出的 `Qwen3-ASR-0.6B-int8`（约 940MB，CPU 上 RTF≈0.1） |
-//! | 需要 Python + torch + CUDA 运行时 | 进程内推理，只依赖 sherpa-onnx 动态库（运行期加载） |
-//! | `max_new_tokens` / `return_time_stamps` | `max_new_tokens`；ONNX 模型不返回时间戳，分段由静音切点给出 |
-//! | 长文件按 `max_audio_seconds` 静音分块（`_silence_cut_points` + `_plan_chunks`） | 同算法复刻 |
-//! | 语言可指定（`language="Chinese"`） | sherpa 的 Qwen3-ASR 配置没有语言参数，由模型自行判定 |
-//!
-//! 推理库在安装包里随 `bundle.resources` 分发；开发态放 `models/sherpa-onnx/`，也可用
-//! `ATT_SHERPA_ONNX_DIR` 覆盖。模型仍不随包：放 `models/qwen3-asr-0.6B-int8/`（或 `ATT_MODELS_DIR`），
-//! 缺失时给出可直接照做的提示。
-//!
-//! SenseVoice 与 Qwen3-ASR 共用同一份 sherpa-onnx 动态库和离线识别 C API，只是
-//! `SherpaOnnxOfflineRecognizerConfig` 换成 `model_config.sense_voice`。它单模型支持
-//! 中文、粤语、英语、日语、韩语，适合 CPU 上快速转写；同样按静音点分块处理长音频。
+//! Qwen3-ASR 和 SenseVoice 共用 sherpa-onnx 离线识别 API，运行时加载动态库。
+//! Qwen3-ASR 自动判断语言，分段时间取自静音切点。动态库与头文件必须来自同一版本。
 
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -48,7 +31,7 @@ pub const QWEN3_ASR_MAX_NEW_TOKENS_RANGE: (i64, i64) = (32, QWEN3_ASR_MAX_TOTAL_
 pub const QWEN3_ASR_MAX_AUDIO_SECONDS_RANGE: (i64, i64) =
     (5, QWEN3_ASR_MAX_TOTAL_LEN / QWEN3_ASR_AUDIO_TOKENS_PER_SECOND);
 
-// 静音切点参数：与 Python `QwenASRProvider` 的常量一致
+// 静音切点参数
 const SILENCE_WINDOW_MS: usize = 20;
 const SILENCE_MIN_MS: usize = 500;
 const SILENCE_RELATIVE_THRESHOLD: f64 = 0.02;
@@ -58,9 +41,9 @@ const SILENCE_RELATIVE_THRESHOLD: f64 = 0.02;
 pub struct QwenConfig {
     /// `qwen_asr_model`：模型目录、HuggingFace 名字或相对模型根的目录名。
     pub model: String,
-    /// 单块音频上限（秒），对应 Python `qwen_asr_max_audio_seconds`。
+    /// 单块音频上限（秒）。
     pub max_audio_seconds: i64,
-    /// 单次生成的最大 token 数，对应 Python `qwen_asr_max_new_tokens`。
+    /// 单次生成的最大 token 数。
     pub max_new_tokens: i64,
     /// ONNX Runtime 线程数（0 = 取默认 2）。
     pub num_threads: i64,
@@ -403,9 +386,7 @@ fn library_package_name() -> &'static str {
     }
 }
 
-/// 静音切点（采样位置）：长静音段的中点。
-///
-/// 切在静音中点意味着边界两侧都留有静音余量，不会切掉词首词尾（Python 版注释同样考虑）。
+/// 在长静音段中点切分，给两侧语音保留余量。返回值为采样位置。
 pub fn silence_cut_points(samples: &[i16], sample_rate: usize) -> Vec<usize> {
     let window = (sample_rate * SILENCE_WINDOW_MS / 1000).max(1);
     let usable = samples.len() / window;
@@ -711,8 +692,8 @@ impl LocalQwen {
         self.transcribe_with_progress(language, samples, &mut |_, _| true)
     }
 
-    /// 同 [`Self::transcribe`]，每块推理前回调（已处理样本数, 总样本数），全部完成后再回调一次（总数, 总数）；
-    /// 回调返回 false 时不再推理后面的块，返回 [`CANCELLED`]。
+    /// 同 [`Self::transcribe`]，每块推理前和全部完成后回调（已处理样本数, 总样本数）。
+    /// 回调返回 `false` 时停止后续推理并返回 `CANCELLED`。
     pub fn transcribe_with_progress(
         &self,
         language: &str,
@@ -752,7 +733,7 @@ impl LocalQwen {
         Ok(Transcript { text, segments, duration, elapsed })
     }
 
-    /// 预热：跑一次 0.5s 静音，触发 ONNX Runtime 图初始化（对齐 Python `warmup()`）。
+    /// 用短静音触发 ONNX Runtime 图初始化。
     pub fn warmup(&self) {
         let samples = vec![0i16; SAMPLE_RATE / 2];
         if let Err(error) = self.transcribe("zh", &samples) {

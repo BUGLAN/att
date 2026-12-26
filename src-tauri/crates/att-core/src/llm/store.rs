@@ -1,6 +1,4 @@
-//! LLM 档案 + 模型存储（`data/llm_v2.json`，移植自 Python `app/llm/store.py` / `migration.py`）。
-//!
-//! - 文件格式与 Python 版完全一致（两版可互读），写入走原子写；
+//! 服务商档案和模型配置原子写入 `data/llm_v2.json`。
 //! - 加载**逐条容错**：单条数据损坏只跳过该条并记入 `skipped_entries`，其余照常加载；
 //! - v2 文件不存在而 v1 `llm_configs.json` 存在时自动迁移，v1 改名 `.v1.bak` 保留回滚锚点；
 //! - 密钥只存档案级密文（Fernet，与 Python 互认），对外视图一律剔除 `api_key_encrypted`。
@@ -998,7 +996,7 @@ mod tests {
         assert_eq!(models.len(), 3);
         assert_eq!(models[0]["model"], "deepseek/deepseek-chat");
         assert_eq!(models[0]["params"]["max_tokens"], 2048);
-        // 显示名取各自条目的名字（Python 版这里会沿用上一条的名字）
+        // 每个条目使用自己的显示名。
         assert_eq!(models[1]["display_name"], "第二个");
         assert_eq!(store.default_model_id().as_deref(), models[1]["id"].as_str());
         assert_eq!(overview["skipped_entries"].as_array().unwrap().len(), 1);

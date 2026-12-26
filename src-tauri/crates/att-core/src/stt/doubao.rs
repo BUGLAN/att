@@ -1,20 +1,5 @@
-//! 豆包双向流式 ASR 会话（tokio-tungstenite 实现，移植自 Python `doubao_asr_provider.py`）。
-//!
-//! 一条会话的生命周期：
-//! 1. [`DoubaoSession::open`]：握手（三个鉴权头）；[`DoubaoSession::begin`]：发送全量客户端请求。
-//!    [`DoubaoSession::connect`] 把两步连着做；
-//! 2. [`DoubaoSession::push`]：16k 单声道 i16 PCM 切帧推流（实时 100ms，批量 200ms）；
-//!    后台读任务持续解析服务端帧，按 definite 前缀推进文本并回调中间结果；
-//! 3. [`DoubaoSession::finish`]：发送末包，等待服务端最终结果、关闭或超时；
-//! 4. [`DoubaoSession::cancel`]：用户取消，不算失败。
-//!
-//! 预热（待命连接）：握手要 1~3 秒，是按下到出字之间最大的一块。空闲时先 [`DoubaoSession::open`]
-//! 握好手、不发全量请求，连接就能一直备着；按下时用 [`WarmKey`] 确认接入参数没变、
-//! [`DoubaoSession::check_alive`] 与 [`DoubaoSession::idle_for`] 确认没断，再 [`DoubaoSession::begin`]
-//! 发请求并直接推流。保活靠心跳，判活与取值见 [`WARM_STALE`]。
-//!
-//! 约定：密钥只进握手头，不落日志、不进错误文案；连接直连（tungstenite 不读系统代理，
-//! 与 Python 版显式 `proxy=None` 语义一致——境内服务不应绕代理）。
+//! 豆包双向流式识别。预热只握手，开始录音时再发识别请求，避免触发等包超时。
+//! 连接直连，密钥只进握手头。后台读帧任务与推流端共享识别状态，完整性见 [`FinishOutcome`]。
 
 use super::sauc::{self, ErrorInfo, ErrorKind, ServerFrame};
 use futures_util::stream::{SplitSink, StreamExt};
@@ -38,22 +23,12 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 /// 实时录音发送末包后等待最终结果的上限。
 pub const FINISH_TIMEOUT: Duration = Duration::from_secs(6);
-/// 预热连接多久没收到任何帧就当它断了（判活用墙上时钟，系统睡眠的时间也算进去）。
-///
-/// 2026-11-22 实测（`examples/doubao_probe.rs`，`*.duration` 资源）：
-/// - 发出全量请求后不发音频：8.4 秒时服务端回错误帧「等包超时」并断开，WebSocket Ping 续不了命
-///   ——所以预热连接只握手、不发全量请求；
-/// - 只握手不发请求：服务端每 15 秒发一个 Ping，连接留到约 15 分钟（实测 915 秒）才以
-///   close 1000「connection expired」回收（保活方发现后重建一条即可）；期间随时发全量请求 + 音频
-///   都照常识别（空闲 20 / 40 / 60 / 90 秒各测过），计费时长只算音频；
-/// - 全量请求发出后约 0.35 秒服务端回一个空结果帧（`bigmodel` / `bigmodel_async` / `bigmodel_nostream`
-///   都有），可当作「连接真的还通」的回执（见 [`DoubaoSession::acked`]）。
-///
-/// 取 3 个服务端心跳周期；我们自己也按 [`WARM_PING_INTERVAL`] 发 Ping，对端不主动发心跳时靠 Pong 判活。
+/// 预热判活覆盖三个心跳周期，使用墙上时钟计入系统睡眠时间。
+/// 空闲连接与请求回执的实测方法见 `examples/doubao_probe.rs`。
 pub const WARM_STALE: Duration = Duration::from_secs(45);
 /// 预热连接的心跳间隔。
 pub const WARM_PING_INTERVAL: Duration = Duration::from_secs(15);
-/// 预热连接备到这么久就换一条新的：服务端约 15 分钟回收连接，别让一场识别开在快到期的连接上。
+/// 定期更换预热连接，避免临近过期时才开始识别。
 pub const WARM_MAX_AGE: Duration = Duration::from_secs(300);
 
 /// 豆包会话错误：带归一化分类（上层据此决定「去修复」还是「立即重试」）。
@@ -209,8 +184,7 @@ impl TranscriptState {
         if let Some(code) = self.close_code.filter(|code| *code != 1000) {
             return SttError { info: sauc::classify_close_code(code, &self.close_reason) };
         }
-        // 1000 常见于服务端 VAD 判定长时间静音后关闭；但刚建连就断同样走到这里，
-        // 文案必须带上 code/reason，别把真实原因藏进一句「静音」里
+        // 关闭码 1000 也可能在刚建连时出现，保留服务端给出的原因。
         let mut detail = format!("（code={:?}", self.close_code);
         if !self.close_reason.is_empty() {
             detail.push_str(&format!("，reason={}", self.close_reason));
@@ -339,7 +313,7 @@ pub struct DoubaoSession {
 }
 
 impl DoubaoSession {
-    /// 握手 + 发送全量请求。`on_partial` 在每个结果帧后以整场当前文本回调。
+    /// 依次完成握手和识别请求，文本或确认进度变化时回调。
     pub async fn connect(
         config: &DoubaoConfig,
         language: &str,
@@ -351,7 +325,7 @@ impl DoubaoSession {
         Ok(session)
     }
 
-    /// 只握手、不发全量请求：连接可以一直备着（预热），用之前再 [`Self::begin`]。
+    /// 预热时只握手，使用前再调用 [`Self::begin`]。
     pub async fn open(config: &DoubaoConfig) -> Result<Self, SttError> {
         config.ensure()?;
         let connect_id = uuid::Uuid::new_v4().to_string();
@@ -473,7 +447,7 @@ impl DoubaoSession {
         })
     }
 
-    /// 发送全量请求，开始一场识别；之后才能 [`Self::push`]。`on_partial` 在每个结果帧后以整场当前文本回调。
+    /// 发送识别请求，成功后才能调用 [`Self::push`]。
     pub async fn begin(
         &mut self,
         config: &DoubaoConfig,
@@ -503,8 +477,7 @@ impl DoubaoSession {
         last.and_then(|at| at.elapsed().ok()).unwrap_or_default()
     }
 
-    /// 全量请求发出后服务端是否回过帧（正常约 0.35 秒内回一个空结果帧）：
-    /// 复用预热连接时据此确认它不是一条「写得进去、其实早断了」的死连接。
+    /// 是否收到过二进制帧，用于检查预热连接能否复用。
     pub fn acked(&self) -> bool {
         self.shared.lock().acked
     }

@@ -521,7 +521,7 @@ pub fn is_installed_at(spec: &ModelSpec, path: &Path) -> bool {
     spec.required_dir.map(|name| path.join(name).is_dir()).unwrap_or(true)
 }
 
-/// 旧版单模型目录（Python 版 `download_root=faster_whisper`）：只有 large-v3 会落到这里。
+/// 只有 large-v3 可直接使用旧版 `faster_whisper/` 根目录。
 pub fn legacy_whisper_dir(models_dir: &Path) -> PathBuf {
     models_dir.join("faster_whisper")
 }

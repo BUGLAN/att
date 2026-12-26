@@ -1,7 +1,7 @@
 //! 全局热键。
 //!
 //! 当前可用实现：[`listener`]——底层键盘监听（macOS CGEventTap / Windows WH_KEYBOARD_LL）
-//! + [`matcher`] 触发状态机（支持纯修饰键组合，如旧版默认的 Win+Alt）。
+//! + [`matcher`] 匹配热键，支持 Win+Alt 等纯修饰键组合。
 //!
 //! [`shake`]：左右摇动鼠标的检测（唤出录音图标）。
 

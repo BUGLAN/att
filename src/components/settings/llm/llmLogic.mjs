@@ -1,12 +1,4 @@
-/**
- * LLM 设置页纯逻辑（不依赖 Vue / 浏览器全局，供 tests/test_llm_logic.mjs 锁定）。
- *
- * 约定：
- * - 错误分级文案给出可执行建议（P7）；
- * - 状态徽章与延迟格式化是纯展示映射。
- */
-
-// 与后端 app/llm/errors.py 的错误分级对齐
+// 与 att-core 的 llm::errors 保持一致。
 const ERROR_TITLES = {
   ok: '验证通过',
   auth_failed: '鉴权失败',
@@ -104,7 +96,6 @@ export function formatLatency(latencyMs) {
 }
 
 /**
- * 思考强度选项（值与后端 app/llm/models.py 的 REASONING_EFFORTS 一一对应）。
  * 空串必须保留：它表示「不干预」，老配置升级后不能被悄悄改成某个档位。
  */
 export const REASONING_EFFORT_OPTIONS = [

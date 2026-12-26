@@ -1,11 +1,5 @@
-//! 原子文件与 JSON 持久化原语：语义与 Python 版 `app/repositories/json_store.py` 对齐。
-//!
-//! - [`write_bytes_atomic`]：同目录 tmp → fsync → rename，二进制文件与密钥共用。
-//! - [`write_json_atomic`]：同目录 tmp → fsync → rename（Windows 上
-//!   `std::fs::rename` 走 MoveFileEx(REPLACE_EXISTING)，同卷原子覆盖）。
-//!   任何一步失败都清理临时文件，目标文件要么是旧内容要么是完整新内容。
-//! - [`read_json_lenient`]：缺失/损坏一律返回默认值（绝不让半截 JSON 卡死启动）。
-//! - [`with_resource_lock`]：按规范化资源路径划分的进程内互斥锁（读-改-写串行化）。
+//! 数据与密钥在同目录写临时文件，刷盘后原子替换目标。写入失败时清理临时文件。
+//! [`with_resource_lock`] 按规范化路径串行化进程内的读改写。
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -38,7 +32,7 @@ pub fn with_resource_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// 原子写 JSON（pretty 格式，与 Python 版 indent=2 对齐）。
+/// 以两空格缩进原子写入 JSON。
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     write_json_atomic_with(path, value, |_| Ok(()))
 }
@@ -175,7 +169,7 @@ pub fn read_json_file<T: DeserializeOwned>(path: &Path) -> std::io::Result<T> {
     serde_json::from_str(raw).map_err(std::io::Error::other)
 }
 
-/// 顶层非对象收敛为 `{}`（对应 Python `ensure_dict`：`null`/`[]`/字符串都按空对象处理）。
+/// 顶层非对象值统一转为空对象。
 pub fn ensure_object(value: serde_json::Value) -> serde_json::Value {
     if value.is_object() {
         value
@@ -229,8 +223,7 @@ mod tests {
         let path = dir.join("bad.json");
         std::fs::write(&path, "{ 这不是合法 JSON").unwrap();
 
-        // Value 的默认值是 Null（对象收敛交给 ensure_object，与 Python
-        // read_json_lenient + ensure_dict 的分工一致）
+        // Value 默认是 Null，对象转换由 ensure_object 负责。
         let value: serde_json::Value = read_json_lenient(&path);
         assert!(value.is_null(), "损坏 JSON 应回落 T::default()（Value 即 Null）");
         assert!(ensure_object(value).as_object().unwrap().is_empty(), "ensure_object 再收敛为空对象");

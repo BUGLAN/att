@@ -1,10 +1,7 @@
-//! ASR 文本 → LLM 滑动窗口校对（移植自 Python `app/services/transcribe_proofread.py`）。
+//! 转写结果的 LLM 滑动窗口校对。
 //!
-//! - 窗口双上限：每窗 ≤ batch_segments 段且 ≤ batch_chars 字；超长段先按句末标点拆成子段；可带前文尾部作参考；
-//! - 每窗「LLM → 验证 → 反馈 → 重试」最多 [`MAX_STEPS`] 次：键集合完全相等 + 逐条相似度不越阈；
-//! - 验证耗尽的窗口保留原文（计入 fallback_batches）；全部窗口都因 LLM 错误失败 → 整体降级不算失败；
-//! - 输出被 max_tokens 截断时该窗立即失败，不再把半截回复拼进上下文追问；
-//! - 窗口并发 [`CONCURRENCY`]，temperature=0.2，各窗 token 用量累计返回。
+//! 按段数和字数分窗，超长段按句末标点拆分。逐窗核对段落编号和文本相似度。
+//! 验证重试耗尽时保留原文并记入 `fallback_batches`。输出被截断时立即停止该窗重试。
 
 use crate::llm::errors::{LlmError, CODE_UNSUPPORTED_PROVIDER};
 use crate::llm::gateway::{self, ChatMessage, ChatOptions, Endpoint};

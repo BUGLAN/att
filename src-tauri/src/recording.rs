@@ -1,68 +1,9 @@
-//! 录音会话 Actor：在线引擎豆包（流式 + 批量）、Windows 微信输入法（流式 + 批量）、
-//! 豆包网页、ChatGPT 听写与 DeepSeek（批量）。
+//! 录音 Actor 串行处理热键、界面命令和后台会话结果。采集、补发与落盘共用同一份采样。
 //!
-//! 单个 tokio 任务串行消费命令（UI 按钮 / 全局热键 / 会话任务回报），状态机：
-//!
-//! ```text
-//! Idle ─start→ Connecting(流式建连中，采集已在收数) ─connected→ Recording
-//!      ─start(单段/多段)→ Recording
-//! Connecting/Recording ─stop→ Finalizing ─done→ Idle（completed / error）
-//!                                         └─(auto_optimize)→ Optimizing ─optimized→ Idle（completed）
-//! 任意非 Idle ─cancel→ Idle（cancelled；Optimizing 下取消的是优化，保留原文）
-//! ```
-//! 录音 / 收尾 / 优化中的 Esc 走同一条取消路径（键盘监听里的内部绑定，不占设置项；生效时吞掉这次 Esc）。
-//!
-//! 两种录音快捷键（可分键，同键时只能启用一种）：
-//! - 按住录音 [`HotkeyAction::Record`]：按下开始、松开结束；
-//! - 点按录音 [`HotkeyAction::RecordToggle`]：按一下开始、再按一下结束，长段口述不用一直按着。
-//!   点按开始的录音进行中，按一下任一录音键都结束它；按住键的松开只收尾按住开始的会话。
-//!
-//! 按住模式的松开先进 [`HOLD_RELEASE_GRACE`] 缓冲（继续收音），缓冲内重新按下就当没松开、继续本段；
-//! 到点才 stop。修饰键组合偶尔会被系统报告「抬起一下又按回」，零容忍的话说到一半就被打断。
-//!
-//! 自动优化（设置 `auto_optimize` 且已配置默认 LLM 模型）：转写落库后进入 Optimizing，流式增量经
-//! `recording:optimization` 推给前端与悬浮窗；开启自动输出时同时边生成边打进录音开始时的目标输入框
-//! （typing.rs），收尾与最终清洗结果对齐。目标窗口中途切走时停手，只把全文留在剪贴板。
-//! 还没打出任何字就失败时退回粘贴原文，保证总有输出。
-//! 与旧版语义一致：单段模式优化期间不接受新录音；流式模式允许直接开始下一段，
-//! 此时上一段的优化转入后台，结果只入库、不粘贴（避免粘进新输入框）。
-//!
-//! 没听到人声：识别出了字，但按短帧能量估计录音里几乎没有人声（[`att_core::audio::speech_activity`]，
-//! 典型是按住十几秒没说话、底噪被识别成一个词），三种模式一律不送优化、不复制也不输入，
-//! 悬浮窗提示检查麦克风；记录照常保存（error 字段注明），便于回听排查。
-//!
-//! 豆包流式预热（待命连接）：设置是「流式 + 豆包 + 按时长计费」时，空闲期间一直备着一条握好手、
-//! 还没发识别请求的连接（握手 1~3 秒，是按下到出字之间最大的一块）。按下时接入参数没变就直接在它上面
-//! 发请求推流，实测首字从按下后 2.6~3.8s 降到 1.6s 左右（基本只剩开口说话本身的时间）。
-//! - 何时建：启动后、每段录音结束后、连接断开后；[`WARM_TICK`] 定时巡检兜底（改了设置、建连失败后退避重试）；
-//! - 保活与判活在 [`keep_warm`]：定时心跳，[`doubao::WARM_STALE`] 没有任何来帧就重建，
-//!   备满 [`doubao::WARM_MAX_AGE`] 也换一条新的（服务端约 15 分钟回收连接）；
-//! - 复用的连接可能是「写得进去、其实早断了」的死连接（刚从睡眠醒来、网络切换）：发出请求后
-//!   [`WARM_ACK_TIMEOUT`] 内没有回执、或出字前推流失败，会话任务静默改为新建并重发已收的音频。
-//!
-//! 预热槽只在 Actor 里推进。微信输入法没有预热：每次流式录音都由输入法内的常驻编码器新建一条 voice_id。
-//!
-//! 说到一半断线（见 [`StreamRun`]）：录音不停，后台重连并把没定稿的音频补发过去，松开时照常收尾。
-//! 豆包仅保留有可靠时间戳的连续定稿前缀，从该句末尾恢复。只有重连也没用的错误
-//! （鉴权、额度、参数）和一开始就连不上才停止录音、当场报错。微信输入法不重连，仍是出错即停。
-//!
-//! 收尾中又按下录音键（见 [`EarlierPart`]）：当成同一段话接着录，识别完按先后拼成一条记录、一次输出。
-//!
-//! 三防御语义在这里天然成立：
-//! - 不丢开头：采集先于建连启动，建连期间的样本缓存在会话任务里，就绪后统一冲刷；
-//! - 不丢尾：停止 = 停采集并等采集线程把环里尾部样本全部交付，之后才发末包；
-//! - 启动窗口排队停止：命令串行处理，Connecting 期间收到 stop 照常收尾，不会出现幽灵录音。
-//!
-//! 优化选中文本（快捷键 [`HotkeyAction::RewriteSelection`]）不录音：取前台应用的选中文字建一条文本记录，
-//! 直接进入同一个 Optimizing 相位——同一个悬浮窗、同一套流式输入与收尾，区别只在 [`OptimizeSource`]：
-//! 用「选中文本优化」预设、总是输回原处（不看自动粘贴开关）、失败时不动选区。
-//!
-//! 语音改写选中文本（快捷键 [`HotkeyAction::VoiceRewriteSelection`]）与上一条共用「输回选区」的收尾，
-//! 但按下时同时开始录音；松开后把识别出的话当作改写要求，和之前复制的选中文字一起送固定模板，
-//! 不用设置里的任何预设。没有选区、没有识别出要求、或录音里没人声时都不调用 LLM，原文保持不动。
-//!
-//! 前端事件：`recording:state`（相位 + 文本 + 记录）、`recording:partial`（实时文本）、
-//! `recording:level`（音量 0..1）。
+//! - 按住录音延迟处理松开，吸收修饰键闪断。收尾期间接着录时，按录音顺序合并各截结果。
+//! - 豆包语音按连续定稿分句的时间戳补发音频。识别不完整时保留警告，不自动输出或改写选区。
+//! - 自动输出以录音开始时的窗口为目标。新录音接管后，上一段优化只更新记录。
+//! - 选区改写共用优化流程，语音指令与选区原文分开提交。
 
 use crate::captured_audio::{capture_channel, CapturedAudio, Pcm};
 use crate::desktop::FocusTarget;
@@ -84,7 +25,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, oneshot, watch};
 
-/// 低于该时长视为误触（不建记录、不计费）。
+/// 低于该时长视为误触，不建记录。
 const MIN_DURATION_SECONDS: f64 = 0.3;
 /// 识别结果为空时，超过该时长的录音仍保存成失败记录，便于换引擎重新识别。
 const EMPTY_TRANSCRIPT_RECORD_SECONDS: f64 = 3.0;
@@ -235,7 +176,7 @@ const SEGMENT_FEED_SAMPLES: usize = 320;
 /// 多段模式同时在途的识别请求上限：长录音分段很多时，避免瞬间打满在线接口或争抢本地推理锁。
 const MULTI_TRANSCRIBE_CONCURRENCY: usize = 2;
 /// 多段收尾的默认保底时间。实际等待会按剩余段数、并发上限和单段超时继续放大；
-/// 可用 `ATT_MULTI_DRAIN_FALLBACK_SECONDS` 覆盖，避免旧版本固定 120 秒在慢网络下截断尾段。
+/// 可用 `ATT_MULTI_DRAIN_FALLBACK_SECONDS` 覆盖。
 const MULTI_DRAIN_DEFAULT_FALLBACK: Duration = Duration::from_secs(120);
 /// 多段收尾调度的少量余量，确保最后一批正好在单段超时边界返回时仍有提交结果的窗口。
 const MULTI_DRAIN_SCHEDULING_SLACK: Duration = Duration::from_secs(1);
@@ -1839,7 +1780,7 @@ impl Actor {
         }
 
         self.set_phase(Phase::Idle);
-        // 用户主动取消优化：与旧版一致只保留原文，不粘贴；已打出的字保留，不再补打。
+        // 取消优化后不粘贴，已打出的字保留。
         // 优化选中文本时已打出的字替换掉了选区：把原文放进剪贴板，用户能贴回去
         let (copied, pasted, copy_error) = if cancelled {
             let typed_any = typing.as_ref().is_some_and(|t| !t.typed().is_empty());
@@ -2236,16 +2177,15 @@ impl OutputMute {
     }
 }
 
-/// 按下时预热连接还在握手，最多等它这么久（正常 1~1.5 秒握好，它比现在新建起步早）；再久就当网络不好、
-/// 直接新建，两段加起来不至于超出收尾看门狗给建连留的预算太多。
+/// 等待预热握手的上限，超时后新建连接。
 const WARM_CONNECT_WAIT: Duration = Duration::from_secs(3);
 
 /// 断线后第一次重连前等多久；之后每次翻倍，封顶 [`RECONNECT_DELAY_MAX`]。
 const RECONNECT_DELAY: Duration = Duration::from_millis(300);
 const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(5);
-/// 从没连上过时最多连这么多次：一开始就断网要尽快告诉用户，别让人对着没用的录音说半天。
+/// 录音期间从未连上时的尝试次数上限。
 const FIRST_CONNECT_ATTEMPTS: u32 = 3;
-/// 松开之后还允许重连多久（断网时别让用户干等在「轉」）；到点按已有文字收尾，音频照常保存。
+/// 松开后允许安排重连的时间窗口，不限制已开始的连接与收尾。
 const RECONNECT_AFTER_RELEASE: Duration = Duration::from_secs(10);
 /// bigmodel_async 静音时没有新文本，靠 WebSocket 来帧（包括 Pong）判断连接是否存活。
 const STREAM_PING_INTERVAL: Duration = Duration::from_secs(5);
@@ -2394,7 +2334,7 @@ impl StreamingSession {
         }
     }
 
-    /// 服务端主动结束了会话，剩余音频需要另开连接。
+    /// 对端按协议关闭会话。关闭本身不表示已识别全部音频。
     fn ended_by_server(&self) -> bool {
         match self {
             StreamingSession::Doubao(session) => session.ended_by_server(),
@@ -2612,7 +2552,7 @@ impl StreamProgress {
     }
 }
 
-/// 一场流式录音的识别过程：全部已录音频 + 当前这条连接。连接断了就换一条，把没定稿的音频补发过去。
+/// 一场流式录音保留全部采样，重连后从 `offset` 补发。
 struct StreamRun {
     config: StreamingConfig,
     language: String,
@@ -2620,7 +2560,7 @@ struct StreamRun {
     progress: Arc<Mutex<StreamProgress>>,
     /// 已录音频，与采集线程共用；补发时从这里按位置重读
     audio: CapturedAudio,
-    /// 当前连接从哪个采样开始识别（之前的都已定稿）
+    /// 当前连接的起始采样位置。
     offset: usize,
     /// 已交给当前连接的采样位置
     pushed: usize,
@@ -2675,7 +2615,7 @@ impl StreamRun {
         Ok(())
     }
 
-    /// 新建一条连接，从最近的定稿处重新识别。
+    /// 从当前偏移量重新推流，补发期间保留屏上已有文字。
     fn reconnect(&mut self) {
         self.retry_at = None;
         self.ack_deadline = None;
@@ -2758,7 +2698,7 @@ impl StreamRun {
         self.retry_later(error);
     }
 
-    /// 之前的都已定稿，剩下的音频里又没人说话：不必再识别。
+    /// 判断断点后是否只剩静音。豆包语音仅在剩余采样全为零时跳过补发。
     fn nothing_left(&self) -> bool {
         if self.offset == 0 {
             return false;
@@ -2818,10 +2758,7 @@ fn has_voice(chunks: &[&[i16]]) -> bool {
     chunks.iter().any(|chunk| !chunk.is_empty()) && missing_voice(chunks).is_none()
 }
 
-/// 流式会话：建连与采集并行，建连期间样本先缓存，就绪后冲刷；音频通道关闭即发末包收尾。
-///
-/// 有预热连接时先试它；复用的连接在出字前推流失败、或发出识别请求后迟迟没有回执（死连接）
-/// 就改为新建、把已收的音频重发一遍，用户无感。说到一半断线同样换连接补发，见 [`StreamRun`]。
+/// 建连与采集并行。复用预热连接时检查首个回执，超时后换新连接补发。
 #[allow(clippy::too_many_arguments)]
 async fn streaming_session(
     id: u64,
@@ -3110,7 +3047,7 @@ fn join_multi_texts(texts: &[Option<Result<stt::BatchTranscript, String>>]) -> S
 
 /// 多段会话：静音切段 → 每段受并发上限约束送批量识别 → 按段序实时拼接推给前端与悬浮窗。
 ///
-/// 与旧版「最后一片上传失败就永久卡在转写中」不同：收尾有总等待上限，单段失败只降级（保留其余段文本）。
+/// 收尾按剩余段数计算预算，分段失败时保留其他段的文本和失败原因。
 #[allow(clippy::too_many_arguments)]
 async fn multi_task(
     id: u64,

@@ -1,7 +1,4 @@
-//! 服务商注册表（移植自 Python `app/llm/registry.py`）：只登记「协议前缀 + 元信息」，不登记模型清单。
-//!
-//! 模型名由用户拉取/手输后原样保存为「前缀/模型名」形式的模型串（与 Python 版 LiteLLM 模型串
-//! 格式一致，`data/llm_v2.json` 两版通用）；调用时由网关按档案的服务商解析出线上端点与模型 ID。
+//! 注册表只维护协议和服务商元数据。用户选择的模型按「前缀/模型名」保存，调用时由网关解析。
 
 use serde_json::{json, Value};
 
@@ -47,7 +44,7 @@ const fn spec(id: &'static str, name: &'static str, prefix: &'static str) -> Pro
     }
 }
 
-/// 与 Python 版 PROVIDER_SPECS 逐项对齐（顺序即设置页展示顺序）。
+/// 顺序决定设置页的展示顺序。
 pub static PROVIDERS: &[ProviderSpec] = &[
     ProviderSpec {
         default_base_url: "https://api.deepseek.com",
@@ -149,11 +146,8 @@ pub fn get(provider_id: &str) -> Option<&'static ProviderSpec> {
     PROVIDERS.iter().find(|spec| spec.id == provider_id)
 }
 
-/// 把「模型名」组装成模型串（规则与 Python `compose_model_string` 一致）。
-///
-/// - custom 必须最先判断：网关/中转的模型 ID 常自带斜杠（如 `group/deepseek-v4.1-flash`），
-///   一律组装为 `openai/<模型ID>`，且幂等（不会拼成 openai/openai/xxx）；
-/// - 其余服务商：已带 "/" 的名字视为完整模型串原样保存，裸名按注册表前缀组装。
+/// 自定义端点的模型 ID 可自带斜杠，统一加一次 `openai/` 前缀。
+/// 其他服务商已有斜杠的模型名原样保存，裸名按注册表补前缀。
 pub fn compose_model_string(provider_id: &str, model_name: &str, api_base: Option<&str>) -> Result<String, String> {
     let name = model_name.trim();
     if name.is_empty() {
@@ -177,7 +171,7 @@ pub fn wire_model_name<'a>(spec: &ProviderSpec, model_string: &'a str) -> &'a st
     model_string.strip_prefix(spec.prefix).and_then(|rest| rest.strip_prefix('/')).unwrap_or(model_string)
 }
 
-/// GET /api/llm/providers 的目录项（字段与 Python 版一致）。
+/// `GET /api/llm/providers` 的目录项。
 pub fn catalog() -> Value {
     Value::Array(
         PROVIDERS

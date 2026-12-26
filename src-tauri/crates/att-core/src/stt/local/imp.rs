@@ -1,14 +1,5 @@
-//! 本地引擎的装配与常驻池（faster-whisper / Qwen3-ASR / SenseVoice）。
-//!
-//! 两个引擎都是**进程内推理**，模型加载要几秒、单次推理要几百毫秒到几秒，所以这里做三件事：
-//!
-//! 1. **常驻**：加载过的模型留在池里（`CoreState.local_models`），录音与文件转写共用一份；
-//! 2. **设置指纹**：模型/设备/分块参数一变就丢弃旧实例，下次使用时按新设置重载；
-//! 3. **可读的就绪性**：`/api/health`、`/api/model-service` 只看文件是否就位、模型是否已加载，
-//!    不触发加载，避免状态轮询把显存/内存顶满。
-//!
-//! 另外 Whisper 走一条「有 VAD 就用 VAD」的前置路径：Python 版 `vad_filter=True` 是 Silero VAD，
-//! 少了它，噪声/音乐素材上 large-v3 会整段输出固定幻觉文本（实测过）。VAD 模型缺失时自动退回整段推理。
+//! 录音与文件转写共用进程内模型池。模型、设备或分块参数改变时，下次使用按新配置加载。
+//! 状态查询只检查文件与已加载实例，避免轮询触发推理库加载。
 
 use crate::settings::UserSettings;
 use crate::state::CoreState;
@@ -24,7 +15,7 @@ pub const WHISPER: &str = "whisper";
 pub const QWEN: &str = "qwen_asr";
 /// 本地 SenseVoice 的 provider 标识。
 pub const SENSE_VOICE: &str = "sense_voice";
-/// VAD 区间前后各留的余量（对应 Python `vad_parameters.speech_pad_ms=200`）。
+/// 每个语音区间前后保留的余量。
 const VAD_PAD_MS: usize = 200;
 /// 相邻语音区间间隔小于该值时合并，避免同一句话被切成两段重复识别。
 const VAD_MERGE_GAP_MS: usize = 400;
@@ -75,7 +66,7 @@ impl LocalKind {
     }
 }
 
-/// 一段本地转写结果（两个引擎的结果在这里归一，避免上层按引擎分叉）。
+/// 本地引擎共用的转写结果。
 #[derive(Debug, Clone)]
 pub struct LocalTranscript {
     pub text: String,
@@ -163,7 +154,7 @@ impl LocalEngine {
         }
     }
 
-    /// 写入 payload 的 `engine` 字段（与 Python `f"{engine}:{model_name}"` 同形）。
+    /// 转写结果的 `engine` 字段包含引擎和模型名。
     pub fn model_label(&self) -> String {
         let model = self.model_dir.file_name().and_then(|name| name.to_str()).unwrap_or("local");
         format!("{}:{model}", self.kind.provider())
@@ -238,9 +229,7 @@ fn from_whisper(outcome: att_whisper::Transcript) -> LocalTranscript {
     }
 }
 
-/// Whisper 转写：有 VAD 就先按语音区间切，逐段推理后按偏移拼回时间戳。
-///
-/// 无 VAD 模型时退回整段推理（与没有 `vad_filter` 的 Python 版行为一致）。
+/// 分段推理后按原音频偏移还原时间戳。
 fn transcribe_whisper(
     whisper: &LocalWhisper,
     vad: Option<&SileroVad>,
@@ -572,7 +561,7 @@ impl LocalModels {
         }
     }
 
-    /// Silero VAD 句柄（懒加载；模型缺失或加载失败时返回 `None`，调用方自动退回整段推理）。
+    /// 按需加载 Silero VAD，缺少模型或加载失败时返回 `None`。
     fn vad(&self, core: &CoreState) -> Option<Arc<SileroVad>> {
         if let Some(vad) = self.vad.lock().unwrap_or_else(|error| error.into_inner()).as_ref() {
             return Some(vad.clone());

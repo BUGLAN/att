@@ -1,4 +1,4 @@
-//! ChatGPT 听写（移植自 Python `chatgpt_asr_provider.py`，原实现参考 Wangnov/codex-asr，MIT）。
+//! ChatGPT 听写，参考 Wangnov/codex-asr（MIT）。
 //!
 //! - 端点 `POST https://chatgpt.com/backend-api/transcribe`，鉴权是 **ChatGPT 账号 access token**
 //!   （网页登录态），不是 platform.openai.com 的 API Key；

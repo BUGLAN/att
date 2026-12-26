@@ -1,8 +1,4 @@
-//! LLM 错误分级与脱敏（移植自 Python `app/llm/errors.py` / `security.py`）。
-//!
-//! 上游鉴权失败时会把完整密钥回显在错误体里（DeepSeek/OpenAI 实测如此），
-//! 因此所有对外文案都必须先过 [`redact_secrets`]，绝不能让密钥流入日志/前端。
-
+//! 上游可能在错误体中回显密钥，日志和对外文案必须先过 [`redact_secrets`]。
 use regex::Regex;
 use std::sync::LazyLock;
 

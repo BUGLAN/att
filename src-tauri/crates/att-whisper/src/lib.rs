@@ -1,25 +1,6 @@
-//! 本地 faster-whisper 引擎（移植自 Python `app/stt/providers/whisper_provider.py`）。
-//!
-//! 推理走 [CTranslate2] 的 Rust 绑定 `ct2rs`，兼容应用内下载目录与旧版 CTranslate2 模型目录
-//! （目录内需要 `model.bin` 与 `tokenizer.json`），不需要转换或下载 ggml 权重。
-//!
-//! 与 Python 版的对应关系：
-//!
-//! | Python（faster-whisper） | 本 crate |
-//! | --- | --- |
-//! | `WhisperModel(model_size, device, compute_type)` | [`LocalWhisper::load`]，CUDA 失败回退 CPU int8 |
-//! | `_resolve_model_source()` 的本地目录 / HF snapshots 探测 | [`resolve_model_dir`] |
-//! | `beam_size=5, temperature=0, condition_on_previous_text=False` | `WhisperOptions::default()`（贪心/beam，不串提示词） |
-//! | `word_timestamps=True` | [`LocalWhisper::transcribe`] 走 `generate_segments`（含词级时间戳） |
-//! | `vad_filter=True, min_silence_duration_ms=500, speech_pad_ms=200` | att-core 调用前用 Silero VAD 切段；本 crate 再用 [`trim_silence`] 裁掉每段首尾静音 |
-//! | `info.duration / language / language_probability` | 时长取原始采样数；语言按设置或模型自检；概率 CTranslate2 不返回，置 1.0 |
-//!
-//! CTranslate2 的 Whisper 解码器不包含 Python faster-whisper 的 `vad_filter`。att-core 负责优先
-//! 使用 Silero VAD；这里保留能量阈值首尾裁剪，作为直接调用本 crate 或 VAD 不可用时的兜底。
-//!
-//! [CTranslate2]: https://github.com/OpenNMT/CTranslate2
+//! 本地 faster-whisper 使用 ct2rs 加载 [CTranslate2](https://github.com/OpenNMT/CTranslate2) 模型。
+//! `att-core` 可先用 Silero VAD 切段，本模块再按能量裁掉首尾静音。
 
-// ct2rs 0.11 起 sys 类型统一从 crate 根导出（0.10 的 `ct2rs::sys::*` 路径已移除）
 use att_storage::json_store;
 use ct2rs::{ComputeType, Config as Ct2Config, Device, Whisper, WhisperOptions};
 use std::path::{Path, PathBuf};
@@ -27,11 +8,11 @@ use std::time::Instant;
 
 /// 16kHz：Whisper 的输入采样率（与录音链路一致）。
 pub const SAMPLE_RATE: usize = 16_000;
-/// 静音裁剪窗口（20ms，与 Python Qwen 分块的能量检测一致）。
+/// 静音裁剪窗口。
 const SILENCE_WINDOW_MS: usize = 20;
 /// 判静音的相对阈值：窗口 RMS 低于全局 95 分位的 2%（约 -34dB）。
 const SILENCE_RELATIVE_THRESHOLD: f64 = 0.02;
-/// 裁剪时首尾保留的静音余量（对应 Python `speech_pad_ms=200`）。
+/// 裁剪时首尾保留的静音余量。
 const SILENCE_PAD_MS: usize = 200;
 /// 少于该长度（毫秒）视为纯静音，不送推理。
 const MIN_SPEECH_MS: usize = 200;
@@ -178,14 +159,13 @@ pub fn looks_like_model_dir(path: &Path) -> bool {
     path.is_dir() && path.join("model.bin").is_file() && path.join("tokenizer.json").is_file()
 }
 
-/// 按 Python `_resolve_model_source()` 的顺序列出候选目录（不判存在）。
+/// 按查找顺序列出候选目录，不检查是否存在。
 ///
 /// 顺序：显式目录 →（仅选择 large-v3 时）模型根目录本身 → 每个根目录下的
 /// 短名/`faster-whisper-<短名>`/`Systran--faster-whisper-<短名>`
 /// → HF 缓存 `models--Systran--faster-whisper-<短名>/snapshots/<hash>`（不把缓存根目录当模型目录）。
 ///
-/// Python 版曾把 `download_root` 直接指向 `faster_whisper` 等目录，因此这些目录本身只能是
-/// 旧版的 large-v3。选择其他模型时必须查根目录下的短名子目录，不能把根目录当成任意模型的安装位置。
+/// 旧版曾将 large-v3 直接放在 `faster_whisper/` 下，其他模型必须匹配子目录。
 pub fn model_candidates(model: &str, models_dir: &Path) -> Vec<PathBuf> {
     let raw = Path::new(model);
     let short = model.replace('\\', "/");
@@ -218,10 +198,7 @@ pub fn model_candidates(model: &str, models_dir: &Path) -> Vec<PathBuf> {
 /// 缺模型时错误文案的首行结论：首页、诊断页只显示这一句，详情（目录与获取方式）留给设置页。
 pub const MODEL_MISSING: &str = "本地 Whisper 模型未安装";
 
-/// 解析出真正要加载的模型目录。
-///
-/// 都找不到时返回「首行结论 + 详情」两段式文案（见 [`model_missing_hint`]）；
-/// 尝试过的候选路径只写 debug 日志，不进错误文案（空数据目录下有二十多条，用户看了也没法照做）。
+/// 查找可加载的模型目录。缺失时返回 [`MODEL_MISSING`] 和安装说明，候选路径只写调试日志。
 pub fn resolve_model_dir(config: &WhisperConfig) -> Result<PathBuf, String> {
     let candidates = model_candidates(&config.model, &config.models_dir);
     if let Some(found) = candidates.iter().find(|candidate| looks_like_model_dir(candidate)) {
@@ -263,9 +240,7 @@ fn model_missing_hint(config: &WhisperConfig) -> String {
 
 /// 缺 `preprocessor_config.json` 时按 Whisper 官方默认值补写一份。
 ///
-/// `Systran/faster-whisper-tiny/medium/…` 这些 HF 仓库不带这个文件，Python faster-whisper 缺了就用
-/// 默认值，ct2rs 却硬性要求它（否则加载报 `No such file or directory`）。mel 维度：large-v3 / turbo
-/// 是 128（这一代多了粤语，`lang_ids` 有 100 个），其余 80。
+/// 部分模型仓库缺少 ct2rs 要求的预处理配置。large-v3 和 turbo 使用 128 维 mel，其余使用 80 维。
 pub fn ensure_preprocessor_config(model_dir: &Path) -> Result<(), String> {
     let path = model_dir.join(PREPROCESSOR_CONFIG);
     let valid_existing = std::fs::read_to_string(&path)
@@ -321,7 +296,7 @@ fn default_mel_bins(model_dir: &Path) -> usize {
 
 /// 设置里的设备 + 精度 → CTranslate2 的 (设备, 精度)。
 ///
-/// `auto` 的语义与 Python 默认一致：有 CUDA 用 GPU（float16），否则 CPU（int8）。
+/// 自动选择可用设备，GPU 用 float16，CPU 用 int8。
 pub fn resolve_precision(device: &str, compute_type: &str, cuda_built: bool) -> (Device, ComputeType, &'static str) {
     let requested_device = device.trim().to_lowercase();
     let want_cuda = match requested_device.as_str() {
@@ -404,7 +379,7 @@ impl std::fmt::Debug for LocalWhisper {
 }
 
 impl LocalWhisper {
-    /// 加载模型（同步、耗时数秒）；CUDA 加载失败自动回退 CPU + int8（对齐 Python `_load_model`）。
+    /// 同步加载模型，CUDA 加载失败时改用 CPU 和 int8。
     pub fn load(config: &WhisperConfig) -> Result<Self, String> {
         let model_dir = resolve_model_dir(config)?;
         ensure_preprocessor_config(&model_dir)?;
@@ -474,7 +449,6 @@ impl LocalWhisper {
         &self.model_dir
     }
 
-    /// 解码选项：对应 Python `CHINESE_CONFIG`（beam=5，贪心/beam 不做采样）。
     fn options() -> WhisperOptions {
         WhisperOptions {
             beam_size: 5,
@@ -559,7 +533,7 @@ impl LocalWhisper {
         Ok(Transcript { text, segments: out, duration, device: self.device.clone(), elapsed })
     }
 
-    /// 预热：跑一次极短推理，迫使 CTranslate2 完成首批计算（对齐 Python `warmup()`）。
+    /// 用短音频触发 CTranslate2 的首次计算。
     ///
     /// 直接喂给模型而不走 [`Self::transcribe`]：后者会把静音裁掉、根本不进推理，预热就成了空操作。
     ///
@@ -682,7 +656,7 @@ mod tests {
         assert!(!error.contains("ct2-transformers-converter"), "{error}");
         assert!(!error.contains("ATT_MODELS_DIR"), "{error}");
         assert!(!error.contains("models--Systran"), "{error}");
-        // 发行版不带 CUDA，推理设备选项已移除：文案不提设备
+        // 模型缺失与设备无关。
         assert!(!error.to_lowercase().contains("cuda") && !error.contains("设备"), "{error}");
         assert!(error.chars().count() < 300, "文案应保持简短：{} 字", error.chars().count());
 

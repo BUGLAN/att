@@ -1,8 +1,4 @@
-//! 进程内事件总线（tokio broadcast）。
-//!
-//! 设计：lagged 只影响 UI（可丢弃）；关键命令走
-//! RecordingSessionActor 的 mpsc，不经本总线。
-//! Tauri 事件桥按「旧 WS 事件名」重放给前端（旧版 WebSocket 已移除）。
+//! 界面通知经广播总线转发，接收方滞后时可能丢失。录音命令走 Actor 的独立队列。
 
 use serde::Serialize;
 use tokio::sync::broadcast;

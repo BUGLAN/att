@@ -1,14 +1,9 @@
-//! 桌面联动：模拟粘贴 / 模拟键盘输入到焦点窗口、录音期间系统静音。
-//!
-//! 与旧版 Python helper 行为对齐：
-//! - 粘贴：延迟 120ms 后发送 Cmd/Ctrl+V（macOS 需「辅助功能」权限，开发态归属启动它的终端）
-//! - 静音：macOS 走 osascript（与旧 audio_helper.py 相同）；Windows 走 Core Audio 端点静音，
-//!   每次调用都重新取当前默认输出设备（旧版 pycaw 句柄启动时固化，切换耳机后操作的是旧设备）
-//! - 取选中文本：模拟 Cmd/Ctrl+C，按剪贴板的换代计数判断前台应用有没有真的复制（见 [`copy_selection`]）
+//! 向前台窗口发送键盘事件、读取选区和控制系统静音。
+//! Windows 每次重新获取默认输出设备，避免切换耳机后仍操作旧设备。
 
 use std::time::{Duration, Instant};
 
-/// 粘贴前的延迟：给焦点窗口留出处理剪贴板变更的时间（旧版同值）。
+/// 给目标窗口留出处理剪贴板变更的时间。
 const PASTE_DELAY: Duration = Duration::from_millis(120);
 /// 模拟复制前最多等这么久让用户松开快捷键的修饰键：Windows 上仍按着的 Alt 会和模拟的 Ctrl+C 组成 Ctrl+Alt+C。
 const MODIFIER_RELEASE_TIMEOUT: Duration = Duration::from_millis(1200);

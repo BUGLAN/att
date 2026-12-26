@@ -1,30 +1,5 @@
-//! 内嵌数据面 API（axum，仅绑定 127.0.0.1，优先固定端口，占用时依次 +1）。
-//!
-//! 鉴权：每次启动生成随机 token；除 `/api/health` 外所有端点要求 `X-ATT-Token`
-//! （`<audio>` / `<img>` / 下载等带不了请求头的 GET 用 `?token=`）。来源按协议 + 主机名
-//! 精确匹配本地页面与 Tauri 自定义来源，Host 只允许 `127.0.0.1` / `localhost`（挡住 DNS rebinding）；
-//! `/api/health` 虽不强制令牌，也必须通过回环 Host 校验；不带令牌时只返回探活字段，
-//! 带有效会话令牌时才返回完整运行态。
-//! 用户在「设置 → 诊断 → 外部 API」开启持久令牌后，外部进程可只用它调用转写与任务查询接口；
-//! 持久令牌只存 Fernet 密文，`GET /api/settings` 只返回是否已生成，可显式轮换。
-//!
-//! 端点一览：
-//! - GET /api/health（无会话令牌仅探活；带会话令牌返回完整 runtimeStatus）
-//! - GET/PUT /api/settings（白名单与脱敏）
-//! - GET /api/settings/api-token（诊断页显式显示 / 复制持久令牌，禁止缓存）
-//! - /api/records 全套（裸数组响应、乐观锁 409、音频播放、导出、重新识别）；
-//!   搜索支持状态与本地日期筛选，/api/records/export 批量导出（Markdown / TXT / JSON / CSV）
-//! - /api/prompts：列出（内置 + 自定义）、新建 / 修改 / 删除自定义预设、PUT /api/prompts/default 设默认
-//! - /api/llm/*：前端在用的服务商目录、档案写入 / 验证、模型写入 / 验证 / 启用与优化接口（见 [`llm`]）
-//! - 模型服务三端点（在线引擎凭据配齐或匿名可用即就绪；验证确定失败时不就绪）
-//! - /api/asr/credential-check：在线引擎凭据 / 微信输入法连接验证（见 [`asr`]）
-//! - /api/update：检查更新与安装包下载（见 [`update`]）
-//! - /api/storage：数据占用统计与清理孤儿音频（见 [`storage`]）
-//! - GET /api/stats?range=7d|30d|all：按天汇总录音条数、时长、识别字数与优化 token（见 `att_core::records::stats`）
-//! - 录音由 Rust 录音 Actor 直接完成（Tauri 命令），没有录音上传 / 多段会话类 HTTP 端点
-//!
-//! 两个 WebSocket 端点（/api/ws、/api/asr/stream）按 D4 决策**移除**：
-//! 事件改由 Tauri events 下发（旧事件名重放）。
+//! 仅监听回环地址的 axum 数据面。路由见 [`router`]，令牌和 Host 校验见 `data_plane_guard`。
+//! 录音由桌面端直接采集，状态变化通过 Tauri 事件发送。
 
 // 处理函数以 `Result<_, Response>` 提前返回错误响应是 axum 惯用写法，错误分支本就是最终响应
 #![allow(clippy::result_large_err)]
@@ -185,8 +160,7 @@ fn persistent_token_allows(method: &Method, path: &str) -> bool {
 
 /// 数据面统一鉴权 / Host 校验。
 ///
-/// - `/api/health` 不强制令牌，但仍须回环 Host；令牌校验结果写入请求扩展，处理函数据此裁剪字段；
-///   CORS 预检直接放行（浏览器预检不带令牌）；
+/// - 浏览器的 CORS 预检不带令牌，直接放行。
 /// - `/api/health` 不强制令牌，但只有会话令牌能读取完整运行态；
 /// - 其余请求必须带 `X-ATT-Token`；持久令牌只能访问转写提交 / 任务查询 / 任务取消；
 /// - GET/HEAD（录音回放、图片、导出）也接受 `?token=`；
@@ -243,13 +217,8 @@ async fn data_plane_guard(
 /// 每个首选端口尝试的端口数（含首选端口本身）。
 const PORT_BIND_MAX_ATTEMPTS: u16 = 10;
 
-/// 同步绑定监听端口：按 preferred 顺序尝试固定端口（便于前端兜底探测）。
-/// 每个首选端口被占用时依次 +1，最多尝试 [`PORT_BIND_MAX_ATTEMPTS`] 个；
-/// 所有首选端口都不可用时才回退随机端口。
-///
-/// 注意：绑定与 accept 循环**分开**——绑定是同步的，accept 循环由调用方
-/// 在自己确认可用的运行时里 spawn。这样不会出现「block_on 内 spawn 的任务
-/// 在运行时退出后不再被驱动」的隐蔽故障（TCP 可连但无响应）。
+/// 从首选端口起递增尝试绑定，达到上限后尝试下一组或随机端口。
+/// 绑定是同步的，调用方须在长驻运行时里启动接收循环，否则 TCP 可连但无响应。
 pub fn bind_local(preferred: &[u16]) -> std::io::Result<(std::net::TcpListener, u16)> {
     for &start in preferred {
         for offset in 0..PORT_BIND_MAX_ATTEMPTS {
@@ -581,7 +550,7 @@ fn wetype_engine_payload(core: &CoreState) -> Value {
     })
 }
 
-/// GET /api/health：无有效令牌只返回探活字段；带令牌返回前端 runtimeStatus 的全部字段。
+/// 仅持有会话令牌时返回完整运行状态。
 async fn health(State(state): State<Arc<ServerState>>, Extension(auth): Extension<HealthAuth>) -> Json<Value> {
     if !auth.valid {
         return Json(json!({

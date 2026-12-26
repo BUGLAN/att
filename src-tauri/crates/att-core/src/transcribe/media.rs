@@ -1,7 +1,6 @@
 //! 媒体探测与解码：ffprobe 取时长、ffmpeg 解码为 16kHz 单声道 i16 PCM（经 stdout 管道，不落临时文件）。
 //!
-//! 与 Python 版一样依赖系统 ffmpeg；macOS 从 Finder/Dock 启动的应用不继承 shell 的 PATH，
-//! 因此除 PATH 外还查 Homebrew / MacPorts 常见位置，并支持 `ATT_FFMPEG_DIR` 显式指定。
+//! macOS 从 Finder 或 Dock 启动时不继承 shell 的 PATH，另查 Homebrew 和 MacPorts 常见位置。
 
 use std::io::Read;
 use std::path::{Path, PathBuf};

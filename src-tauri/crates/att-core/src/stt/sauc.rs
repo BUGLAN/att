@@ -1,11 +1,5 @@
 //! 火山引擎豆包双向流式 ASR（SAUC 二进制协议）编解码层。
 //!
-//! 逐项移植自 Python `app/stt/providers/volcengine_sauc.py`（纯函数，便于单测）：
-//! 1. 请求体构造（`build_bigmodel_request` / `build_hotwords_context_json` / `build_dialogue_context_json`）；
-//! 2. 帧编解码（`build_full_client_request` / `build_audio_request` / `parse_server_frame`）；
-//! 3. 结果推进与错误归一化（`advance_definite_prefix` / `classify_*`）。
-//!
-//! 协议要点：
 //! - 4 字节头：byte0 = 版本(高 4 位)|头长度(低 4 位)，byte1 = 消息类型|flags，
 //!   byte2 = 序列化|压缩，byte3 保留；
 //! - 客户端帧体：`[payload_size u32 BE][payload]`；
@@ -389,10 +383,7 @@ pub struct Advance {
     pub pending: String,
 }
 
-/// 按 definite 连续前缀推进已确认文本（三条硬规则见 Python 版注释）：
-/// 1. 每帧都推进，不做「文本未变」短路（interim→definite 可在文本不变时发生）；
-/// 2. 遇到第一个未定稿句就停，其后作为中间结果；
-/// 3. 服务端回退时收缩已确认列表；utterances 为空只代表本帧不推进。
+/// 逐帧按连续的 definite 前缀推进。文本不变也可能转为定稿，服务端回退时同步收缩。
 ///
 /// 服务端偶尔会把同一句在相邻位置重复下发。这里只按「文本 + 起始时间」识别同一句，
 /// 不按文本做全局去重：用户连续说两遍相同的话时起始时间不同，仍会保留两遍。

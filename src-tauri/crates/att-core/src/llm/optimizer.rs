@@ -1,16 +1,8 @@
-//! 记录优化编排（移植自 Python `app/llm/optimizer.py` + `app/services/optimization_stream_service.py`）。
+//! 同一记录只允许最新的优化任务写回。任务被丢弃时由 `OptimizingLease` 复位状态，
+//! 进程意外退出后由 [`recover_interrupted`] 恢复。
 //!
-//! 一次优化：记录置 optimizing → 解析预设模板与默认模型 → 流式补全（增量回调）→ 清洗 → 落盘。
-//! 约束（每条都是 Python 版踩过的坑）：
-//! - 任何失败/取消都必须把记录从 optimizing 复位为 transcribed，否则会永久卡状态：登记由 [`OptimizingLease`]
-//!   持有，请求断开、调用方 future 被丢弃时由它的 Drop 兜底复位；被新任务取代的旧任务不再改记录状态；
-//!   进程退出时还在优化的记录由启动时的 [`recover_interrupted`] 复位；
-//! - 流式在首条增量前失败时回退一次非流式；已产出增量后不回退（避免重复计费/重复追加）；
-//! - 确定性失败（思考 token 吃满预算 → 正文为空）不回退；
-//! - 输入超过 [`prompt::MAX_ENVELOPE_CHARS`] 直接失败、不调用上游；输出被 max_tokens 截断
-//!   （finish_reason=length）一律按失败处理，截断稿不写进记录、不交付；
-//! - 同一记录同时只允许一条优化，后来的请求取代旧请求；
-//! - 失败文案全部已脱敏（网关层保证）。
+//! 仅在首条增量之前且错误可重试时回退非流式，避免重复计费和输出。
+//! 正文过长或输出截断都按失败处理，不能用半截优化稿替换原文。
 
 use super::cleaning::clean_output;
 use super::errors::{LlmError, CODE_INPUT_TOO_LONG, CODE_OUTPUT_TRUNCATED, CODE_PROVIDER, CODE_UNSUPPORTED_PROVIDER};

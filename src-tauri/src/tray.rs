@@ -280,10 +280,10 @@ fn copy_and_paste_record(app: AppHandle, core: std::sync::Arc<CoreState>, record
     });
 }
 
-/// 今天显示「时:分」，否则「M月D日」（与旧版 toLocale*('zh-CN') 输出一致）。
+/// 当天显示时分，其他日期显示月日。
 fn format_time(created_at: &str) -> String {
     use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Timelike};
-    // Python 时代的记录是不带时区的本地时间（2026-03-25T11:45:48.455855）
+    // 旧记录使用不带时区的本地时间。
     let parsed = DateTime::parse_from_rfc3339(created_at).map(|t| t.with_timezone(&Local)).ok().or_else(|| {
         NaiveDateTime::parse_from_str(created_at, "%Y-%m-%dT%H:%M:%S%.f")
             .ok()

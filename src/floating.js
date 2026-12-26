@@ -4,8 +4,7 @@ import { createApp } from 'vue'
 import FloatingWindow from './components/floating/FloatingWindow.vue'
 import './styles/floating.css'
 
-// Tauri 下垫片实现旧 Electron preload 暴露的 window.floatingAPI（组件零改动）：
-// 状态由 Rust 录音 Actor 推送（floating:state），挂载时补拉一次最近状态
+// 悬浮窗通过 floatingAPI 接收 Actor 的推送，挂载时补拉最近状态。
 if (window.__TAURI_INTERNALS__ && !window.floatingAPI) {
   const unlisteners = []
   window.floatingAPI = {

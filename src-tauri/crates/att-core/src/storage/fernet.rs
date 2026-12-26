@@ -1,4 +1,4 @@
-//! Fernet 规范的纯 Rust 实现（https://github.com/fernet/spec）。
+//! [Fernet 规范](https://github.com/fernet/spec) 的纯 Rust 实现。
 //!
 //! 为什么不用 `fernet` crate：它依赖 openssl，在 Windows 分发上要拖 vcpkg/OpenSSL；
 //! 这里用全纯 Rust 加密栈（aes/cbc/hmac/sha2）自实现，规范级兼容

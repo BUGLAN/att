@@ -176,8 +176,6 @@ export const useSettingsStore = defineStore('settings', () => {
     api_token_set: false,
     audio_input_device: 'default',
     hotkey: getDefaultHotkey(),
-    // 统一浮层已下线：clipboard_overlay_* 键一并移除，
-    // 后端把这些键登记进 RETIRED_SETTINGS_KEYS，旧 settings.json 里的残留值会被丢弃
     recording_mode: 'single',
     silence_threshold: 1.5,
     silence_level: -40,
@@ -225,7 +223,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const llmProviders = ref([])
   const llmDefaultModelId = ref(null)
   const llmSkippedEntries = ref([])
-  // 向导/编辑弹窗的当前编辑目标（与旧 currentLLMConfig 同一套模式）
+  // 向导和编辑弹窗的当前目标。
   const currentLLMProfile = ref(null)
   const currentLLMModel = ref(null)
 

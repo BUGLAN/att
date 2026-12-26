@@ -1,9 +1,5 @@
-//! LLM 调用网关（Python 版基于 LiteLLM，这里直接按协议发 HTTP）。
-//!
-//! - 除 Anthropic（`/v1/messages`）外，注册表内所有服务商都走 OpenAI 兼容 `/chat/completions`；
-//! - 每次请求显式注入超时（绝不依赖 SDK 默认值，旧版「无超时卡死」的教训）；
-//! - 错误统一归类为 [`LlmError`]，文案先脱敏（上游会在错误体里回显密钥）；
-//! - 走系统代理（与 Python httpx/LiteLLM 读代理的行为一致；豆包 ASR 是直连，不经这里）。
+//! LLM 请求使用系统代理，按服务商协议显式设置超时。豆包语音直连，不经过此网关。
+//! 上游可能回显密钥，错误归类为 [`LlmError`] 前先脱敏。
 
 use super::errors::{
     classify_http, classify_transport, redact_secrets, LlmError, CODE_MODEL_NOT_FOUND, CODE_NETWORK, CODE_PROVIDER,
@@ -313,7 +309,6 @@ fn request_body(
     }
 }
 
-/// 思考强度 → 上游参数（Python 版由 LiteLLM 的 reasoning_effort 映射，这里对齐其行为）：
 /// DeepSeek 的「关闭」是 `thinking={type:disabled}`，其余 OpenAI 兼容上游直接传 `reasoning_effort`。
 /// Anthropic 默认不开思考，「不干预/关闭」都无需传参，显式档位暂不映射。
 fn apply_reasoning_effort(body: &mut Value, spec: &ProviderSpec, effort: &str) {
@@ -583,10 +578,7 @@ impl VerifyOutcome {
     }
 }
 
-/// 模型级轻量验证：约 5 token 的补全，验证「凭据 + 模型名」都可用。
-///
-/// 不传温度、不重试，并强制关闭思考：5 token 的预算必然被思考吃光，既拖慢「测试」按钮
-/// 又会刷假的截断告警；上游不认关闭参数时 [`open`] 会自动去掉重试。这里只关心连通性与鉴权。
+/// 用短补全验证凭据和模型名。请求关闭思考，避免耗尽探测预算。上游不支持时移除该参数重试。
 pub async fn verify_model(endpoint: &Endpoint, model_string: &str) -> VerifyOutcome {
     let options = ChatOptions {
         max_tokens: 5,

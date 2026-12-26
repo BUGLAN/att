@@ -222,7 +222,7 @@ async fn model_activate(State(state): Shared, Path(id): Path<String>) -> Reply {
 
 // ==================== 记录优化 ====================
 
-/// 取出待优化的原文：记录不存在 404，没有原文 400（与 Python 版文案一致）。
+/// 记录不存在返回 404，缺少原文返回 400。
 fn optimizable_text(state: &ServerState, id: &str) -> Result<String, Response> {
     let record = state.core.records.get(id).map_err(|_| detail(StatusCode::NOT_FOUND, "Record not found"))?;
     record
@@ -261,8 +261,7 @@ async fn record_optimize(State(state): Shared, Path(id): Path<String>) -> Reply 
 
 /// 流式优化：NDJSON 逐行返回 start / delta / done / error。
 ///
-/// 优化在独立任务里跑：客户端中途断开不影响结果落盘（Python 版断开即复位为 transcribed，
-/// 这里让已经付费生成的结果照常保存，记录状态同样不会卡在 optimizing）。
+/// 优化在独立任务中执行，客户端断开后仍要保存已付费生成的结果。
 async fn record_optimize_stream(State(state): Shared, Path(id): Path<String>) -> Result<Response, Response> {
     let text = optimizable_text(&state, &id)?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();

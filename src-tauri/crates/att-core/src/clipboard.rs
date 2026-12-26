@@ -1,5 +1,4 @@
-//! 剪贴板历史（移植自 Python `app/clipboard/manager.py`）：`data/clipboard/<id>.json` 一条一文件，
-//! 图片落 `data/clipboard/images/<sha256>.png`。文件格式与 Python 版一致（旧数据直接可读）。
+//! 剪贴板历史按条保存到 `data/clipboard/<id>.json`，图片按内容哈希存入 `images/`。
 //!
 //! - 捕获去重：规范化文本（CRLF→LF、trim）的 SHA-256 相同即视为重复，只累加 `duplicate_count`；
 //! - 类型识别：链接 / 文件路径 / 代码 / 纯文本（图片由监控方显式指定）；
@@ -298,7 +297,7 @@ fn scan_items(dir: &Path) -> (Vec<ClipboardItem>, usize) {
         .filter_map(|path| match json_store::read_json_file::<ClipboardItem>(&path) {
             Ok(item) => Some(item),
             Err(error) => {
-                // 旧版这里静默吞异常（已知缺陷 #6），损坏文件必须可观测
+                // 统计损坏文件，避免列表缺项时无从排查。
                 skipped += 1;
                 tracing::warn!("跳过无法解析的剪贴板条目 {}: {error}", path.display());
                 None

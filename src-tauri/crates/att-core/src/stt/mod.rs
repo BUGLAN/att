@@ -1,20 +1,5 @@
-//! 语音识别引擎。
-//!
-//! - [`sauc`]：火山 SAUC 二进制协议编解码（纯函数）
-//! - [`doubao`]：豆包会话（流式推流 / 批量转写）
-//! - [`doubao_web`]：豆包网页匿名语音（游客初始化 + 网页 WebSocket，在线批量）
-//! - [`doubao_ime`]：豆包输入法语音（虚拟设备注册 + 输入法 WebSocket，在线批量）
-//! - [`hotwords`]：个人词表的归一化与 token 预算（目前只有豆包使用）
-//! - [`chatgpt`]：ChatGPT 听写（在线批量，不支持流式）
-//! - [`deepseek`]：DeepSeek 语音识别（在线批量，不支持流式）
-//! - [`local`]：本地引擎装配与常驻池（faster-whisper / Qwen3-ASR / SenseVoice，进程内推理）
-//! - [`wetype`]：微信输入法语音（仅 Windows，直接注入输入法进程）
-//! - [`verify`]：在线引擎验证（凭据握手 / 匿名连通性，区分「已配置」与「可用」）
-//!
-//! 在线引擎（豆包 / 豆包网页 / ChatGPT / DeepSeek）凭据齐备或匿名地址可用即就绪；本地引擎要在后台线程加载模型（large-v3 在 CPU 上
-//! 要十几秒），所以 [`Engine::resolve`] 只校验模型文件、随即在后台预加载（[`preload_local`]），
-//! 录音立刻开始；真正推理时（[`Engine::transcribe_pcm`] / [`transcribe_local`]）再取常驻句柄，
-//! 若还在加载就在 blocking 线程上等它加载完。
+//! 语音识别引擎的选择、配置和批量转写。流式录音由桌面端的录音 Actor 编排。
+//! 本地模型先检查文件并在后台预加载，推理时再等待句柄，避免阻塞麦克风启动。
 
 pub mod chatgpt;
 pub mod deepseek;

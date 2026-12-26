@@ -500,7 +500,7 @@ pub fn speech_activity_chunks(chunks: &[&[i16]]) -> SpeechActivity {
     }
 }
 
-/// 多段录音的静音切段器（移植自前端 `recorder/segmentPolicy.mjs` 的 2.2s / 10s 策略）。
+/// 多段录音按静音或时长切段。
 ///
 /// - 每块按 RMS 电平（dBFS）判定有无语音：高于 `silence_level_db` 即为语音；
 /// - 本段有语音、时长 ≥ 最短 2.2s、且连续静音 ≥ `silence_threshold` → 在静音处切段；

@@ -1,19 +1,4 @@
-//! ATT 领域内核：设置、记录、剪贴板、LLM、语音识别、文件转写与存储（不依赖 Tauri）。
-//!
-//! 依赖规则（设计文档 §3）：本 crate 不依赖 tauri / 平台 GUI，
-//! 全部功能可在无桌面环境的 CI 上 `cargo test` 验证。
-//!
-//! 模块地图：
-//! - [`storage`]：JSON 原子写 / 宽容读 / Fernet 兼容加密
-//! - [`settings`]：Settings(env) + UserSettings + 热键绑定模型（唯一归一化实现）
-//! - [`records`]：Record 模型与 JSON 仓库（布局与 Python 版逐字节兼容）
-//! - [`migration`]：一次性迁移（热键合并 / 音频错位修复 / 报告）
-//! - [`events`]：进程内事件总线
-//! - [`state`]：CoreState 组装（服务层共享句柄）
-//! - [`stt`]：语音识别引擎（豆包 SAUC、豆包网页匿名、ChatGPT 听写、本地 faster-whisper / Qwen3-ASR / SenseVoice + Silero VAD）
-//! - [`transcribe`]：本地文件转写与 LLM 校对
-//! - [`llm`]：LLM v2（服务商注册表 / 档案与模型存储 / 调用网关）
-//! - [`update`]：检查更新（发布渠道最新版本比较、安装包下载）
+//! 落墨领域内核，不依赖 Tauri 或平台 GUI，可独立运行测试。
 
 pub mod audio;
 pub mod backup;

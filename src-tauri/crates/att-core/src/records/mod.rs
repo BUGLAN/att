@@ -1,12 +1,4 @@
-//! 记录域：Record 模型 + JSON 仓库（`data/records/{id}.json`，与 Python 版布局兼容）。
-//!
-//! 保真点（与旧 Python 版数据格式一致）：
-//! - 字段名/取值与 Python `Record.to_dict` 完全一致（前端依赖）
-//! - 旧数据缺 `error`/`revision` 字段可读（serde 默认兜底）
-//! - revision 乐观锁：PUT 冲突返回 [`RecordError::Conflict`]（HTTP 409）
-//!
-//! 「重新识别」（读记录音频 → 选引擎整段识别 → 写回）见 [`retranscribe`]；批量导出的文件格式见 [`export`]；
-//! 按天汇总的用量统计见 [`stats`]。
+//! 每条记录独立存储在 `data/records/{id}.json`。编辑时按 `revision` 检查冲突，旧数据允许缺少该字段。
 
 pub mod export;
 pub mod retranscribe;
@@ -21,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-/// 记录状态机（与 Python app/records/models.py 一致）。
+/// 记录状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RecordStatus {
@@ -46,7 +38,7 @@ impl RecordStatus {
     }
 }
 
-/// 转写记录（字段名与 Python 版逐一对齐；`optimize_time` 为可选扩展，旧数据缺字段按 None 读）。
+/// 转写记录，兼容缺少 `optimize_time` 等字段的旧数据。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Record {
@@ -112,7 +104,7 @@ impl Default for Record {
 }
 
 impl Record {
-    /// 时间排序键：RFC3339 与 Python 旧版无时区格式都按绝对时间排序。
+    /// 带时区和不带时区的历史记录统一按绝对时间排序。
     fn sort_key(&self) -> (i64, String) {
         let parsed = parse_record_time(&self.created_at).map(|t| t.timestamp_micros()).unwrap_or(0);
         (parsed, self.created_at.clone())
@@ -129,7 +121,7 @@ pub enum RecordError {
     Io(#[from] std::io::Error),
 }
 
-/// 非法标识符防护：只允许字母/数字/`-`/`_`（对应 Python is_safe_identifier）。
+/// ID 用于构造文件名，只允许 ASCII 字母、数字、`-` 和 `_`。
 pub fn is_safe_identifier(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
@@ -256,7 +248,7 @@ impl RecordFilter {
     }
 }
 
-/// 解析记录时间：新版 RFC3339 优先，旧 Python `datetime.isoformat()` 无时区值按本机时间处理。
+/// 优先解析 RFC3339，旧版无时区值按本机时间处理。
 pub(crate) fn parse_record_time(value: &str) -> Option<chrono::DateTime<chrono::Local>> {
     if let Ok(time) = chrono::DateTime::parse_from_rfc3339(value) {
         return Some(time.with_timezone(&chrono::Local));
@@ -447,8 +439,7 @@ impl RecordRepo {
         Ok(record)
     }
 
-    /// 内部更新（状态机推进 / 优化结果落盘）：锁内读-改-写，不做乐观锁校验，revision 照常自增
-    /// （与 Python `update_record` 一致：任何写入都让前端持有的旧 revision 失效）。
+    /// 内部更新在锁内读改写，跳过版本校验但仍递增 revision，使前端旧版本失效。
     pub fn patch(&self, id: &str, mutate: impl FnOnce(&mut Record)) -> Result<Record, RecordError> {
         if !is_safe_identifier(id) {
             return Err(RecordError::NotFound);

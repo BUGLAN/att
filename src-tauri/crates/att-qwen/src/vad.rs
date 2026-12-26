@@ -1,13 +1,5 @@
-//! Silero VAD（走 sherpa-onnx 的 C API，与 Qwen 引擎共用同一份动态库）。
-//!
-//! 为什么要它：Python faster-whisper 的 `vad_filter=True` 是 Silero VAD，用来先把「非语音」段
-//! （背景音乐、室内噪声、片头片尾）剔掉再送模型。没有这一步时，large-v3 在噪声/音乐素材上会
-//! 整段输出固定幻觉（实测「请不吝点赞 订阅 转发 打赏支持明镜与点点栏目」这种字幕模板文本）。
-//! Rust 侧没有现成 VAD 实现，但 sherpa-onnx 自带 Silero VAD，复用它最省事。
-//!
-//! 使用方式：把 `silero_vad.onnx`（约 700KB，sherpa-onnx 的 `asr-models` release 里有）放到
-//! `models/silero_vad.onnx`（或 `ATT_SILERO_VAD` 指定），上层按 [`SileroVad::speech_ranges`]
-//! 得到的区间逐个送 Whisper。
+//! 使用 sherpa-onnx 的 Silero VAD 为 Whisper 提取语音区间，减少背景音乐或噪声引起的幻觉。
+//! 与 Qwen 共用动态库，模型位置见 [`resolve_vad_model`]。
 
 use crate::{resolve_lib_dir, QwenConfig};
 use serde::Deserialize;

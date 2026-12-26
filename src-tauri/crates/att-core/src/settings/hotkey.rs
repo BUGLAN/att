@@ -155,7 +155,6 @@ fn default_enabled() -> bool {
 }
 
 impl HotkeyBinding {
-    /// 平台默认绑定（与旧版 desktop-settings.js 的默认值一致）：
     /// Windows `Win+Alt`、macOS `⌘⇧R`、Linux `Ctrl+Shift+R`，触发模式默认按住。
     pub fn default_binding(platform: Platform) -> Self {
         let (modifiers, hid_key) = match platform {

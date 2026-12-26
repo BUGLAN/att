@@ -1,6 +1,4 @@
-//! Tauri 命令层：对旧 electronAPI 的 1:1 替换（当前注册 44 个命令，前端 useElectron.js 换内核不换形状）。
-//!
-//! 端口/平台/窗口/桌面设置/剪贴板/粘贴模拟/录音会话/麦克风枚举/热键状态/托盘/悬浮窗。
+//! 桌面命令由 `lib.rs` 注册，前端通过 `useElectron.js` 调用。
 
 use crate::AppState;
 use serde_json::{json, Value};

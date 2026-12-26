@@ -1,10 +1,4 @@
-//! Tauri 壳：装配核心 → 迁移 → 内嵌数据面 → 命令注册。
-//!
-//! 启动顺序（与旧 Electron 版 whenReady 链一致）：
-//! 1. 解析数据目录（env > 开发态仓库 data/ > 应用数据目录）
-//! 2. 一次性迁移（幂等）
-//! 3. CoreState 初始化 + axum 数据面（127.0.0.1，优先固定端口，占用时依次 +1）
-//! 4. 单实例锁（二次启动唤起已有窗口）；插件之外再加一把进程级文件锁兜底（见 instance_lock.rs）
+//! 落墨桌面入口，负责单实例、窗口、录音和本机 HTTP 服务。
 
 #[cfg(not(any(target_os = "macos", windows)))]
 compile_error!("ATT 桌面应用只支持 macOS 与 Windows");
@@ -63,7 +57,7 @@ pub fn run() {
     let builder = builder.menu(menu::build);
     builder
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            // 二次启动：唤起主窗口（与旧版 second-instance 行为一致）
+            // 再次启动时唤起已有主窗口。
             // 系统登录项触发的二次启动仍保持后台，不把已打开的主窗口带到前台。
             if !args.iter().any(|arg| arg == launch::AUTOSTART_ARG) {
                 show_main_window(app);
@@ -77,11 +71,6 @@ pub fn run() {
         // 应用内更新：下载经签名校验的更新包，安装后重启（见 app_update.rs）
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
-            // 关闭主窗口（与旧 Electron 版的 close / window-all-closed 行为对齐）：
-            // 悬浮窗是预创建的隐藏窗口，任由主窗口销毁会让进程带着全局热键残留在后台，
-            // 二次启动也找不到 "main" 可唤起。
-            // - macOS：只隐藏，点 Dock 图标（RunEvent::Reopen）再显示；Cmd+Q 照常退出
-            // - 其他平台：关闭即退出应用
             if window.label() == clipboard_panel::LABEL {
                 // 悬浮框可能成为键盘焦点窗口。Alt+F4 / Cmd+W 应只收起，销毁后快捷键将无法再唤起。
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -238,7 +227,7 @@ pub fn run() {
                 Err(error) => tracing::error!("数据面自检失败（前端将连不上）: {error}"),
             }
 
-            // 诊断信息：端口落盘；不带令牌只能看到探活字段，带 ?token=<持久令牌> 看完整运行态
+            // 将实际监听端口写到数据目录，供本机客户端发现。
             let _ = std::fs::write(data_dir.join(".backend-port"), port.to_string());
 
             // 事件桥：核心事件 → 前端（Tauri event）
@@ -375,7 +364,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 recording::restore_output_before_exit();
             }
-            // macOS：主窗口被隐藏后点 Dock 图标重新显示（旧版 app.on('activate')）
+            // macOS 点击 Dock 图标时重新显示主窗口。
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event {
                 show_main_window(_app);
@@ -494,7 +483,7 @@ fn resolve_data_dir(app: &tauri::App) -> PathBuf {
     if let Ok(dir) = std::env::var("ATT_DATA_DIR") {
         return PathBuf::from(dir);
     }
-    // 开发态：使用仓库内 data/（与旧版 npm run electron:dev 行为一致）
+    // 开发态使用仓库内的 data/。
     #[cfg(debug_assertions)]
     {
         let repo_data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("data");

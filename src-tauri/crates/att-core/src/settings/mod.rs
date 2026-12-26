@@ -1,7 +1,4 @@
-//! 设置域：Settings(env) + UserSettings(data/settings.json)。
-//!
-//! 这是**全应用唯一的设置归一化实现**（旧版同一逻辑散落在 Python 后端、旧 Electron 主进程、
-//! 桌面代理与前端 stores 四处，重写时收敛于此）。
+//! 用户设置的读取、归一化与更新。
 
 pub mod hotkey;
 
@@ -16,7 +13,7 @@ use std::path::Path;
 
 pub use hotkey::{HotkeyAction, HotkeyBinding, HotkeySpec, TriggerMode};
 
-/// 已下线功能的僵尸配置键：读写两侧一律剥离（清单与 app/config.py:27-38 对齐）。
+/// 读写都要剔除的退役设置键。
 pub const RETIRED_SETTINGS_KEYS: &[&str] = &[
     "selection_toolbar_enabled",
     "selection_toolbar_trigger_delay_ms",
@@ -35,8 +32,7 @@ pub const RETIRED_SETTINGS_KEYS: &[&str] = &[
     "qwen_asr_forced_aligner_model",
 ];
 
-/// 识别引擎相关的设置键（语义沿用 Python MODEL_RUNTIME_KEYS）：变更时数据面释放不再使用的本地模型、
-/// 并在后台预加载新选中的本地引擎（见 att-server 的 settings_put）。
+/// 引擎配置变化时，`settings_put` 释放闲置模型并预加载新模型。
 pub const MODEL_RUNTIME_KEYS: &[&str] = &[
     "asr_provider",
     "asr_language",
@@ -79,15 +75,10 @@ pub const MOUSE_SHAKE_ROUNDS_RANGE: (f64, f64) = (0.75, 4.0);
 /// 唤出的录音图标等人点击的时长范围（秒）。
 pub const MOUSE_SHAKE_HOLD_SECONDS_RANGE: (f64, f64) = (1.0, 30.0);
 
-/// 设置修订号：默认值变更需要升级旧数据时加一，并在 [`upgrade_legacy_defaults`] 里补一步。
-/// 2：豆包接入点改为 bigmodel_async；强制断句静音时长 0 → 800ms（0 时服务端按语义分段，
-///    停顿后基本不确认，流式的未确认文字要到松开才变色）。
+/// 默认值变更需要升级旧设置时，递增修订号并在 `upgrade_legacy_defaults` 中补充迁移。
 pub const SETTINGS_REVISION: i64 = 2;
 
-/// 用户设置（data/settings.json）。
-///
-/// 字段名与默认值与 Python 版 `UserSettings.DEFAULT_SETTINGS` 逐一对齐
-/// （旧版配置全表）；全部 `#[serde(default)]` 保证旧数据可读。
+/// 读取 `data/settings.json` 时为旧配置缺少的字段补默认值。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
@@ -197,7 +188,7 @@ pub struct UserSettings {
     pub api_token_enabled: bool,
     /// 持久令牌密文（Fernet）：首次开启时生成，关闭后保留；绝不出现在 GET /api/settings。
     pub api_token_encrypted: Option<String>,
-    /// 透明透传键：仅存在于 PUT 白名单（与 Python 行为一致），UI 选择后原样保存。
+    /// PUT 白名单中的透传字段，按界面选择原样保存。
     pub audio_input_device: Option<String>,
     // ---- 录音 ----
     pub recording_mode: String, // single | multi | streaming
@@ -954,7 +945,6 @@ pub(crate) fn upgrade_legacy_defaults(object: &mut serde_json::Map<String, Value
     }
 }
 
-/// 默认值合并进 JSON 对象（等价 Python `{**DEFAULT_SETTINGS, **payload}`）。
 /// 读 settings.json 的原始对象。文件不存在 → 空对象（全部用默认值）。
 ///
 /// 文件存在却读不出、不是合法 JSON 或顶层不是对象时，先把原文件另存为同目录的

@@ -1,17 +1,7 @@
-//! 本地文件转写（移植自 Python `app/services/file_transcription_service.py`）。
-//!
-//! - POST /api/transcribe：缓存命中秒回；短请求等待后台任务完成并返回 200，长文件、开启 LLM 校对或请求 `async_job` → 202 任务号；
-//! - 后台任务可取消（`cancel_job`）：解码、分块识别、校对窗口之间检查取消令牌，取消后状态为 `cancelled`、
-//!   不再写缓存并释放单并发闸门；识别阶段的 `progress` 为 `{stage: "asr", done_seconds, total_seconds}`，
-//!   校对阶段为 `{window_done, window_total}`；
-//! - 错误码契约：404 文件不存在 / 415 无法解码 / 413 超时长上限 / 409 引擎或校对不可用 /
-//!   503 引擎忙（Retry-After）/ 500 其他；
-//! - 转写完成存进记录集：无音频的文本记录，`source_file` 是原文件名；记录 id 记在缓存引擎桶的 `record_id`，
-//!   同一文件同一引擎只建一条（记录还在就只更新校对稿，被删了才重建），响应里带 `record_id`；
-//! - 缓存 `data/transcribe_file_cache.json`（与 Python 同格式：sha256 → engines → 引擎桶 → 校对变体）；
-//!   识别不完整的结果带 `warnings`，随响应和记录（`asr_warnings`）保留，但再次转写不命中它；
-//! - 引擎：豆包（官方流式、网页匿名、输入法虚拟设备）、DeepSeek、微信输入法；本地 Whisper、
-//!   Qwen3-ASR、SenseVoice（sherpa-onnx ONNX）走 [`crate::stt::transcribe_local`]，分段时间戳原样返回。
+//! 文件转写与可选的分窗校对。缓存命中直接返回，否则由后台任务持有执行许可至结束。
+//! 同步请求等待任务结果，异步请求通过任务号查询或取消，入口见 [`handle`]。
+//! 缓存按文件内容、引擎、模型和语言区分。记录只保存文本和源文件名，不复制媒体文件。
+//! 识别不完整时保留警告和记录，再次转写时重新识别。
 
 pub mod media;
 pub mod proofread;
@@ -31,7 +21,7 @@ use tokio::sync::OwnedMutexGuard;
 const ASYNC_THRESHOLD_SECONDS: f64 = 1800.0;
 const BUSY_RETRY_AFTER_SECONDS: u64 = 30;
 const CACHE_SIZE: usize = 200;
-/// 豆包单会话时长上限（超长分段，保守 30 分钟，与 Python 默认一致）
+/// 豆包文件转写的分段长度。
 const DOUBAO_SESSION_SECONDS: usize = 1800;
 /// 任务结束（完成 / 失败 / 取消）后结果保留多久，从进入终态时起算
 const JOB_KEEP_SECONDS: f64 = 30.0 * 60.0;

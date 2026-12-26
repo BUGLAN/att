@@ -1,12 +1,7 @@
-//! 提示词预设：内置预设（只读）+ 自定义预设（可增删改）。
-//!
-//! - **内置预设**：唯一真相源是 `prompts/*.txt`（打包为只读资源，升级会覆盖），移植自 Python
-//!   `app/prompts/file_manager.py`。id = `preset-<文件名>`（与 Python 版一致，`settings.json` 两版通用）。
-//!   内置预设不允许改写（只读资源，升级会覆盖），用户自己的提示词走自定义预设。
-//! - **自定义预设**：存 `data/custom_prompts.json`（[`CUSTOM_PRESETS_FILE`]），写入一律走
-//!   `json_store` 原子写；文件不存在 = 没有自定义预设。id = `custom-<uuid>`，与名称无关，改名不影响已选用处。
-//! - 列表顺序：内置（按名称）在前，自定义（按创建顺序）在后。
-//! - 默认回退「通用优化」，不存在时取第一个。
+//! 内置预设来自只读资源 `prompts/*.txt`，ID 为 `preset-<文件名>`。升级会替换这些文件。
+//! 自定义预设存入 `data/custom_prompts.json`，ID 为 `custom-<uuid>`，改名不影响引用。
+//! 内置预设按名称排序，自定义预设按创建顺序排在其后。
+//! 默认使用「通用优化」，缺失时取第一项。
 
 use crate::storage::json_store;
 use serde::{Deserialize, Serialize};
