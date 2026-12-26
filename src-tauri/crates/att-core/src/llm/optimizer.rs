@@ -501,6 +501,7 @@ mod tests {
         )])
         .await;
         let (core, root) = setup(&base, "stream");
+        core.records.patch("rec-1", |r| r.asr_warnings = vec!["未收到末包".into()]).unwrap();
         let (deltas, on_event) = collect();
         let outcome = optimize_record(&core, "rec-1", "嗯那个明天开会", on_event).await;
         let OptimizeOutcome::Completed(success) = outcome else { panic!("应成功: {outcome:?}") };
@@ -510,6 +511,7 @@ mod tests {
         let record = core.records.get("rec-1").unwrap();
         assert_eq!(record.status, RecordStatus::Optimized);
         assert_eq!(record.optimized_text.as_deref(), Some("明天开会。"));
+        assert_eq!(record.asr_warnings, ["未收到末包"]);
         let request = requests.recv().await.unwrap();
         assert!(request.contains("你是程序员助手"), "使用设置里的默认预设");
         assert!(request.contains("<transcript>"), "正文进信封");
@@ -759,6 +761,7 @@ mod tests {
             }
         });
         let (core, root) = setup(&base, "cancel");
+        core.records.patch("rec-1", |r| r.asr_warnings = vec!["第二段失败".into()]).unwrap();
         let core = std::sync::Arc::new(core);
         let task_core = core.clone();
         let task = tokio::spawn(async move { optimize_record(&task_core, "rec-1", "嗯那个明天开会", |_| {}).await });
@@ -771,6 +774,7 @@ mod tests {
         assert!(core.optimizer.cancel("rec-1"));
         assert!(matches!(task.await.unwrap(), OptimizeOutcome::Cancelled));
         assert_eq!(core.records.get("rec-1").unwrap().status, RecordStatus::Transcribed);
+        assert_eq!(core.records.get("rec-1").unwrap().asr_warnings, ["第二段失败"]);
         assert!(!core.optimizer.cancel("rec-1"), "已结束的优化不可再取消");
         let _ = std::fs::remove_dir_all(&root);
     }

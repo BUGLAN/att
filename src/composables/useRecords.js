@@ -207,11 +207,13 @@ export function useRecords() {
     if (!record?.id) {
       return
     }
-    recordsStore.updateRecordStatus(record.id, record)
-    if (appStore.currentRecord?.id === record.id) {
-      appStore.setCurrentRecord({ ...appStore.currentRecord, ...record })
+    // 完整重识别的响应省略空警告。合并到旧记录前先清空上次的警告。
+    const updated = { asr_warnings: [], ...record }
+    recordsStore.updateRecordStatus(updated.id, updated)
+    if (appStore.currentRecord?.id === updated.id) {
+      appStore.setCurrentRecord({ ...appStore.currentRecord, ...updated })
     }
-    onUpdate?.(record)
+    onUpdate?.(updated)
   }
 
   /** 轮询到记录离开「识别中」，返回最终记录；超时抛错 */

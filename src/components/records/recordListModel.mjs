@@ -3,6 +3,8 @@
 // 列表按天分组（今天 / 昨天 / 10 月 29 日），行内只放时刻、正文与时长；
 // 状态只在「进行中 / 失败 / 识别不完整 / 已编辑」时用小圆点 + 灰字标出，已优化是常态不再标。
 
+import { asrProviderLabel } from './retranscribeModel.mjs'
+
 const NO_VOICE_PREFIX = '没有听到人声'
 
 function toDate(value) {
@@ -65,7 +67,8 @@ export function recordStatusMeta(record, { optimizing = false } = {}) {
     return { text: '未听到人声', dot: 'warn', title: record.error }
   }
   if (record?.asr_warnings?.length) {
-    return { text: '识别不完整', dot: 'warn', title: record.asr_warnings.join('\n') }
+    const title = [asrProviderLabel(record.engine), record.asr_warnings.join('\n')].filter(Boolean).join(' · ')
+    return { text: '识别不完整', dot: 'warn', title }
   }
   if (record?.is_modified) return { text: '已编辑', dot: '' }
   return null

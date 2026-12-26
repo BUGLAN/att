@@ -73,6 +73,9 @@ test('识别信息：引擎 · 语言，旧记录没有字段时为空', () => {
 test('结束提示：成功 / 带降级原因 / 失败', () => {
   assert.deepEqual(retranscribeResultToast({ status: 'transcribed', error: null }), { message: '重新识别完成', tone: 'success' })
   assert.equal(retranscribeResultToast({ status: 'transcribed', error: '第 2 段识别失败' }).tone, 'warn')
+  const partial = retranscribeResultToast({ status: 'transcribed', engine: 'doubao_asr', asr_warnings: ['未收到末包'] })
+  assert.equal(partial.tone, 'warn')
+  assert.match(partial.message, /豆包语音.*未收到末包/)
   assert.deepEqual(retranscribeResultToast({ status: 'failed', error: '网络连接失败' }), {
     message: '重新识别失败：网络连接失败',
     tone: 'error'

@@ -480,7 +480,7 @@ pub(crate) fn from_recording_state(payload: &Value) -> Option<(Value, bool)> {
             let problem = ["optimize_error", "copy_error"]
                 .iter()
                 .find_map(|key| payload[*key].as_str().filter(|e| !e.is_empty()));
-            let ok = !text.is_empty() && problem.is_none();
+            let ok = !text.is_empty() && problem.is_none() && payload["degraded"].as_bool() != Some(true);
             let shown = if ok { text } else { problem.unwrap_or(message) };
             let mut complete = state("complete", shown);
             complete["ok"] = json!(ok);
@@ -571,6 +571,12 @@ mod tests {
         assert_eq!(ok["phase"], "complete");
         assert_eq!(ok["ok"], true);
         assert_eq!(ok["text"], "优化文");
+
+        let partial = complete(json!({
+            "phase":"completed", "text":"半截", "degraded":true, "message":"豆包语音识别不完整"
+        }));
+        assert_eq!(partial["ok"], false);
+        assert_eq!(partial["text"], "豆包语音识别不完整");
 
         let empty = complete(json!({ "phase": "completed", "text": "", "message": "没有识别到语音内容" }));
         assert_eq!(empty["ok"], false);

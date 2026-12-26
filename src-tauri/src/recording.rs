@@ -399,8 +399,6 @@ struct PendingOptimization {
     focus_target: Option<FocusTarget>,
     record_id: String,
     raw_text: String,
-    /// 转写阶段的降级原因（识别中断但有部分文本）
-    transcribe_error: Option<String>,
     /// 已被新一段录音取代：结果只入库、不粘贴、不再驱动界面
     detached: Arc<AtomicBool>,
     /// 置位后流式输入立即停手（取消优化 / 被新录音取代）
@@ -570,6 +568,7 @@ fn settle_timeout(mut outcome: SessionOutcome, timed_out: bool) -> SessionOutcom
 struct AsrInfo {
     /// provider 标识（与设置 `asr_provider` 取值一致）
     provider: &'static str,
+    label: &'static str,
     language: String,
 }
 
@@ -1059,11 +1058,13 @@ impl Actor {
             }
         };
         tracing::info!("优化选中文本（{} 字）", text.chars().count());
-        let record = self.save_record(&Pcm::default(), 0.0, Some(text.clone()), None, 0.0, None).await;
+        let record = self
+            .save_record(&Pcm::default(), 0.0, None, Record { raw_text: Some(text.clone()), ..Default::default() })
+            .await;
         let Some(record_id) = record.get("id").and_then(Value::as_str).map(str::to_string) else {
             return self.emit_state("error", json!({ "message": "保存记录失败，未开始优化" }));
         };
-        self.begin_optimization(Mode::Batch, record_id, text, None, record, OptimizeSource::Selection, focus_target);
+        self.begin_optimization(Mode::Batch, record_id, text, record, OptimizeSource::Selection, focus_target);
     }
 
     /// 语音改写选中文本：先复制选区（不等待用户松开按键），再开始按住录音。
@@ -1199,6 +1200,7 @@ impl Actor {
         };
         let asr = AsrInfo {
             provider: engine.provider(),
+            label: engine.label(),
             language: att_core::stt::effective_language(engine.provider(), &language),
         };
         let id = next_session_id(&mut self.next_id);
@@ -1483,7 +1485,8 @@ impl Actor {
             return;
         }
         let samples = active.captured.snapshot();
-        self.on_part_done(id, SessionOutcome { samples, text: String::new(), error: None, cancelled: true }).await;
+        let text = active.live_text.current();
+        self.on_part_done(id, SessionOutcome { samples, text, error: None, cancelled: true }).await;
     }
 
     fn cancel(&mut self) {
@@ -1550,6 +1553,10 @@ impl Actor {
         let focus_target = active.focus_target;
         self.active = Some(Active { capture: None, cancel: None, ..active });
         let duration = outcome.samples.len() as f64 / SAMPLE_RATE;
+        let record_text = || match &voice_rewrite_selection {
+            Some(selection) => compose_voice_rewrite_raw_text(&outcome.text, selection),
+            None => outcome.text.clone(),
+        };
         if let (true, Some(reason)) = (outcome.cancelled, quiet_end) {
             // 松开时是误触或整场没说话：不进转写、不建记录，悬浮窗直接收起
             let message = quiet_end_message(reason, voice_rewrite_selection.is_some());
@@ -1568,7 +1575,12 @@ impl Actor {
                 // 识别失败且没有任何文本：音频落盘并建失败记录，避免录音丢失
                 Some(error) => {
                     let record = self
-                        .save_record(&outcome.samples, duration, None, Some(error.clone()), processing_time, Some(&asr))
+                        .save_record(
+                            &outcome.samples,
+                            processing_time,
+                            Some(&asr),
+                            Record { error: Some(error.clone()), ..Default::default() },
+                        )
                         .await;
                     self.emit_state("error", json!({ "message": error, "record": record }));
                 }
@@ -1578,11 +1590,9 @@ impl Actor {
                         let record = self
                             .save_record(
                                 &outcome.samples,
-                                duration,
-                                None,
-                                Some(error.clone()),
                                 processing_time,
                                 Some(&asr),
+                                Record { error: Some(error.clone()), ..Default::default() },
                             )
                             .await;
                         let message = if voice_rewrite_selection.is_some() {
@@ -1601,6 +1611,22 @@ impl Actor {
                     }
                 }
             }
+        } else if let Some(warning) = outcome.error.as_deref() {
+            // 自动优化、粘贴和选区改写都在这个分支之后，不能让半截指令进入任何输出路径。
+            let record = self
+                .save_record(
+                    &outcome.samples,
+                    processing_time,
+                    Some(&asr),
+                    Record {
+                        raw_text: Some(record_text()),
+                        asr_warnings: vec![warning.to_owned()],
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let state = incomplete_state(asr.label, &outcome.text, warning, voice_rewrite_selection.is_some(), record);
+            self.emit_state("completed", state);
         } else if let Some(activity) = missing_voice(&outcome.samples.chunks_from(0)) {
             // 识别出了字，但录音里几乎没有人声：多半是底噪或一下杂音被识别成了词（实测按住 16s 没说话，识别出「Clean.」）。
             // 不送优化、不复制也不输入；记录照常保存并在 error 里注明，便于回听排查
@@ -1613,22 +1639,17 @@ impl Actor {
                 activity.faint_seconds,
                 outcome.text.chars().count()
             );
-            let note = match &outcome.error {
-                Some(error) => format!("{NO_VOICE_NOTE}；{error}"),
-                None => NO_VOICE_NOTE.to_string(),
-            };
-            let raw_text = match &voice_rewrite_selection {
-                Some(selection) => compose_voice_rewrite_raw_text(&outcome.text, selection),
-                None => outcome.text.clone(),
-            };
+            let raw_text = record_text();
             let record = self
                 .save_record(
                     &outcome.samples,
-                    duration,
-                    Some(raw_text.clone()),
-                    Some(note),
                     processing_time,
                     Some(&asr),
+                    Record {
+                        raw_text: Some(raw_text.clone()),
+                        error: Some(NO_VOICE_NOTE.to_string()),
+                        ..Default::default()
+                    },
                 )
                 .await;
             let mut state = no_voice_state(&raw_text, record);
@@ -1638,85 +1659,43 @@ impl Actor {
             }
             self.emit_state("completed", state);
         } else {
-            if let Some(selection) = voice_rewrite_selection {
-                // 语音要求与选中文字分开送模型；记录仍沿用 Selection 的形状：raw_text = 要求 + 原文
-                let raw_text = compose_voice_rewrite_raw_text(&outcome.text, &selection);
-                let record = self
-                    .save_record(
-                        &outcome.samples,
-                        duration,
-                        Some(raw_text.clone()),
-                        outcome.error.clone(),
-                        processing_time,
-                        Some(&asr),
-                    )
-                    .await;
-                let Some(record_id) = record.get("id").and_then(Value::as_str).map(str::to_string) else {
-                    self.emit_state("error", json!({ "message": "保存记录失败，选中文字未改写" }));
-                    self.active = None;
-                    return;
-                };
-                self.begin_optimization(
-                    mode,
-                    record_id,
-                    raw_text,
-                    outcome.error.clone(),
-                    record,
-                    OptimizeSource::VoiceRewriteSelection { instruction: outcome.text.clone(), selection },
-                    focus_target,
-                );
-                self.active = None;
-                return;
-            }
+            let raw_text = record_text();
             let record = self
                 .save_record(
                     &outcome.samples,
-                    duration,
-                    Some(outcome.text.clone()),
-                    outcome.error.clone(),
                     processing_time,
                     Some(&asr),
+                    Record { raw_text: Some(raw_text.clone()), ..Default::default() },
                 )
                 .await;
             let record_id = record.get("id").and_then(Value::as_str).map(str::to_string);
-            // 微信输入法流式超时/断连时只有半截累计文本：记录照常保存，但不自动输出或优化，
-            // 避免把未收到 end_flag 的内容打进用户输入框。
-            let withhold_partial = withhold_partial_stream_output(mode, asr.provider, &outcome.error);
-            let auto_optimize = self.core.settings().auto_optimize && optimizer::has_default_model(&self.core);
-            if let (true, Some(record_id)) = (auto_optimize && !withhold_partial, record_id) {
-                // 自动优化：本次不在转写阶段粘贴，优化结果流式打进输入框（否则原文、优化文各出一遍）
-                self.begin_optimization(
-                    mode,
-                    record_id,
-                    outcome.text.clone(),
-                    outcome.error.clone(),
-                    record,
-                    OptimizeSource::Recording,
-                    focus_target,
-                );
+            let optimize = if let Some(selection) = voice_rewrite_selection {
+                if record_id.is_none() {
+                    self.emit_state("error", json!({ "message": "保存记录失败，选中文字未改写" }));
+                    self.active = None;
+                    return;
+                }
+                Some(OptimizeSource::VoiceRewriteSelection { instruction: outcome.text.clone(), selection })
+            } else if self.core.settings().auto_optimize && optimizer::has_default_model(&self.core) {
+                Some(OptimizeSource::Recording)
+            } else {
+                None
+            };
+            if let (Some(source), Some(record_id)) = (optimize, record_id) {
+                self.begin_optimization(mode, record_id, raw_text, record, source, focus_target);
                 self.active = None;
                 return;
             }
-            let (copied, pasted, copy_error) = if withhold_partial {
-                (false, false, None)
-            } else {
-                self.auto_copy(&outcome.text, false, focus_target).await
-            };
-            let message = match (&outcome.error, withhold_partial) {
-                (Some(error), true) => format!("微信输入法流式识别中断，已保存已识别内容但未自动输出：{error}"),
-                (Some(error), false) => format!("识别中断，已保存已识别内容：{error}"),
-                (None, _) => "录音已完成".to_string(),
-            };
+            let (copied, pasted, copy_error) = self.auto_copy(&outcome.text, false, focus_target).await;
             self.emit_state(
                 "completed",
                 json!({
-                    "message": message,
+                    "message": "录音已完成",
                     "text": outcome.text,
                     "record": record,
                     "copied": copied,
                     "pasted": pasted,
                     "copy_error": copy_error,
-                    "degraded": outcome.error.is_some(),
                 }),
             );
         }
@@ -1726,13 +1705,11 @@ impl Actor {
 
     /// 进入 Optimizing：优化在独立任务里跑（不阻塞 Actor 处理新命令），增量直接推给前端与悬浮窗，
     /// 开启自动输出时（优化选中文本则总是）同时流式打进录音开始时的目标输入框。
-    #[allow(clippy::too_many_arguments)]
     fn begin_optimization(
         &mut self,
         mode: Mode,
         record_id: String,
         raw_text: String,
-        transcribe_error: Option<String>,
         record: Value,
         source: OptimizeSource,
         focus_target: Option<FocusTarget>,
@@ -1768,7 +1745,6 @@ impl Actor {
             focus_target,
             record_id: record_id.clone(),
             raw_text: raw_text.clone(),
-            transcribe_error,
             detached,
             typing_halt,
         });
@@ -1873,23 +1849,18 @@ impl Actor {
         } else {
             self.deliver(&final_text, optimized, typing, &pending.source, pending.focus_target).await
         };
-        let message = match &pending.transcribe_error {
-            Some(error) => format!("识别中断，已保存已识别内容：{error}"),
-            None => base_message,
-        };
         self.emit_state(
             "completed",
             json!({
                 "mode": pending.mode.as_str(),
                 "source": pending.source.as_str(),
-                "message": message,
+                "message": base_message,
                 "text": final_text,
                 "raw_text": pending.raw_text,
                 "record": record,
                 "copied": copied,
                 "pasted": pasted,
                 "copy_error": copy_error,
-                "degraded": pending.transcribe_error.is_some(),
                 "optimized": optimized,
                 "optimization_cancelled": cancelled,
                 "optimize_error": optimize_error,
@@ -1913,15 +1884,7 @@ impl Actor {
 
     /// 音频落盘 + 建记录；返回记录 JSON（失败时返回 null，不阻断提示）。
     /// `asr`：识别用的引擎与语言；优化选中文本建的文本记录没有识别，传 None。
-    async fn save_record(
-        &self,
-        samples: &Pcm,
-        duration: f64,
-        text: Option<String>,
-        error: Option<String>,
-        processing_time: f64,
-        asr: Option<&AsrInfo>,
-    ) -> Value {
+    async fn save_record(&self, samples: &Pcm, processing_time: f64, asr: Option<&AsrInfo>, record: Record) -> Value {
         let id = uuid::Uuid::new_v4().to_string();
         let audio_name = format!("{id}.{}", att_core::audio::RECORDING_EXTENSION);
         // 没有音频（优化选中文本建的文本记录）：不落空音频文件，audio_path 留空
@@ -1937,18 +1900,17 @@ impl Actor {
             }
             matches!(wrote, Ok(Ok(())))
         };
-        let status = if text.is_some() { RecordStatus::Transcribed } else { RecordStatus::Failed };
+        let duration = samples.len() as f64 / SAMPLE_RATE;
+        let status = if record.raw_text.is_some() { RecordStatus::Transcribed } else { RecordStatus::Failed };
         let record = Record {
             id: id.clone(),
             audio_path: if audio_ok { audio_name } else { String::new() },
             duration: (duration * 100.0).round() / 100.0,
-            raw_text: text,
             status,
             processing_time: Some((processing_time * 100.0).round() / 100.0),
-            error,
             engine: asr.map(|asr| asr.provider.to_string()),
             language: asr.map(|asr| asr.language.clone()),
-            ..Default::default()
+            ..record
         };
         if let Err(error) = self.core.records.insert(record) {
             tracing::error!("保存记录失败: {error}");
@@ -2346,9 +2308,20 @@ fn streaming_message(provider: &str, connecting: bool) -> &'static str {
     }
 }
 
-/// 流式识别中断时是否只留记录、不把半截文字自动送进输入框。
-fn withhold_partial_stream_output(mode: Mode, provider: &str, error: &Option<String>) -> bool {
-    mode == Mode::Streaming && (provider == "wetype_asr" || provider == "doubao_ime_asr") && error.is_some()
+fn incomplete_state(label: &str, text: &str, warning: &str, rewrite: bool, record: Value) -> Value {
+    let action = if rewrite { "选中文字未改动" } else { "未自动输出" };
+    let saved = if record.is_null() {
+        "记录保存失败"
+    } else if record["audio_path"].as_str().is_some_and(|s| !s.is_empty()) {
+        "已保存录音和部分文字"
+    } else {
+        "仅保存了部分文字"
+    };
+    json!({
+        "message": format!("{label}识别不完整，{action}，{saved}。{warning}"),
+        "text": text, "record": record, "degraded": true, "copied": false, "pasted": false,
+        "source": if rewrite { "voice_selection" } else { "recording" },
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3273,13 +3246,13 @@ mod tests {
     use super::OutputMute;
     use super::{
         abort_multi_segments, batch_plan, cancel_binding_modifiers, compose_voice_rewrite_raw_text, counts_as_timeout,
-        cut_segments, finalize_budget, finalize_budget_for_provider, join_multi_texts, missing_voice, next_session_id,
-        no_voice_state, parse_multi_drain_fallback, processing_seconds, quiet_end_message, quiet_end_reason,
-        record_hotkey_step, recorded_until, should_record_empty_transcript, spawn_multi_segment,
-        start_cancel_modifiers, start_failure_phase, streaming_config_for, withhold_partial_stream_output, BatchPlan,
-        Mode, MultiDrainPolicy, Phase, RecordHotkeyStep, StreamingConfig, HOLD_RELEASE_GRACE, MIN_DURATION_SECONDS,
-        MULTI_DRAIN_DEFAULT_FALLBACK, MULTI_DRAIN_SCHEDULING_SLACK, MULTI_TRANSCRIBE_CONCURRENCY, NO_VOICE_MESSAGE,
-        SEGMENT_FEED_SAMPLES, WATCHDOG_SLACK,
+        cut_segments, finalize_budget, finalize_budget_for_provider, incomplete_state, join_multi_texts, missing_voice,
+        next_session_id, no_voice_state, parse_multi_drain_fallback, processing_seconds, quiet_end_message,
+        quiet_end_reason, record_hotkey_step, recorded_until, should_record_empty_transcript, spawn_multi_segment,
+        start_cancel_modifiers, start_failure_phase, streaming_config_for, BatchPlan, Mode, MultiDrainPolicy, Phase,
+        RecordHotkeyStep, StreamingConfig, HOLD_RELEASE_GRACE, MIN_DURATION_SECONDS, MULTI_DRAIN_DEFAULT_FALLBACK,
+        MULTI_DRAIN_SCHEDULING_SLACK, MULTI_TRANSCRIBE_CONCURRENCY, NO_VOICE_MESSAGE, SEGMENT_FEED_SAMPLES,
+        WATCHDOG_SLACK,
     };
     use super::{
         can_continue, continued_from_nothing, continued_text, earlier_text, into_earlier_parts, merge_outcomes,
@@ -4405,7 +4378,7 @@ mod tests {
             voice_rewrite_selection: None,
             started: Instant::now(),
             stopped_at: None,
-            asr: AsrInfo { provider: "doubao_asr", language: "zh".into() },
+            asr: AsrInfo { provider: "doubao_asr", label: "豆包语音", language: "zh".into() },
             captured: capture_channel().1,
             focus_target: None,
             _model_gate: None,
@@ -4563,12 +4536,22 @@ mod tests {
     }
 
     #[test]
-    fn 微信输入法流式中断只留记录_不自动输出半截() {
-        let error = Some("微信输入法未确认识别结束".to_string());
-        assert!(withhold_partial_stream_output(Mode::Streaming, "wetype_asr", &error));
-        assert!(!withhold_partial_stream_output(Mode::Streaming, "wetype_asr", &None));
-        assert!(!withhold_partial_stream_output(Mode::Streaming, "doubao_asr", &error));
-        assert!(!withhold_partial_stream_output(Mode::Batch, "wetype_asr", &error));
+    fn 识别不完整_保留文字并提示实际引擎和选区状态() {
+        for (label, warning, rewrite) in [
+            ("豆包语音", doubao::INCOMPLETE_WARNING, false),
+            ("豆包输入法语音", "连接中断", true),
+            ("本地 Whisper", "第 2 段失败", true),
+            ("微信输入法语音", "等待超时", false),
+        ] {
+            let state = incomplete_state(label, "半截", warning, rewrite, json!({"audio_path":"a.flac"}));
+            let message = state["message"].as_str().unwrap();
+            assert!(message.contains(label) && message.contains(warning));
+            assert!(message.contains(if rewrite { "选中文字未改动" } else { "未自动输出" }));
+            assert_eq!(state["degraded"], true);
+            assert_eq!(state["pasted"], false);
+            assert_eq!(state["copied"], false);
+            assert_eq!(state["text"], "半截");
+        }
     }
 
     #[test]

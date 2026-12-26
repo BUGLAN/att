@@ -82,6 +82,8 @@ test('完成态：空文本与降级', () => {
     phase: 'completed', mode: 'streaming', text: '部分', degraded: true, message: '识别中断，已保存已识别内容：x'
   })
   assert.equal(degraded.toast, '识别中断，已保存已识别内容：x')
+  assert.equal(degraded.toastTone, 'warn')
+  assert.equal(degraded.optimization, null)
 })
 
 test('完成态：没听到人声时清空实时区并给出检查麦克风提示', () => {

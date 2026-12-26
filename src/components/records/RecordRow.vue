@@ -220,7 +220,10 @@ const statusMeta = computed(() => recordStatusMeta(props.record, { optimizing: i
 const hasAudio = computed(() => Boolean(props.record.audio_path))
 const transcribing = computed(() => isTranscribing(props.record))
 const showQuickRetry = computed(() => !props.selectMode && !props.expanded && showQuickRetranscribe(props.record))
-const failureReason = computed(() => (props.record.status === 'failed' && props.record.error) || '')
+const failureReason = computed(() => [
+  props.record.status === 'failed' && props.record.error,
+  ...(props.record.asr_warnings || [])
+].filter(Boolean).join('；'))
 const asrSummary = computed(() => recordAsrSummary(props.record))
 const engineOptions = computed(() => (
   retranscribeEngineOptions(props.asrEngines?.engines, props.asrEngines?.current)

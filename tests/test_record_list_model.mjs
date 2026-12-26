@@ -59,6 +59,16 @@ test('行内状态：常态不标，进行中 / 失败 / 已编辑才标', () =>
   assert.equal(recordStatusMeta({ status: 'optimized', is_modified: true }).text, '已编辑')
 })
 
+test('识别警告随原稿保留，手动优化后仍可见，完整重识别后清除', () => {
+  const record = { status: 'transcribed', engine: 'doubao_ime_asr', asr_warnings: ['分段失败'] }
+  for (const status of ['transcribed', 'optimized']) {
+    assert.deepEqual(recordStatusMeta({ ...record, status }), {
+      text: '识别不完整', dot: 'warn', title: '豆包输入法语音 · 分段失败'
+    })
+  }
+  assert.equal(recordStatusMeta({ ...record, asr_warnings: [] }), null)
+})
+
 test('行内状态：没听到人声的记录带原因标记', () => {
   const note = '没有听到人声，识别结果未优化、未输入'
   const meta = recordStatusMeta({ status: 'transcribed', error: note })

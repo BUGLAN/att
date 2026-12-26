@@ -100,8 +100,9 @@ export function recordAsrSummary(record) {
 /** 识别结束后的提示：成功（含降级原因）/ 失败 */
 export function retranscribeResultToast(record) {
   if (record?.status === 'transcribed') {
-    return record.error
-      ? { message: `重新识别完成，但有部分内容没识别到：${record.error}`, tone: 'warn' }
+    const warning = record.asr_warnings?.join('；') || record.error
+    return warning
+      ? { message: `${asrProviderLabel(record.engine)}重新识别不完整：${warning}`, tone: 'warn' }
       : { message: '重新识别完成', tone: 'success' }
   }
   return { message: `重新识别失败：${record?.error || '没有拿到识别结果'}`, tone: 'error' }

@@ -135,6 +135,7 @@ export function deriveNativeSessionPatch(payload = {}) {
         toast = '已取消优化，保留原始文本'
       } else if (payload.degraded) {
         toast = message
+        toastTone = 'warn'
       } else {
         toast = deriveCompletionToast(
           optimization === 'finish' ? 'optimization' : streaming ? 'streaming' : 'transcription',

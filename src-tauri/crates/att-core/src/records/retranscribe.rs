@@ -243,8 +243,8 @@ fn apply_outcome(
             record.optimize_time = None;
             record.is_modified = false;
             record.status = RecordStatus::Transcribed;
-            // 部分分段失败等降级原因照常记下（与录音收尾一致）
-            record.error = transcript.warning;
+            record.asr_warnings = transcript.warning.into_iter().collect();
+            record.error = None;
             record.processing_time = Some(elapsed);
         }
         Ok(_) => {
@@ -324,6 +324,25 @@ mod tests {
         assert_eq!(record.processing_time, Some(1.234));
         assert_eq!(record.engine.as_deref(), Some("deepseek_asr"));
         assert_eq!(record.language.as_deref(), Some("zh"));
+    }
+
+    #[test]
+    fn 重新识别_警告随原稿更新_失败保留_完整识别清除() {
+        let mut record = sample_record("rec-warning", "a.flac");
+        let mut recognize = |result| {
+            let baseline = TextBaseline::of(&record);
+            apply_outcome(&mut record, &baseline, "doubao_asr", "zh", result, 1.);
+            record.clone()
+        };
+        let partial = recognize(Ok(BatchTranscript { text: "前文".into(), warning: Some("未收到末包".into()) }));
+        assert_eq!(partial.asr_warnings, ["未收到末包"]);
+        let failed = recognize(Err("连接中断".into()));
+        assert_eq!(failed.asr_warnings, partial.asr_warnings);
+        assert_eq!(failed.error.as_deref(), Some("连接中断"));
+        let complete = recognize(Ok(BatchTranscript { text: "前文和后文".into(), warning: None }));
+        assert!(complete.asr_warnings.is_empty());
+        assert!(complete.error.is_none());
+        assert!(serde_json::to_value(complete).unwrap().get("asr_warnings").is_none());
     }
 
     #[test]

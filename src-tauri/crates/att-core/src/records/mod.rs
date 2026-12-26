@@ -79,7 +79,7 @@ pub struct Record {
     /// 旧记录、没优化过或服务商没报用量时没有这个字段，统计按 0 计
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optimize_tokens: Option<u64>,
-    /// 文件转写没识别完整的原因（缺段、没收到末包），正文是已识别到的部分；识别完整的与旧记录没有这个字段
+    /// 录音和文件转写的原稿警告，优化不会清除。旧记录与完整结果不含此字段。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asr_warnings: Vec<String>,
 }
@@ -785,6 +785,7 @@ mod tests {
         assert_eq!(record.optimize_time, None, "旧记录没有 optimize_time 时按 None 读");
         assert!(record.error.is_none());
         assert_eq!(record.revision, 0);
+        assert!(record.asr_warnings.is_empty());
         assert_eq!(record.engine, None, "旧记录没有识别引擎字段");
         assert_eq!(record.language, None, "旧记录没有识别语言字段");
         assert_eq!(record.source_file, None, "旧记录没有来源文件字段");
