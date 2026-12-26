@@ -2265,7 +2265,7 @@ mod tests {
 
         let (status, body) = request_with_body(&state, "DELETE", "/api/clipboard/items", json!({ "all": true })).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, json!({ "deleted": 1, "kept": 2 }));
+        assert_eq!(body, json!({ "deleted": 1, "missing": 0, "failed": 0, "failed_reason": null, "kept": 2 }));
         let (_, items) = get_json(&state, "/api/clipboard/items?limit=500").await;
         let mut kept: Vec<&str> = items.as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
         kept.sort();
@@ -2435,6 +2435,50 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn clipboard_删除_文件删不掉时报失败与原因_不存在另算() {
+        let state = test_state("clipboard-delete-errors").await;
+        let clipboard = &state.core.clipboard;
+        let images = clipboard.images_dir();
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("busy.png"), b"png").unwrap();
+        let image = clipboard
+            .capture(att_core::clipboard::CaptureRequest {
+                content: "image:busy".into(),
+                item_type: Some("image".into()),
+                metadata: json!({ "stored_file_name": "busy.png" }).as_object().cloned(),
+                ..Default::default()
+            })
+            .unwrap();
+        let text = clipboard
+            .capture(att_core::clipboard::CaptureRequest { content: "文字".into(), ..Default::default() })
+            .unwrap();
+        // 待删名被一个非空目录占着：各平台上图片都改不了名
+        let blocker = images.join("busy.png.deleting");
+        std::fs::create_dir_all(blocker.join("x")).unwrap();
+
+        let url = format!("/api/clipboard/items/{}", image.id);
+        let (status, error) = request_with_body(&state, "DELETE", &url, json!({})).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+        assert!(error["detail"].as_str().unwrap().contains("图片无法删除"), "{error}");
+        assert!(images.join("busy.png").is_file(), "图片与条目都还在");
+
+        let ids = json!({ "ids": [image.id, text.id, "missing"] });
+        let (status, body) = request_with_body(&state, "DELETE", "/api/clipboard/items", ids).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!((&body["deleted"], &body["missing"], &body["failed"]), (&json!(1), &json!(1), &json!(1)), "{body}");
+        assert!(body["failed_reason"].as_str().unwrap().contains("图片无法删除"), "{body}");
+
+        let (_, body) = request_with_body(&state, "DELETE", "/api/clipboard/items", json!({ "all": true })).await;
+        assert_eq!((&body["deleted"], &body["failed"], &body["kept"]), (&json!(0), &json!(1), &json!(0)), "{body}");
+        assert_eq!(get_json(&state, "/api/clipboard/items").await.1.as_array().unwrap().len(), 1);
+
+        std::fs::remove_dir_all(&blocker).unwrap();
+        assert_eq!(request_with_body(&state, "DELETE", &url, json!({})).await.0, StatusCode::OK);
+        assert!(!images.join("busy.png").exists());
+        assert_eq!(request_with_body(&state, "DELETE", &url, json!({})).await.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

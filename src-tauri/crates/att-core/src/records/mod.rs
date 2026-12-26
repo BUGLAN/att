@@ -15,6 +15,7 @@ pub mod stats;
 use crate::now_rfc3339;
 use crate::storage::dir_index::DirIndex;
 use crate::storage::json_store;
+use crate::storage::paired_delete::{undeletable, PairedDelete};
 use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -471,8 +472,6 @@ impl RecordRepo {
     }
 
     /// [`delete`](Self::delete) 的实现；改名、删除两个文件操作由参数传入，测试借此让其中一步失败。
-    ///
-    /// 录音先改名：被占用的文件改不了名，在动记录之前就能发现；之后任何一步失败都能把名字改回来。
     fn delete_with(
         &self,
         id: &str,
@@ -484,46 +483,21 @@ impl RecordRepo {
         }
         let mut index = self.guard();
         let path = self.record_path(id);
-        let original = std::fs::read(&path).map_err(|error| delete_error("记录文件", error))?;
-        let record: Record = json_store::read_json_file(&path).map_err(|error| delete_error("记录文件", error))?;
-
-        // （录音, 待删名）
-        let mut staged = None;
+        let record: Record =
+            json_store::read_json_file(&path).map_err(|error| delete_error(undeletable("记录文件", error)))?;
         let audio = self.resolve_audio_path(&record.audio_path);
-        if !record.audio_path.is_empty() && audio.starts_with(&self.audio_dir) {
-            let pending = pending_delete_path(&audio);
-            if is_existing_file(&audio).map_err(|error| delete_error("录音文件", error))? {
-                rename(&audio, &pending).map_err(|error| delete_error("录音文件", error))?;
-                staged = Some((audio, pending));
-            } else if is_existing_file(&pending).map_err(|error| delete_error("录音文件", error))? {
-                // 上次删除失败、名字也没能改回来：这次接着删
-                staged = Some((audio, pending));
-            }
-        }
-        let unstage = || {
-            if let Some((audio, pending)) = &staged {
-                if let Err(error) = rename(pending, audio) {
-                    tracing::error!("删除失败后录音没能改回原名，重试删除时一并处理 {}: {error}", pending.display());
-                }
-            }
-        };
+        let has_audio = !record.audio_path.is_empty() && audio.starts_with(&self.audio_dir);
 
         index.before_write();
-        if let Err(error) = remove(&path) {
-            unstage();
-            return Err(delete_error("记录文件", error));
-        }
-        if let Some((_, pending)) = &staged {
-            if let Err(error) = remove(pending) {
-                // 改名之后才被占用：录音还在，把记录原样写回去
-                unstage();
-                let restored = json_store::write_bytes_atomic(&path, &original);
-                index.invalidate();
-                restored.map_err(|restore| {
-                    std::io::Error::new(restore.kind(), format!("录音文件无法删除：{error}；记录写回失败：{restore}"))
-                })?;
-                return Err(delete_error("录音文件", error));
-            }
+        let paired = PairedDelete {
+            entry: &path,
+            entry_label: "记录文件",
+            attachment: has_audio.then_some(audio.as_path()),
+            attachment_label: "录音文件",
+        };
+        if let Err(error) = paired.run_with(rename, remove) {
+            index.invalidate();
+            return Err(delete_error(error));
         }
         index.after_write(|records| records.retain(|r| r.id != id));
         Ok(())
@@ -637,28 +611,12 @@ impl RecordRepo {
     }
 }
 
-/// 删除过程中录音的临时名：同目录 `<文件名>.deleting`。
-fn pending_delete_path(audio: &Path) -> PathBuf {
-    let mut name = audio.as_os_str().to_os_string();
-    name.push(".deleting");
-    PathBuf::from(name)
-}
-
-/// 文件是否存在；读不到状态（权限等）时返回错误，不当成不存在。
-fn is_existing_file(path: &Path) -> std::io::Result<bool> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.is_file()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+/// 删除记录时的文件错误：只有文件确实不在才算「记录不存在」。
+fn delete_error(error: std::io::Error) -> RecordError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => RecordError::NotFound,
+        _ => RecordError::Io(error),
     }
-}
-
-/// 删除记录时的文件错误：只有文件确实不在才算「记录不存在」，其余写明是哪个文件、什么原因。
-fn delete_error(what: &str, error: std::io::Error) -> RecordError {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        return RecordError::NotFound;
-    }
-    RecordError::Io(std::io::Error::new(error.kind(), format!("{what}无法删除：{error}")))
 }
 
 /// 生成新记录 id（UUID v4，保持文件名安全且不依赖时间精度）。
@@ -669,6 +627,7 @@ pub fn new_record_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::paired_delete::testing::Occupied;
 
     fn repo(tag: &str) -> (RecordRepo, PathBuf) {
         let dir = std::env::temp_dir().join(format!("att-records-{tag}-{}", std::process::id()));
@@ -1062,40 +1021,6 @@ mod tests {
         other.insert(sample("rec-3", "另一实例写入")).unwrap();
         assert_eq!(search(&repo, "另一实例", "all", false).1, 1);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 占用一个文件，让它删不掉、也改不了名；丢弃时解除。
-    /// Windows 用不允许共享删除的只读句柄；其他平台没有这种语义，把所在目录设为只读得到同样的失败。
-    struct Occupied {
-        #[cfg(windows)]
-        _handle: std::fs::File,
-        #[cfg(unix)]
-        dir: PathBuf,
-    }
-
-    impl Occupied {
-        #[cfg(windows)]
-        fn new(path: &Path) -> Self {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_SHARE_READ: u32 = 1;
-            Self { _handle: std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap() }
-        }
-
-        #[cfg(unix)]
-        fn new(path: &Path) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-            let dir = path.parent().unwrap().to_path_buf();
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-            Self { dir }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for Occupied {
-        fn drop(&mut self) {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
     }
 
     /// 一条带录音的记录；返回（记录文件, 录音文件）。

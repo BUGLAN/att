@@ -70,16 +70,14 @@ export function useClipboard() {
     await api.deleteClipboardItem(itemId)
   }
 
-  /** 批量删除，返回删掉的条数 */
+  /** 批量删除，返回 { deleted, missing, failed, failed_reason } */
   async function removeItems(itemIds) {
-    const result = await api.deleteClipboardItems(itemIds)
-    return result?.deleted ?? 0
+    return api.deleteClipboardItems(itemIds)
   }
 
-  /** 清空历史（置顶与收藏保留），返回 { deleted, kept } */
+  /** 清空历史（置顶与收藏保留），返回同上，另带 kept */
   async function clearHistory() {
-    const result = await api.clearClipboardHistory()
-    return { deleted: result?.deleted ?? 0, kept: result?.kept ?? 0 }
+    return api.clearClipboardHistory()
   }
 
   async function copyItemContent(item) {

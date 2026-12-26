@@ -8,15 +8,17 @@
 //!   新图入库时顺手生成，旧图首次请求时生成；原图本身够小就直接用原图。
 //! - 删除（单条、批量、清空、按上限自动清理）连同不再被其他条目引用的图片与缩略图一起删；
 //!   图片按内容哈希命名、可能被多条共用，按引用判断。置顶和收藏的条目永不自动删除。
+//!   图片或条目文件删不掉（被其他程序占用）时整条保留、报失败，解除占用后可以再删。
 
 use crate::records::is_safe_identifier;
 use crate::storage::dir_index::DirIndex;
 use crate::storage::json_store;
+use crate::storage::paired_delete::{is_existing_file, undeletable, PairedDelete};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -265,6 +267,19 @@ fn prune_candidates(items: &[ClipboardItem], limits: RetentionLimits, now: chron
     normal.iter().filter(|item| doomed.contains(item.id.as_str())).map(|item| item.id.clone()).collect()
 }
 
+/// 一批删除的结果。
+#[derive(Debug, Default)]
+pub struct Removal {
+    /// 删掉的条数
+    pub deleted: usize,
+    /// 本来就不存在的条数
+    pub missing: usize,
+    /// 文件删不掉、整条保留的条数
+    pub failed: usize,
+    /// 第一条删不掉的原因
+    pub failure: Option<std::io::Error>,
+}
+
 /// 剪贴板仓库：列表 / 去重 / 统计走内存索引（[`DirIndex`]），写入在同一把锁下同步索引；
 /// 单条读取仍以文件为准。
 pub struct ClipboardRepo {
@@ -499,30 +514,35 @@ impl ClipboardRepo {
         Ok(Some(item))
     }
 
-    pub fn delete(&self, id: &str) -> bool {
+    /// 删除一条；不存在时返回 false，文件删不掉时返回错误（条目与图片都保留）。
+    pub fn delete(&self, id: &str) -> std::io::Result<bool> {
         let mut index = self.guard();
-        self.remove_locked(&mut index, &HashSet::from([id.to_string()])) == 1
+        let removal = self.remove_locked(&mut index, &HashSet::from([id.to_string()]));
+        match removal.failure {
+            Some(error) => Err(error),
+            None => Ok(removal.deleted == 1),
+        }
     }
 
-    /// 批量删除（剪贴板页「删除选中」）；返回删掉的条数。
-    pub fn delete_many(&self, ids: &[String]) -> usize {
+    /// 批量删除（剪贴板页「删除选中」）。
+    pub fn delete_many(&self, ids: &[String]) -> Removal {
         let ids: HashSet<String> = ids.iter().cloned().collect();
         let mut index = self.guard();
         self.remove_locked(&mut index, &ids)
     }
 
-    /// 清空历史：置顶和收藏的保留。返回（删掉的条数, 保留的条数）。
-    pub fn clear(&self) -> (usize, usize) {
+    /// 清空历史：置顶和收藏的保留。返回（删除结果, 因置顶或收藏保留的条数）。
+    pub fn clear(&self) -> (Removal, usize) {
         let mut index = self.guard();
         index.refresh(scan_items);
         let ids: HashSet<String> =
             index.items().iter().filter(|item| !is_protected(item)).map(|item| item.id.clone()).collect();
-        let removed = self.remove_locked(&mut index, &ids);
+        let removal = self.remove_locked(&mut index, &ids);
         index.refresh(scan_items);
-        (removed, index.items().len())
+        (removal, index.items().iter().filter(|item| is_protected(item)).count())
     }
 
-    /// 按上限自动清理（入库后与每小时一次）；不限时什么都不做。返回删掉的条数。
+    /// 按上限自动清理（入库后与每小时一次）；不限时什么都不做。返回删掉的条数，删不掉的留到下次。
     pub fn prune(&self, limits: RetentionLimits) -> usize {
         if limits.is_unlimited() {
             return 0;
@@ -531,51 +551,68 @@ impl ClipboardRepo {
         index.refresh(scan_items);
         let ids: HashSet<String> =
             prune_candidates(index.items(), limits, chrono::Local::now().naive_local()).into_iter().collect();
-        self.remove_locked(&mut index, &ids)
+        self.remove_locked(&mut index, &ids).deleted
     }
 
-    /// 锁内删除一批条目，再删掉其中不再被剩余条目引用的图片与缩略图。返回删掉的条数。
-    fn remove_locked(&self, index: &mut DirIndex<ClipboardItem>, ids: &HashSet<String>) -> usize {
+    /// 锁内逐条删除；一条是某张图片的最后一个引用时，图片与缩略图跟着它一起删。
+    fn remove_locked(&self, index: &mut DirIndex<ClipboardItem>, ids: &HashSet<String>) -> Removal {
+        let mut removal = Removal::default();
         if ids.is_empty() {
-            return 0;
+            return removal;
         }
-        index.refresh(scan_items);
-        let doomed: Vec<ClipboardItem> = index.items().iter().filter(|item| ids.contains(&item.id)).cloned().collect();
-        if doomed.is_empty() {
-            return 0;
-        }
+        // 先核对外部变化再判断引用，免得误删别的条目还在用的图片
         index.before_write();
-        let mut removed = HashSet::new();
-        for item in &doomed {
-            let Some(path) = self.item_path(&item.id) else { continue };
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    removed.insert(item.id.clone());
-                }
-                Err(error) => tracing::warn!("删除剪贴板条目失败 {}: {error}", path.display()),
-            }
-        }
-        index.after_write(|items| items.retain(|item| !removed.contains(&item.id)));
-        // 写入前发现外部变化时缓存已作废：重新扫一遍再判断引用，免得误删别的条目还在用的图片
         index.refresh(scan_items);
-        let still_used: HashSet<String> = index.items().iter().filter_map(image_file_name).collect();
-        let orphans: HashSet<String> = doomed
-            .iter()
-            .filter(|item| removed.contains(&item.id))
-            .filter_map(image_file_name)
-            .filter(|name| !still_used.contains(name))
-            .collect();
-        for name in orphans {
-            for dir in [self.images_dir(), self.thumbnails_dir()] {
-                let path = dir.join(&name);
-                if path.is_file() {
-                    if let Err(error) = std::fs::remove_file(&path) {
-                        tracing::warn!("删除剪贴板图片失败 {}: {error}", path.display());
-                    }
+        let mut references: HashMap<String, usize> = HashMap::new();
+        for name in index.items().iter().filter_map(image_file_name) {
+            *references.entry(name).or_default() += 1;
+        }
+        let doomed: Vec<ClipboardItem> = index.items().iter().filter(|item| ids.contains(&item.id)).cloned().collect();
+        removal.missing = ids.len() - doomed.len();
+        let mut gone = HashSet::new();
+        for item in &doomed {
+            let image = image_file_name(item);
+            let orphan = image.as_deref().filter(|name| references[*name] == 1);
+            match self.remove_files(&item.id, orphan) {
+                Ok(()) => removal.deleted += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => removal.missing += 1,
+                Err(error) => {
+                    tracing::warn!("删除剪贴板条目失败 {}: {error}", item.id);
+                    removal.failed += 1;
+                    removal.failure.get_or_insert(error);
+                    continue;
                 }
             }
+            gone.insert(item.id.as_str());
+            if let Some(count) = image.and_then(|name| references.get_mut(&name)) {
+                *count -= 1;
+            }
         }
-        removed.len()
+        index.after_write(|items| items.retain(|item| !gone.contains(item.id.as_str())));
+        if removal.failed > 0 {
+            index.invalidate();
+        }
+        removal
+    }
+
+    /// 删一条的文件；`orphan` 是只有它在用的图片。缩略图能从原图重新生成，所以先删，后面失败也不用还原。
+    fn remove_files(&self, id: &str, orphan: Option<&str>) -> std::io::Result<()> {
+        let entry = self.item_path(id).ok_or_else(|| std::io::Error::other("非法剪贴板条目 id"))?;
+        if let Some(name) = orphan {
+            let thumbnail = self.thumbnails_dir().join(name);
+            let label = |error| undeletable("缩略图", error);
+            if is_existing_file(&thumbnail).map_err(label)? {
+                std::fs::remove_file(&thumbnail).map_err(label)?;
+            }
+        }
+        let image = orphan.map(|name| self.images_dir().join(name));
+        PairedDelete {
+            entry: &entry,
+            entry_label: "剪贴板条目",
+            attachment: image.as_deref(),
+            attachment_label: "图片",
+        }
+        .run()
     }
 
     pub fn stats(&self) -> Value {
@@ -638,6 +675,7 @@ fn is_safe_file_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::paired_delete::testing::Occupied;
 
     fn repo(tag: &str) -> (ClipboardRepo, PathBuf) {
         let dir = std::env::temp_dir().join(format!("att-clip-{tag}-{}", uuid::Uuid::new_v4()));
@@ -707,9 +745,9 @@ mod tests {
         assert_eq!(stats["total"], 2);
         assert_eq!(stats["today"], 2);
         assert_eq!(stats["pinned"], 1);
-        assert!(repo.delete(&link.id));
+        assert!(repo.delete(&link.id).unwrap());
         assert_eq!(repo.stats()["total"], 1, "删除同步移出索引");
-        assert!(!repo.delete("../etc/passwd"));
+        assert!(!repo.delete("../etc/passwd").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -908,15 +946,75 @@ mod tests {
         put(&dir, "pinned", 4, true, false, None);
         put(&dir, "favorite", 5, false, true, None);
 
-        assert_eq!(repo.delete_many(&["img-a".into(), "missing".into()]), 1);
+        let removal = repo.delete_many(&["img-a".into(), "missing".into()]);
+        assert_eq!((removal.deleted, removal.missing, removal.failed), (1, 1, 0));
         assert!(dir.join("clipboard/images/shared.png").exists(), "还被 img-b 引用的图片不能删");
-        assert!(repo.delete("img-b"));
+        assert!(repo.delete("img-b").unwrap());
         assert!(!dir.join("clipboard/images/shared.png").exists(), "最后一个引用删掉后图片一并删除");
         assert!(!dir.join("clipboard/thumbnails/shared.png").exists());
-        assert!(!repo.delete("img-b"), "已删的再删返回 false（404）");
+        assert!(!repo.delete("img-b").unwrap(), "已删的再删返回 false（404）");
 
-        assert_eq!(repo.clear(), (1, 2), "清空只删普通条目");
+        let (removal, kept) = repo.clear();
+        assert_eq!((removal.deleted, removal.failed, kept), (1, 0, 2), "清空只删普通条目");
         assert_eq!(ids(&repo), ["favorite", "pinned"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 删除_图片被占用时整条保留并报原因_解除后可重试() {
+        let (repo, dir) = repo("delete-image-busy");
+        put_image_files(&dir, "busy.png");
+        put(&dir, "img", 1, false, false, Some("busy.png"));
+        put(&dir, "text", 2, false, false, None);
+        put(&dir, "pinned", 3, true, false, None);
+        let image = dir.join("clipboard/images/busy.png");
+
+        let occupied = Occupied::new(&image);
+        let single = repo.delete("img");
+        let batch = repo.delete_many(&["img".into(), "missing".into()]);
+        let (cleared, kept) = repo.clear();
+        drop(occupied);
+        assert!(single.unwrap_err().to_string().contains("图片无法删除"));
+        assert_eq!((batch.deleted, batch.missing, batch.failed), (0, 1, 1));
+        assert!(batch.failure.unwrap().to_string().contains("图片无法删除"));
+        assert_eq!((cleared.deleted, cleared.failed, kept), (1, 1, 1), "删不掉的不算进「保留置顶与收藏」");
+        assert_eq!(ids(&repo), ["img", "pinned"]);
+        assert_eq!(repo.image_path("img").unwrap(), std::fs::canonicalize(&image).unwrap(), "图片仍能查看");
+
+        assert!(repo.delete("img").unwrap());
+        assert_eq!(ids(&repo), ["pinned"]);
+        assert_eq!(std::fs::read_dir(dir.join("clipboard/images")).unwrap().count(), 0, "不留待删文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 删除_条目文件被占用时不报成不存在_图片改回原名() {
+        let (repo, dir) = repo("delete-item-busy");
+        put_image_files(&dir, "keep.png");
+        put(&dir, "img", 1, false, false, Some("keep.png"));
+        let occupied = Occupied::new(&dir.join("clipboard/img.json"));
+        let result = repo.delete("img");
+        drop(occupied);
+        assert!(result.unwrap_err().to_string().contains("剪贴板条目无法删除"));
+        assert_eq!(ids(&repo), ["img"]);
+        assert!(dir.join("clipboard/images/keep.png").is_file());
+        assert!(repo.delete("img").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 批量删除_共用的图片删不掉时_只留下最后一个引用它的条目() {
+        let (repo, dir) = repo("delete-shared-busy");
+        put_image_files(&dir, "shared.png");
+        put(&dir, "img-a", 1, false, false, Some("shared.png"));
+        put(&dir, "img-b", 2, false, false, Some("shared.png"));
+        let occupied = Occupied::new(&dir.join("clipboard/images/shared.png"));
+        let removal = repo.delete_many(&["img-a".into(), "img-b".into()]);
+        drop(occupied);
+        assert_eq!((removal.deleted, removal.failed), (1, 1));
+        assert_eq!(ids(&repo).len(), 1, "图片还能从这条再删");
+        assert_eq!(repo.clear().0.deleted, 1);
+        assert!(!dir.join("clipboard/images/shared.png").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

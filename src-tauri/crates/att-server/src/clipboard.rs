@@ -93,13 +93,14 @@ async fn create(State(state): Shared, Json(body): Json<Value>) -> Result<Json<Va
 }
 
 /// DELETE /api/clipboard/items：`{ ids: [...] }` 批量删除，或 `{ all: true }` 清空历史（置顶与收藏保留）。
-/// 连同不再被引用的图片与缩略图一起删；返回 `{ deleted }`，清空时另带 `kept`（保留下来的条数）。
+/// 连同不再被引用的图片与缩略图一起删；返回 `{ deleted, missing, failed, failed_reason }`（删掉、本来就不存在、
+/// 文件删不掉而保留的条数，与第一条删不掉的原因），清空时另带 `kept`（因置顶或收藏保留的条数）。
 async fn remove_many(State(state): Shared, body: Option<Json<Value>>) -> Result<Json<Value>, Response> {
     let body = body.map(|Json(value)| value).unwrap_or_default();
     let core = state.core.clone();
-    let reply = if body.get("all").and_then(Value::as_bool) == Some(true) {
-        let (deleted, kept) = crate::blocking(move || core.clipboard.clear()).await.unwrap_or_default();
-        json!({ "deleted": deleted, "kept": kept })
+    let (removal, kept) = if body.get("all").and_then(Value::as_bool) == Some(true) {
+        let (removal, kept) = crate::blocking(move || core.clipboard.clear()).await.ok_or_else(storage_task_failed)?;
+        (removal, Some(kept))
     } else {
         let ids: Vec<String> = match body.get("ids").and_then(Value::as_array) {
             Some(ids) if ids.iter().all(Value::is_string) => {
@@ -107,13 +108,25 @@ async fn remove_many(State(state): Shared, body: Option<Json<Value>>) -> Result<
             }
             _ => return Err(detail(StatusCode::UNPROCESSABLE_ENTITY, "需要 ids（字符串数组）或 all: true")),
         };
-        let deleted = crate::blocking(move || core.clipboard.delete_many(&ids)).await.unwrap_or_default();
-        json!({ "deleted": deleted })
+        (crate::blocking(move || core.clipboard.delete_many(&ids)).await.ok_or_else(storage_task_failed)?, None)
     };
-    if let Some(count) = reply["deleted"].as_u64().filter(|count| *count > 0) {
-        state.core.events.publish(AppEvent::ClipboardRemoved { count: count as usize });
+    if removal.deleted > 0 {
+        state.core.events.publish(AppEvent::ClipboardRemoved { count: removal.deleted });
+    }
+    let mut reply = json!({
+        "deleted": removal.deleted,
+        "missing": removal.missing,
+        "failed": removal.failed,
+        "failed_reason": removal.failure.map(|error| error.to_string()),
+    });
+    if let Some(kept) = kept {
+        reply["kept"] = json!(kept);
     }
     Ok(Json(reply))
+}
+
+fn storage_task_failed() -> Response {
+    detail(StatusCode::INTERNAL_SERVER_ERROR, "存储任务异常退出，请查看日志")
 }
 
 async fn update(
@@ -131,10 +144,11 @@ async fn update(
 }
 
 async fn remove(State(state): Shared, Path(id): Path<String>) -> Result<Json<Value>, Response> {
-    if !state.core.clipboard.delete(&id) {
-        return Err(detail(StatusCode::NOT_FOUND, NOT_FOUND));
+    match state.core.clipboard.delete(&id) {
+        Ok(true) => Ok(Json(json!({ "status": "deleted", "item_id": id }))),
+        Ok(false) => Err(detail(StatusCode::NOT_FOUND, NOT_FOUND)),
+        Err(error) => Err(detail(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string())),
     }
-    Ok(Json(json!({ "status": "deleted", "item_id": id })))
 }
 
 async fn image(State(state): Shared, Path(id): Path<String>) -> Result<Response, Response> {

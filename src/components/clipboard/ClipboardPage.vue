@@ -118,6 +118,7 @@ import ImageViewer from '@/components/common/ImageViewer.vue'
 import PageHeader from '@/components/common/PageHeader.vue'
 import { ACTION_GLYPHS as G, NAV_GLYPHS } from '@/components/common/glyphs.mjs'
 import { buildClipboardTogglePatch, patchClipboardItems } from '@/utils/clipboardCardActions.mjs'
+import { describeBulkRemoval, describeClear, describeRemoveError } from '@/utils/clipboardRemoval.mjs'
 
 const appStore = useAppStore()
 const { onClipboardChanged, removeAllListeners } = useElectron()
@@ -187,32 +188,40 @@ watch(items, (list) => {
   }
 })
 
+function showToasts(toasts) {
+  for (const { text, ...options } of toasts) {
+    appStore.showToast(text, options)
+  }
+}
+
 async function confirmBulkDelete() {
   const ids = [...selectedIds.value]
   if (!ids.length) {
     return
   }
   try {
-    const deleted = await removeItems(ids)
-    appStore.showToast(`已删除 ${deleted} 条剪贴板记录`, { tone: 'success' })
-    selectedIds.value = new Set()
-    selectMode.value = false
+    const result = await removeItems(ids)
+    showToasts(describeBulkRemoval(result))
+    // 有删不掉的就留在多选里：刷新后只剩它们还选中，可以直接再删
+    if (!result.failed) {
+      selectedIds.value = new Set()
+      selectMode.value = false
+    }
   } catch (error) {
     console.error('[Clipboard] Failed to delete items:', error)
-    appStore.showToast('批量删除失败', { tone: 'error' })
+    appStore.showToast(`批量删除失败：${error.message}`, { tone: 'error' })
   }
   await refreshCurrentView()
 }
 
 async function confirmClear() {
   try {
-    const { deleted, kept } = await clearHistory()
-    appStore.showToast(kept ? `已清空 ${deleted} 条，保留置顶与收藏 ${kept} 条` : `已清空 ${deleted} 条`, { tone: 'success' })
+    showToasts(describeClear(await clearHistory()))
     selectedIds.value = new Set()
     selectMode.value = false
   } catch (error) {
     console.error('[Clipboard] Failed to clear history:', error)
-    appStore.showToast('清空剪贴板历史失败', { tone: 'error' })
+    appStore.showToast(`清空剪贴板历史失败：${error.message}`, { tone: 'error' })
   }
   await refreshCurrentView()
 }
@@ -270,11 +279,11 @@ async function confirmDelete() {
   try {
     await removeItem(item.id)
     appStore.showToast('已删除剪贴板记录', { tone: 'success' })
-    await refreshCurrentView()
   } catch (error) {
     console.error('[Clipboard] Failed to delete item:', error)
-    appStore.showToast('删除剪贴板记录失败', { tone: 'error' })
+    showToasts([describeRemoveError(error)])
   }
+  await refreshCurrentView()
 }
 
 function getItemActionState(itemId) {
