@@ -32,6 +32,7 @@ const BUSY_RETRY_AFTER_SECONDS: u64 = 30;
 const CACHE_SIZE: usize = 200;
 /// 豆包单会话时长上限（超长分段，保守 30 分钟，与 Python 默认一致）
 const DOUBAO_SESSION_SECONDS: usize = 1800;
+/// 任务结束（完成 / 失败 / 取消）后结果保留多久，从进入终态时起算
 const JOB_KEEP_SECONDS: f64 = 30.0 * 60.0;
 const JOB_MAX_ENTRIES: usize = 100;
 const PROOFREAD_VARIANTS_PER_ENGINE: usize = 8;
@@ -179,7 +180,8 @@ struct Job {
     result: Option<Value>,
     error: String,
     error_status: u16,
-    created_at: f64,
+    /// 进入终态（done / failed / cancelled）的时间；运行中为 None。结果保留期从这里起算
+    finished_at: Option<f64>,
     heartbeat_at: f64,
     cancel: CancelToken,
     completion: Arc<tokio::sync::Notify>,
@@ -199,9 +201,19 @@ impl Job {
     }
 }
 
+/// 任务表的时钟（Unix 秒）：默认是系统时间，测试换成可拨动的时间来验证保留期。
+struct JobClock(Box<dyn Fn() -> f64 + Send + Sync>);
+
+impl Default for JobClock {
+    fn default() -> Self {
+        Self(Box::new(now_secs))
+    }
+}
+
 #[derive(Default)]
 pub struct FileTranscriber {
     jobs: Mutex<HashMap<String, Job>>,
+    clock: JobClock,
     /// 单并发闸门（引擎/上游配额有限；忙碌时 503）。
     ///
     /// 受理异步任务时必须把 guard 交给后台任务持有，不能在 `start_job` 返回时释放；
@@ -568,9 +580,13 @@ impl FileTranscriber {
         });
     }
 
+    fn job_now(&self) -> f64 {
+        (self.clock.0)()
+    }
+
     pub fn get_job(&self, job_id: &str) -> Option<Value> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        prune(&mut jobs);
+        prune(&mut jobs, self.job_now());
         jobs.get(job_id).map(Job::snapshot)
     }
 
@@ -593,7 +609,7 @@ impl FileTranscriber {
     }
 
     fn heartbeat_job(&self, job_id: &str) {
-        let heartbeat_at = now_secs();
+        let heartbeat_at = self.job_now();
         self.update_job(job_id, |job| {
             job.heartbeat_at = heartbeat_at;
             if let Some(progress) = job.progress.as_mut().and_then(Value::as_object_mut) {
@@ -603,7 +619,7 @@ impl FileTranscriber {
     }
 
     fn set_job_progress(&self, job_id: &str, mut progress: Value) {
-        let heartbeat_at = now_secs();
+        let heartbeat_at = self.job_now();
         if let Some(object) = progress.as_object_mut() {
             object.insert("heartbeat_at".into(), json!(heartbeat_at));
         }
@@ -617,7 +633,9 @@ impl FileTranscriber {
         let completion = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let Some(job) = jobs.get_mut(job_id) else { return };
-            job.heartbeat_at = now_secs();
+            let finished_at = self.job_now();
+            job.heartbeat_at = finished_at;
+            job.finished_at = Some(finished_at);
             f(job);
             job.completion.clone()
         };
@@ -635,7 +653,7 @@ async fn wait_for_job(core: &Arc<CoreState>, job_id: &str) -> Result<Value, Tran
     loop {
         let (status, result, error, error_status, completion) = {
             let mut jobs = core.transcriber.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            prune(&mut jobs);
+            prune(&mut jobs, core.transcriber.job_now());
             let Some(job) = jobs.get(job_id) else {
                 return Err(TranscribeError::new(404, "任务不存在或已过期"));
             };
@@ -681,11 +699,9 @@ fn last_used(entry: &Value) -> f64 {
     })
 }
 
-fn prune(jobs: &mut HashMap<String, Job>) {
-    let now = now_secs();
-    jobs.retain(|_, job| {
-        !(matches!(job.status, "done" | "failed" | "cancelled") && now - job.created_at > JOB_KEEP_SECONDS)
-    });
+/// 清掉结束满 [`JOB_KEEP_SECONDS`] 的任务。运行中的任务不论跑了多久都保留。
+fn prune(jobs: &mut HashMap<String, Job>, now: f64) {
+    jobs.retain(|_, job| job.finished_at.is_none_or(|finished_at| now - finished_at < JOB_KEEP_SECONDS));
 }
 
 /// 处理一次 POST /api/transcribe。
@@ -1043,11 +1059,11 @@ fn start_job(
     let cancel = CancelToken::default();
     {
         let mut jobs = core.transcriber.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        prune(&mut jobs);
+        let started_at = core.transcriber.job_now();
+        prune(&mut jobs, started_at);
         if jobs.len() >= JOB_MAX_ENTRIES {
             return Err(TranscribeError::busy("转写任务表已满，请稍后重试"));
         }
-        let started_at = now_secs();
         jobs.insert(
             job_id.clone(),
             Job {
@@ -1057,7 +1073,7 @@ fn start_job(
                 result: None,
                 error: String::new(),
                 error_status: 500,
-                created_at: started_at,
+                finished_at: None,
                 heartbeat_at: started_at,
                 cancel: cancel.clone(),
                 completion: Arc::new(tokio::sync::Notify::new()),
@@ -1517,7 +1533,7 @@ mod tests {
                 result: None,
                 error: String::new(),
                 error_status: 500,
-                created_at: now_secs(),
+                finished_at: None,
                 heartbeat_at: now_secs(),
                 cancel: cancel.clone(),
                 completion: Arc::new(tokio::sync::Notify::new()),
@@ -1559,6 +1575,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 时间可拨动的 core：返回的时钟以秒为单位，测试直接改写它，不真的等待。
+    fn core_with_clock(dir: &Path) -> (Arc<CoreState>, Arc<Mutex<f64>>) {
+        let clock = Arc::new(Mutex::new(1_000_000.0));
+        let mut core = CoreState::init(dir, crate::Platform::Macos).unwrap();
+        let shared = clock.clone();
+        core.transcriber.clock = JobClock(Box::new(move || *shared.lock().unwrap()));
+        (Arc::new(core), clock)
+    }
+
+    fn insert_running_job(core: &CoreState, id: &str, cancel: CancelToken) {
+        let now = core.transcriber.job_now();
+        core.transcriber.jobs.lock().unwrap().insert(
+            id.into(),
+            Job {
+                status: "running",
+                stage: "asr",
+                progress: None,
+                result: None,
+                error: String::new(),
+                error_status: 500,
+                finished_at: None,
+                heartbeat_at: now,
+                cancel,
+                completion: Arc::new(tokio::sync::Notify::new()),
+            },
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn 任务结果保留期_从进入终态时起算() {
+        let dir = std::env::temp_dir().join(format!("att-ft-keep-{}", uuid::Uuid::new_v4()));
+        let (core, clock) = core_with_clock(&dir);
+        type Outcome = Result<Value, TranscribeError>;
+        let cases: [(&str, bool, Outcome); 3] = [
+            ("done", false, Ok(json!({ "text": "正文" }))),
+            ("failed", false, Err(TranscribeError::new(500, "转写失败：上游断开"))),
+            ("cancelled", true, Err(TranscribeError::cancelled())),
+        ];
+        for (status, cancelled, outcome) in cases {
+            let cancel = CancelToken::default();
+            insert_running_job(&core, status, cancel.clone());
+            // 同步等待方在任务运行期间就挂着，结束后必须拿到结果而不是 404
+            let waiter = tokio::spawn({
+                let core = core.clone();
+                async move { wait_for_job(&core, status).await }
+            });
+            tokio::task::yield_now().await;
+
+            // 实际处理超过 30 分钟：运行中不清理
+            *clock.lock().unwrap() += JOB_KEEP_SECONDS + 1.0;
+            assert_eq!(core.transcriber.get_job(status).unwrap()["status"], "running");
+
+            if cancelled {
+                cancel.cancel();
+            }
+            execute_and_finish_job(core.clone(), status.into(), cancel, async move { outcome }).await;
+
+            // 刚结束：异步查询、挂着的同步等待、结束后才来的同步等待都读得到
+            let job = core.transcriber.get_job(status).expect("刚结束的任务必须可查");
+            assert_eq!(job["status"], status);
+            for waited in [waiter.await.unwrap(), wait_for_job(&core, status).await] {
+                match status {
+                    "done" => assert_eq!(waited.unwrap()["text"], "正文"),
+                    "failed" => {
+                        assert_eq!(job["error"], "转写失败：上游断开");
+                        assert_eq!(waited.unwrap_err().message, "转写失败：上游断开");
+                    }
+                    _ => {
+                        assert_eq!(job["error"], crate::stt::TRANSCRIBE_CANCELLED);
+                        assert_eq!(waited.unwrap_err().status, 499);
+                    }
+                }
+            }
+
+            // 终态未满 30 分钟仍在，满 30 分钟后清理
+            *clock.lock().unwrap() += JOB_KEEP_SECONDS - 1.0;
+            assert!(core.transcriber.get_job(status).is_some());
+            *clock.lock().unwrap() += 1.0;
+            assert_eq!(wait_for_job(&core, status).await.unwrap_err().status, 404);
+            assert!(core.transcriber.get_job(status).is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn 任务体panic_状态落为failed() {
         let dir = std::env::temp_dir().join(format!("att-ft-panic-{}", uuid::Uuid::new_v4()));
@@ -1573,7 +1673,7 @@ mod tests {
                 result: None,
                 error: String::new(),
                 error_status: 500,
-                created_at: now_secs(),
+                finished_at: None,
                 heartbeat_at: now_secs(),
                 cancel: cancel.clone(),
                 completion: Arc::new(tokio::sync::Notify::new()),
@@ -1668,7 +1768,7 @@ mod tests {
                 result: None,
                 error: String::new(),
                 error_status: 500,
-                created_at: now_secs(),
+                finished_at: None,
                 heartbeat_at: now_secs(),
                 cancel: CancelToken::default(),
                 completion: Arc::new(tokio::sync::Notify::new()),
