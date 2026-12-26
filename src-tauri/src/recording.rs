@@ -2448,11 +2448,11 @@ impl StreamingSession {
         }
     }
 
-    async fn finish(self, timeout: Duration, quiet: Option<Duration>) -> Result<StreamingFinish, StreamError> {
+    async fn finish(self, timeout: Duration) -> Result<StreamingFinish, StreamError> {
         let finished = |text| StreamingFinish { text, warning: None, tail_lost: false };
         match self {
             StreamingSession::Doubao(session) => {
-                let outcome = session.finish(timeout, quiet).await?;
+                let outcome = session.finish(timeout).await?;
                 Ok(StreamingFinish { text: outcome.text, warning: outcome.warning, tail_lost: outcome.tail_lost })
             }
             StreamingSession::DoubaoIme(session) => Ok(finished(session.finish(timeout).await?)),
@@ -2794,14 +2794,12 @@ impl StreamRun {
             return false;
         }
         let remaining = &self.all[self.offset..];
-        let silent = match self.config {
-            StreamingConfig::Doubao(_) => remaining.iter().all(|&x| x == 0),
-            _ => !has_voice(remaining),
-        };
-        silent && {
-            let progress = self.progress();
-            progress.shown == progress.settled
+        if matches!(self.config, StreamingConfig::Doubao(_)) {
+            // 新连接可能已经把纯静音识别出字，只交付上一条连接确认过的文字。
+            return remaining.iter().all(|&x| x == 0);
         }
+        let progress = self.progress();
+        !has_voice(remaining) && progress.shown == progress.settled
     }
 
     /// 收音结束后发末包收尾，返回整场文字与降级原因；末尾没识别到、已安排重连时返回 `None`。
@@ -2814,8 +2812,6 @@ impl StreamRun {
         }
         let backlog = if self.resent { (self.all.len() - self.offset) as f64 / SAMPLE_RATE / 2.0 } else { 0.0 };
         let timeout = self.config.finish_timeout() + Duration::from_secs_f64(backlog);
-        // 补发的音频服务端要追一阵，中间可能停顿：只认末包，不按「静默多久」判定收完
-        let quiet = (!self.resent).then_some(doubao::FINISH_QUIET);
         let progress = match &session {
             StreamingSession::Doubao(s) => Some(s.progress()),
             _ => None,
@@ -2825,7 +2821,7 @@ impl StreamRun {
                 run.advance_prefix(prefix);
             }
         };
-        match session.finish(timeout, quiet).await {
+        match session.finish(timeout).await {
             Ok(done) if done.tail_lost && self.may_reconnect() => {
                 resume(self);
                 self.retry_later(StreamError { message: "收尾时连接没有回应".into(), transient: true });
@@ -2933,7 +2929,10 @@ async fn streaming_session(
                 break Some((String::new(), None));
             }
             if run.nothing_left() {
-                break Some((run.shown(), None));
+                // 最后一截只剩数字静音时无需重发，但提前关闭的连接仍缺少最终结果。
+                let warning =
+                    matches!(run.config, StreamingConfig::Doubao(_)).then(|| doubao::INCOMPLETE_WARNING.to_string());
+                break Some((run.progress().settled.clone(), warning));
             }
             if run.session.is_some() {
                 // 等末包期间同样响应取消（悬浮窗 ✕ / 看门狗），不必干等到收尾超时
@@ -3381,6 +3380,7 @@ mod tests {
         Blocked,
         /// 与 `Alive` 相同，但始终不回末包。
         NoFinal,
+        DelayedFinal,
         /// 与 `Alive` 相同，回的是这句话
         Says(&'static str),
         /// 收到第几个音频包后直接断开 TCP（断网）；0 = 收到全量请求就断
@@ -3388,7 +3388,10 @@ mod tests {
         /// 收到第几个音频包、回完结果后正常关闭（close 1000，长时间没人说话）
         EndAfter(usize),
         /// 只处理五包，故意延后响应，可选保留有时间戳的确认前缀。
-        DelayedCut { confirmed_ms: Option<usize>, normal: bool },
+        DelayedCut {
+            confirmed_ms: Option<usize>,
+            normal: bool,
+        },
         /// 收到末包就断开 TCP，不回结果
         DropOnLast,
         /// 全量请求回错误帧：参数无效，重连也没用
@@ -3471,6 +3474,15 @@ mod tests {
                         samples.lock().unwrap()[index]
                             .extend(data[8..].chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])));
                         let last = data[1] & 0b0010 != 0;
+                        if matches!(script, StubConn::DelayedFinal) {
+                            if last {
+                                tokio::time::sleep(Duration::from_millis(35)).await;
+                                let _ = ws.send(Message::binary(stub_result_frame("今天开会", false))).await;
+                                tokio::time::sleep(Duration::from_millis(1600)).await;
+                                let _ = ws.send(Message::binary(stub_result_frame("今天开会改到三点", true))).await;
+                            }
+                            continue;
+                        }
                         if matches!(script, StubConn::Quiet) && !last {
                             continue;
                         }
@@ -3857,13 +3869,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 服务端正常结束会话_后面没人说话_直接用已出的字() {
+    async fn 服务端正常结束会话_只剩静音也标明缺少末包() {
         let (endpoint, _) = stub_doubao(vec![StubConn::EndAfter(9), StubConn::Says("噪声")]).await;
         let audio = [voiced_second()[..14400].to_vec(), vec![0i16; 3200]];
         let (outcome, stopped, _) = speak(endpoint, &audio, Duration::from_millis(5)).await;
         assert!(!stopped);
-        assert!(outcome.text.starts_with("你好世界"), "{}", outcome.text);
-        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.text, "你好世界");
+        assert_eq!(outcome.error.as_deref(), Some(doubao::INCOMPLETE_WARNING));
     }
 
     #[tokio::test]
@@ -3896,7 +3908,17 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let config = StreamingConfig::Doubao(stub_config(endpoint));
         let on_text: StreamingCallback = Arc::new(|_| {});
-        let session = tokio::spawn(streaming_session(7, config, "zh".into(), None, audio_rx, cancel_rx, on_text, tx));
+        let session = tokio::spawn(streaming_session(
+            7,
+            config,
+            "zh".into(),
+            None,
+            audio_rx,
+            cancel_rx,
+            on_text,
+            tx,
+            super::STREAM_PING_INTERVAL,
+        ));
         audio_tx.send(voiced_second()).unwrap();
         // 一直不松开，等到叫停为止：叫停必须发生在录音期间，而不是松开后的收尾里
         let first =
@@ -3939,7 +3961,7 @@ mod tests {
         assert_eq!(outcome.error, None);
         assert_eq!(outcome.samples, audio);
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
-        assert_eq!(received.lock().unwrap()[1], 9600);
+        assert_eq!(received.lock().unwrap()[1], audio);
     }
 
     #[tokio::test]
@@ -4011,6 +4033,54 @@ mod tests {
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
         assert!(started.elapsed() >= WARM_ACK_TIMEOUT, "等满回执超时才回退");
         assert!(started.elapsed() < WARM_ACK_TIMEOUT + Duration::from_secs(3), "回退后不该再拖");
+    }
+
+    #[tokio::test]
+    async fn 流式会话_末包迟到一秒六仍交付完整稿() {
+        let (endpoint, accepted) = stub_doubao(vec![StubConn::DelayedFinal]).await;
+        let (outcome, seen) =
+            tokio::time::timeout(Duration::from_secs(4), run_streaming_session(stub_config(endpoint), None))
+                .await
+                .expect("末包到达后无需再等收尾超时");
+        assert!(seen.iter().any(|s| s == "今天开会"));
+        assert_eq!(outcome.text, "今天开会改到三点");
+        assert_eq!(outcome.error, None);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn 流式会话_等待末包时取消会立即退出并带回中间稿() {
+        let (endpoint, _) = stub_doubao(vec![StubConn::DelayedFinal]).await;
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (cancel, cancel_rx) = oneshot::channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (partial, mut seen) = mpsc::unbounded_channel();
+        audio_tx.send(voiced_second()).unwrap();
+        drop(audio_tx);
+        let session = tokio::spawn(streaming_session(
+            1,
+            StreamingConfig::Doubao(stub_config(endpoint)),
+            "zh".into(),
+            None,
+            audio_rx,
+            cancel_rx,
+            Arc::new(move |p| {
+                let _ = partial.send(p.text);
+            }),
+            tx,
+            super::STREAM_PING_INTERVAL,
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), seen.recv()).await.unwrap().as_deref(),
+            Some("今天开会")
+        );
+        cancel.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), session).await.unwrap().unwrap();
+        assert!(matches!(rx.recv().await, Some(Cmd::Connected(1))));
+        let Some(Cmd::Done(1, outcome)) = rx.recv().await else { panic!("缺少取消结果") };
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.text, "今天开会");
+        assert_eq!(outcome.samples, voiced_second());
     }
 
     #[tokio::test]

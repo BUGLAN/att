@@ -5,7 +5,7 @@
 //!    [`DoubaoSession::connect`] 把两步连着做；
 //! 2. [`DoubaoSession::push`]：16k 单声道 i16 PCM 切帧推流（实时 100ms，批量 200ms）；
 //!    后台读任务持续解析服务端帧，按 definite 前缀推进文本并回调中间结果；
-//! 3. [`DoubaoSession::finish`]：发末包 → 等末包结果/关闭/静默窗口 → 返回整场文字稿；
+//! 3. [`DoubaoSession::finish`]：发送末包，等待服务端最终结果、关闭或超时；
 //! 4. [`DoubaoSession::cancel`]：用户取消，不算失败。
 //!
 //! 预热（待命连接）：握手要 1~3 秒，是按下到出字之间最大的一块。空闲时先 [`DoubaoSession::open`]
@@ -36,9 +36,8 @@ type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 写入停滞时放弃连接，采集仍在后台继续。
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
-/// 流式收尾：硬超时与「收到结果后静默多久算收完」
+/// 实时录音发送末包后等待最终结果的上限。
 pub const FINISH_TIMEOUT: Duration = Duration::from_secs(6);
-pub const FINISH_QUIET: Duration = Duration::from_millis(1200);
 /// 预热连接多久没收到任何帧就当它断了（判活用墙上时钟，系统睡眠的时间也算进去）。
 ///
 /// 2026-11-22 实测（`examples/doubao_probe.rs`，`*.duration` 资源）：
@@ -184,7 +183,6 @@ struct TranscriptState {
     close_reason: String,
     error: Option<SttError>,
     frame_count: u64,
-    last_frame_at: Option<Instant>,
     /// 最近一次收到对端任何消息（含 Ping / Pong）的墙上时刻；建连时初始化
     last_inbound_at: Option<SystemTime>,
     /// 发出全量请求后服务端是否回过二进制帧
@@ -234,6 +232,10 @@ impl TranscriptState {
         }
         if result.audio_duration_ms > 0 {
             self.audio_duration_ms = self.audio_duration_ms.max(result.audio_duration_ms);
+        }
+        // 空回执和只携带音频统计的末包不修订前一帧正文。
+        if result.text.is_empty() && result.utterances.is_empty() {
+            return;
         }
         if !result.text.is_empty() {
             self.server_text = result.text.clone();
@@ -580,62 +582,45 @@ impl DoubaoSession {
         Err(SttError::new(ErrorKind::Network, reason, "重新开始录音"))
     }
 
-    /// 发送末包并收尾；中途已出错则返回归一化错误。
-    ///
-    /// `quiet` 只适用于实时录音。批量识别传 `None`，一直等到服务端末包或 `timeout`，
-    /// 避免音频里的长停顿被误判为结果已收完。
-    pub async fn finish(mut self, timeout: Duration, quiet: Option<Duration>) -> Result<FinishOutcome, SttError> {
-        let mut frames_before_last = None;
+    /// 只能由服务端末包确认完整性，两个结果帧之间的静默没有结束语义。
+    pub async fn finish(mut self, timeout: Duration) -> Result<FinishOutcome, SttError> {
+        let baseline = self.shared.lock().frame_count;
         if self.check_alive().is_ok() {
             let tail = std::mem::take(&mut self.buffer);
-            if let Err(error) = self.send_audio(&tail, true).await {
-                self.close().await;
-                return Err(error);
-            }
-            let baseline = self.shared.lock().frame_count;
-            frames_before_last = Some(baseline);
-            let deadline = Instant::now() + timeout;
+            self.send_audio(&tail, true).await?;
+            let deadline = tokio::time::Instant::now() + timeout;
             loop {
+                // 先登记通知再检查状态，避免末包恰好在两者之间到达。
                 let notified = self.shared.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 {
                     let state = self.shared.lock();
                     if state.server_final || state.closed || state.error.is_some() {
                         break;
                     }
-                    if quiet.is_some_and(|quiet| {
-                        state.frame_count > baseline
-                            && state.last_frame_at.map(|t| t.elapsed() >= quiet).unwrap_or(false)
-                    }) {
-                        break;
-                    }
                 }
-                let now = Instant::now();
-                if now >= deadline {
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
                     tracing::warn!(connect_id = %self.connect_id, "豆包流式收尾超时，按已收结果返回");
                     break;
                 }
-                let wait = (deadline - now).min(Duration::from_millis(100));
-                let _ = tokio::time::timeout(wait, notified).await;
             }
         }
-        let tail_lost = {
+        let outcome = {
             let state = self.shared.lock();
-            let no_reply = frames_before_last.is_none_or(|before| before == state.frame_count);
-            !state.server_final && (no_reply || state.closed)
+            if let Some(error) = &state.error {
+                return Err(error.clone());
+            }
+            FinishOutcome {
+                text: state.final_text(),
+                audio_duration_ms: state.audio_duration_ms,
+                complete: state.server_final,
+                tail_lost: !state.server_final && (baseline == state.frame_count || state.closed),
+                warning: (!state.server_final).then(|| INCOMPLETE_WARNING.to_string()),
+            }
         };
         self.close().await;
-        let state = self.shared.lock();
-        if let Some(error) = &state.error {
-            return Err(error.clone());
-        }
-        let complete = state.server_final;
-        Ok(FinishOutcome {
-            text: state.final_text(),
-            audio_duration_ms: state.audio_duration_ms,
-            complete,
-            tail_lost,
-            warning: (!complete).then(|| INCOMPLETE_WARNING.to_string()),
-        })
+        Ok(outcome)
     }
 
     /// 用户主动取消：不算失败。
@@ -676,7 +661,6 @@ fn handle_frame(shared: &Shared, data: &[u8], connect_id: &str) -> Option<Partia
         ServerFrame::Unknown => None,
         ServerFrame::Result { is_last, result } => {
             state.frame_count += 1;
-            state.last_frame_at = Some(Instant::now());
             if is_last {
                 state.server_final = true;
             }
@@ -724,7 +708,7 @@ pub async fn transcribe_pcm_with_progress(
     // 批量推流比实时快得多，服务端需要更长时间吐完结果
     let audio_seconds = samples.len() as u64 / sauc::SAMPLE_RATE as u64;
     let timeout = FINISH_TIMEOUT + Duration::from_secs(audio_seconds / 2);
-    session.finish(timeout, None).await
+    session.finish(timeout).await
 }
 
 #[cfg(test)]
@@ -798,7 +782,7 @@ mod tests {
         format!("ws://{address}")
     }
 
-    /// 批量桩：收到音频后先回正文，再延迟发末包；验证批量收尾不会按静默窗口提前结束。
+    /// 批量桩先回中间稿，再延迟发末包。
     async fn delayed_final_stub() -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -911,11 +895,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 批量收尾忽略静默窗口并等待末包() {
+    async fn 批量收尾等待末包() {
         let endpoint = delayed_final_stub().await;
         let mut session = DoubaoSession::connect(&local_config(endpoint), "zh", "", None).await.unwrap();
         session.push(&vec![0i16; sauc::CHUNK_SAMPLES]).await.unwrap();
-        let outcome = session.finish(Duration::from_secs(2), None).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(1), session.finish(Duration::from_secs(6)))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(outcome.text, "完整结果");
         assert!(outcome.complete);
         assert!(outcome.warning.is_none());
@@ -927,10 +914,26 @@ mod tests {
         let mut session = DoubaoSession::connect(&local_config(endpoint), "zh", "", None).await.unwrap();
         // 只送入不足一帧的尾音频，让 finish 发送的唯一音频包得到一次结果帧。
         session.push(&[0i16; 16]).await.unwrap();
-        let outcome = session.finish(Duration::from_secs(2), Some(Duration::from_millis(30))).await.unwrap();
+        let outcome = session.finish(Duration::from_secs(2)).await.unwrap();
         assert_eq!(outcome.text, "你好");
         assert!(!outcome.complete);
         assert_eq!(outcome.warning.as_deref(), Some(INCOMPLETE_WARNING));
+    }
+
+    #[test]
+    fn 只有统计信息的末包不清空已收到的尾句() {
+        let mut state = TranscriptState::default();
+        state.apply_result(sauc::ResultFrame {
+            text: "前文尾句".into(),
+            utterances: vec![
+                sauc::Utterance { text: "前文".into(), definite: true, ..Default::default() },
+                sauc::Utterance { text: "尾句".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        });
+        state.apply_result(sauc::ResultFrame { audio_duration_ms: 850, ..Default::default() });
+        assert_eq!(state.final_text(), "前文尾句");
+        assert_eq!(state.audio_duration_ms, 850);
     }
 
     #[test]
