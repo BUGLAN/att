@@ -34,6 +34,8 @@ type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// 建连超时：超时按 network/可重试处理
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 写入停滞时放弃连接，采集仍在后台继续。
+const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 /// 流式收尾：硬超时与「收到结果后静默多久算收完」
 pub const FINISH_TIMEOUT: Duration = Duration::from_secs(6);
 pub const FINISH_QUIET: Duration = Duration::from_millis(1200);
@@ -481,9 +483,7 @@ impl DoubaoSession {
         *self.shared.on_partial.lock().unwrap_or_else(|e| e.into_inner()) = on_partial;
         let uid = format!("att-desktop-{}", &self.connect_id[..8]);
         let payload = sauc::build_bigmodel_request(&uid, language, context, &config.hotwords, config.end_window_size);
-        if let Err(error) = self.writer.send(Message::binary(sauc::build_full_client_request(&payload))).await {
-            return Err(SttError::new(ErrorKind::Network, format!("发送请求失败（{error}）"), "重新开始录音"));
-        }
+        self.send_frame(Message::binary(sauc::build_full_client_request(&payload)), "识别请求").await?;
         self.begun = true;
         Ok(())
     }
@@ -491,10 +491,7 @@ impl DoubaoSession {
     /// 发一个 WebSocket Ping（预热连接的心跳）：对端回的 Pong 会刷新 [`Self::idle_for`]。
     pub async fn ping(&mut self) -> Result<(), SttError> {
         self.check_alive()?;
-        self.writer
-            .send(Message::Ping(Vec::new().into()))
-            .await
-            .map_err(|error| SttError::new(ErrorKind::Network, format!("心跳发送失败（{error}）"), ""))
+        self.send_frame(Message::Ping(Vec::new().into()), "心跳").await
     }
 
     /// 距上次收到对端任何消息过了多久（墙上时钟：系统睡眠的时间也算，醒来后据此发现连接早断了）。
@@ -570,14 +567,17 @@ impl DoubaoSession {
     async fn send_audio(&mut self, pcm: &[i16], last: bool) -> Result<(), SttError> {
         // 读任务可能在 send 返回前就拿到响应，先登记本帧允许确认的上界。
         self.shared.lock().sent_samples += pcm.len();
-        if let Err(error) = self.writer.send(Message::binary(sauc::build_audio_request(pcm, last))).await {
-            let state = self.shared.lock();
-            if state.closed || state.error.is_some() {
-                return Err(state.closed_error());
-            }
-            return Err(SttError::new(ErrorKind::Network, format!("发送音频失败（{error}）"), "重新开始录音"));
-        }
-        Ok(())
+        self.send_frame(Message::binary(sauc::build_audio_request(pcm, last)), "音频").await
+    }
+
+    async fn send_frame(&mut self, message: Message, name: &str) -> Result<(), SttError> {
+        let reason = match tokio::time::timeout(WRITE_TIMEOUT, self.writer.send(message)).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => format!("发送{name}失败（{error}）"),
+            Err(_) => format!("发送{name}超时"),
+        };
+        self.check_alive()?;
+        Err(SttError::new(ErrorKind::Network, reason, "重新开始录音"))
     }
 
     /// 发送末包并收尾；中途已出错则返回归一化错误。

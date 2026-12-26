@@ -2293,6 +2293,8 @@ const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(5);
 const FIRST_CONNECT_ATTEMPTS: u32 = 3;
 /// 松开之后还允许重连多久（断网时别让用户干等在「轉」）；到点按已有文字收尾，音频照常保存。
 const RECONNECT_AFTER_RELEASE: Duration = Duration::from_secs(10);
+/// bigmodel_async 静音时没有新文本，靠 WebSocket 来帧（包括 Pong）判断连接是否存活。
+const STREAM_PING_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 第 `failures` 次连续失败后隔多久再连。
 fn reconnect_delay(failures: u32) -> Duration {
@@ -2615,7 +2617,7 @@ async fn streaming_task(
         }
         let _ = app.emit("recording:partial", json!({ "text": text }));
     });
-    streaming_session(id, config, language, warm, audio_rx, cancel_rx, on_text, tx).await;
+    streaming_session(id, config, language, warm, audio_rx, cancel_rx, on_text, tx, STREAM_PING_INTERVAL).await;
 }
 
 /// 出字进度：识别回调与会话任务共用。
@@ -2694,6 +2696,16 @@ impl StreamRun {
         Ok(())
     }
 
+    async fn heartbeat(&mut self, stale: Duration) -> Result<(), StreamError> {
+        let Some(StreamingSession::Doubao(session)) = self.session.as_mut() else { return Ok(()) };
+        session.check_alive()?;
+        if session.idle_for() >= stale {
+            return Err(StreamError { message: "豆包语音连接未响应心跳".into(), transient: true });
+        }
+        session.ping().await?;
+        Ok(())
+    }
+
     /// 新建一条连接，从最近的定稿处重新识别。
     fn reconnect(&mut self) {
         self.retry_at = None;
@@ -2759,7 +2771,10 @@ impl StreamRun {
                 _ => None,
             };
             let unused = self.reused && session.current_text().trim().is_empty();
-            tokio::spawn(session.cancel());
+            // 豆包读任务随连接丢弃，避免旧连接迟到的回包更新新连接的字幕。
+            if !matches!(session, StreamingSession::Doubao(_)) {
+                tokio::spawn(session.cancel());
+            }
             if let Some(prefix) = prefix {
                 self.advance_prefix(prefix);
                 if ended && self.may_reconnect() {
@@ -2850,8 +2865,11 @@ async fn streaming_session(
     mut cancel_rx: oneshot::Receiver<()>,
     on_text: StreamingCallback,
     tx: mpsc::UnboundedSender<Cmd>,
+    ping_interval: Duration,
 ) {
     let started = Instant::now();
+    let mut heartbeat = tokio::time::interval(ping_interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // 出字耗时埋点（距会话开始 ≈ 按下）：建连就绪 / 首字 / 松开后收尾，会话结束打一行汇总
     let mut ready_at: Option<Duration> = None;
     let mut reused_any = false;
@@ -2934,6 +2952,16 @@ async fn streaming_session(
             // 等回执期间保证循环被唤醒（音频已停时没有别的事件）
             _ = tokio::time::sleep(WARM_ACK_POLL), if run.ack_deadline.is_some() => {}
             _ = &mut cancel_rx => break None,
+            _ = heartbeat.tick(), if matches!(run.session, Some(StreamingSession::Doubao(_))) => {
+                tokio::select! {
+                    _ = &mut cancel_rx => break None,
+                    result = run.heartbeat(ping_interval * 3) => {
+                        if let Err(error) = result {
+                            run.interrupted(error);
+                        }
+                    }
+                }
+            }
             _ = async { tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now).into()).await }, if retry_at.is_some() => {
                 run.reconnect();
             }
@@ -2945,7 +2973,12 @@ async fn streaming_session(
                         run.reused = from_warm;
                         reused_any |= from_warm;
                         run.connected_once = true;
-                        if let Err(error) = run.push_rest().await {
+                        heartbeat.reset();
+                        let pushed = tokio::select! {
+                            _ = &mut cancel_rx => break None,
+                            result = run.push_rest() => result,
+                        };
+                        if let Err(error) = pushed {
                             run.interrupted(error);
                             continue;
                         }
@@ -2970,8 +3003,13 @@ async fn streaming_session(
             chunk = audio_rx.recv(), if run.released.is_none() => match chunk {
                 Some(pcm) => {
                     run.all.extend_from_slice(&pcm);
-                    if let Err(error) = run.push_rest().await {
-                        run.interrupted(error);
+                    tokio::select! {
+                        _ = &mut cancel_rx => break None,
+                        result = run.push_rest() => {
+                            if let Err(error) = result {
+                                run.interrupted(error);
+                            }
+                        }
                     }
                 }
                 None => run.released = Some(Instant::now()),
@@ -2981,9 +3019,18 @@ async fn streaming_session(
 
     // 取消也带回已收的音频与文字：用户取消时由 Actor 丢弃，看门狗超时时据此保存
     let cancelled = finished.is_none();
+    if cancelled {
+        // 写入阻塞时采集端可能还有积压。看门狗取消也要带回已经采集的尾音。
+        audio_rx.close();
+        while let Ok(chunk) = audio_rx.try_recv() {
+            run.all.extend_from_slice(&chunk);
+        }
+    }
     let (text, error) = finished.unwrap_or_else(|| (run.shown(), None));
     if let Some(session) = run.session.take() {
-        session.cancel().await;
+        if !matches!(session, StreamingSession::Doubao(_)) || !cancelled {
+            session.cancel().await;
+        }
     }
     let ms = |d: Option<Duration>| d.map(|d| format!("{}ms", d.as_millis())).unwrap_or_else(|| "-".into());
     tracing::info!(
@@ -3326,6 +3373,12 @@ mod tests {
         Dead,
         /// 全量请求回一个空结果帧当回执，音频包回带文字的结果帧，末包回末包结果
         Alive,
+        /// 首次出字后只读原始字节，不再响应 Ping。
+        ReadOnly,
+        /// 只回心跳，直到音频结束才发最终结果。
+        Quiet,
+        /// 首次出字后不再读取任何数据。
+        Blocked,
         /// 与 `Alive` 相同，但始终不回末包。
         NoFinal,
         /// 与 `Alive` 相同，回的是这句话
@@ -3412,6 +3465,26 @@ mod tests {
                         samples.lock().unwrap()[index]
                             .extend(data[8..].chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])));
                         let last = data[1] & 0b0010 != 0;
+                        if matches!(script, StubConn::Quiet) && !last {
+                            continue;
+                        }
+                        if matches!(script, StubConn::ReadOnly | StubConn::Blocked) {
+                            let frame = stub_json_frame(
+                                json!({"result": {"text":"前文", "utterances":[
+                                    {"text":"前文","definite":true,"start_time":0,"end_time":75}
+                                ]}}),
+                                false,
+                            );
+                            ws.send(Message::binary(frame)).await.unwrap();
+                            // 退出 WebSocket 层，否则 tungstenite 会自动回复 Pong。
+                            let mut raw = ws.into_inner();
+                            if matches!(script, StubConn::ReadOnly) {
+                                let _ = tokio::io::copy(&mut raw, &mut tokio::io::sink()).await;
+                            } else {
+                                tokio::time::sleep(Duration::from_secs(15)).await;
+                            }
+                            return;
+                        }
                         if last && matches!(script, StubConn::DropOnLast) {
                             return;
                         }
@@ -3499,8 +3572,17 @@ mod tests {
         });
         audio_tx.send(samples).unwrap();
         drop(audio_tx);
-        let session =
-            streaming_session(7, StreamingConfig::Doubao(config), "zh".into(), warm, audio_rx, cancel_rx, on_text, tx);
+        let session = streaming_session(
+            7,
+            StreamingConfig::Doubao(config),
+            "zh".into(),
+            warm,
+            audio_rx,
+            cancel_rx,
+            on_text,
+            tx,
+            super::STREAM_PING_INTERVAL,
+        );
         tokio::time::timeout(Duration::from_secs(10), session).await.expect("会话应在超时前结束");
         let mut outcome = None;
         while let Ok(cmd) = rx.try_recv() {
@@ -3535,7 +3617,17 @@ mod tests {
         let on_text: StreamingCallback = Arc::new(move |partial: StreamingPartial| {
             sink.lock().unwrap().push(partial.text);
         });
-        let session = tokio::spawn(streaming_session(7, config, "zh".into(), None, audio_rx, cancel_rx, on_text, tx));
+        let session = tokio::spawn(streaming_session(
+            7,
+            config,
+            "zh".into(),
+            None,
+            audio_rx,
+            cancel_rx,
+            on_text,
+            tx,
+            super::STREAM_PING_INTERVAL,
+        ));
         for chunk in seconds.concat().chunks(1600) {
             audio_tx.send(chunk.to_vec()).unwrap();
             tokio::time::sleep(pace).await;
@@ -3566,6 +3658,133 @@ mod tests {
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
         assert_eq!(received.lock().unwrap()[1], audio.concat(), "断线前后的音频都要重新识别");
         assert!(texts.iter().all(|text| text == "你好世界"), "补识别期间已出的字不能缩回去：{texts:?}");
+    }
+
+    #[tokio::test]
+    async fn 出字后只收不回_录音中恢复并从确认点续传() {
+        let (endpoint, accepted, received) =
+            stub_doubao_counting(vec![StubConn::ReadOnly, StubConn::Says("接上")]).await;
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (_cancel, cancel_rx) = oneshot::channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let session = tokio::spawn(streaming_session(
+            1,
+            StreamingConfig::Doubao(stub_config(endpoint)),
+            "zh".into(),
+            None,
+            audio_rx,
+            cancel_rx,
+            Arc::new(|_| {}),
+            tx,
+            Duration::from_millis(100),
+        ));
+        let a = voiced_second();
+        audio_tx.send(a.clone()).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while accepted.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("松开之前就应重连");
+        let b = vec![666; 16_000];
+        audio_tx.send(b.clone()).unwrap();
+        drop(audio_tx);
+        tokio::time::timeout(Duration::from_secs(3), session).await.unwrap().unwrap();
+        let expected = [a, b].concat();
+        assert_eq!(received.lock().unwrap()[1], expected[1200..]);
+        assert!(matches!(rx.recv().await, Some(Cmd::Connected(1))));
+        let Some(Cmd::Done(1, outcome)) = rx.recv().await else { panic!("录音不应被中断") };
+        assert_eq!(outcome.text, "前文接上");
+        assert_eq!(outcome.samples, expected);
+        assert_eq!(outcome.error, None);
+    }
+
+    #[tokio::test]
+    async fn 长静音只回心跳_不会因为没有新文字重连() {
+        let (endpoint, accepted) = stub_doubao(vec![StubConn::Quiet]).await;
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (_cancel, cancel_rx) = oneshot::channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let session = tokio::spawn(streaming_session(
+            1,
+            StreamingConfig::Doubao(stub_config(endpoint)),
+            "zh".into(),
+            None,
+            audio_rx,
+            cancel_rx,
+            Arc::new(|_| {}),
+            tx,
+            Duration::from_millis(100),
+        ));
+        audio_tx.send(vec![0; 16000]).unwrap();
+        assert!(matches!(rx.recv().await, Some(Cmd::Connected(1))));
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        audio_tx.send(voiced_second()).unwrap();
+        drop(audio_tx);
+        tokio::time::timeout(Duration::from_secs(3), session).await.unwrap().unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        let Some(Cmd::Done(1, outcome)) = rx.recv().await else { panic!("缺少录音结果") };
+        assert_eq!(outcome.text, "你好世界");
+        assert_eq!(outcome.error, None);
+    }
+
+    #[tokio::test]
+    async fn 服务端不再读取_写入有超时且可重连() {
+        let (endpoint, _) = stub_doubao(vec![StubConn::Blocked]).await;
+        let mut session = doubao::DoubaoSession::connect(&stub_config(endpoint), "zh", "", None).await.unwrap();
+        let block = voiced_second();
+        let error = tokio::time::timeout(Duration::from_secs(9), async {
+            for _ in 0..1024 {
+                if let Err(error) = session.push(&block).await {
+                    return error;
+                }
+            }
+            panic!("未触发 TCP 发送背压")
+        })
+        .await
+        .expect("写入不应无限等待");
+        assert!(error.info.kind.is_transient());
+        assert!(error.to_string().contains("发送音频超时"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn 服务端不再读取_补发卡住时可以立即取消() {
+        let (endpoint, _) = stub_doubao(vec![StubConn::Blocked]).await;
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (ready, mut first) = mpsc::unbounded_channel();
+        let session = tokio::spawn(streaming_session(
+            1,
+            StreamingConfig::Doubao(stub_config(endpoint)),
+            "zh".into(),
+            None,
+            audio_rx,
+            cancel_rx,
+            Arc::new(move |_| {
+                let _ = ready.send(());
+            }),
+            tx,
+            super::STREAM_PING_INTERVAL,
+        ));
+        let count = 8 * 1024 * 1024;
+        audio_tx.send(vec![1000; count]).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), first.recv()).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        audio_tx.send(vec![226; 320]).unwrap();
+        cancel_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), session).await.expect("不能等到写入超时才取消").unwrap();
+        let mut done = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let Cmd::Done(1, outcome) = cmd {
+                done = Some(outcome);
+            }
+        }
+        let outcome = done.unwrap();
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.samples.len(), count + 320);
+        assert_eq!(outcome.samples.last(), Some(&226));
     }
 
     #[tokio::test]
