@@ -459,21 +459,68 @@ impl RecordRepo {
     }
 
     /// 删除记录 + 对应音频（音频路径必须落在 audio_dir 内，防路径穿越）。
+    ///
+    /// 要么都删掉，要么都留着：任一文件删不掉（Windows 上被其他程序占用）时返回 [`RecordError::Io`]，
+    /// 记录、录音与索引都恢复到删除前，解除占用后可以重试。
     pub fn delete(&self, id: &str) -> Result<(), RecordError> {
+        self.delete_with(id, |from, to| std::fs::rename(from, to), |path| std::fs::remove_file(path))
+    }
+
+    /// [`delete`](Self::delete) 的实现；改名、删除两个文件操作由参数传入，测试借此让其中一步失败。
+    ///
+    /// 录音先改名：被占用的文件改不了名，在动记录之前就能发现；之后任何一步失败都能把名字改回来。
+    fn delete_with(
+        &self,
+        id: &str,
+        rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+        remove: impl Fn(&Path) -> std::io::Result<()>,
+    ) -> Result<(), RecordError> {
         if !is_safe_identifier(id) {
             return Err(RecordError::NotFound);
         }
         let mut index = self.guard();
         let path = self.record_path(id);
-        let record: Record = json_store::read_json_file(&path).map_err(|_| RecordError::NotFound)?;
-        if !record.audio_path.is_empty() {
-            let audio = self.resolve_audio_path(&record.audio_path);
-            if audio.starts_with(&self.audio_dir) && audio.is_file() {
-                let _ = std::fs::remove_file(&audio);
+        let original = std::fs::read(&path).map_err(|error| delete_error("记录文件", error))?;
+        let record: Record = json_store::read_json_file(&path).map_err(|error| delete_error("记录文件", error))?;
+
+        // （录音, 待删名）
+        let mut staged = None;
+        let audio = self.resolve_audio_path(&record.audio_path);
+        if !record.audio_path.is_empty() && audio.starts_with(&self.audio_dir) {
+            let pending = pending_delete_path(&audio);
+            if is_existing_file(&audio).map_err(|error| delete_error("录音文件", error))? {
+                rename(&audio, &pending).map_err(|error| delete_error("录音文件", error))?;
+                staged = Some((audio, pending));
+            } else if is_existing_file(&pending).map_err(|error| delete_error("录音文件", error))? {
+                // 上次删除失败、名字也没能改回来：这次接着删
+                staged = Some((audio, pending));
             }
         }
+        let unstage = || {
+            if let Some((audio, pending)) = &staged {
+                if let Err(error) = rename(pending, audio) {
+                    tracing::error!("删除失败后录音没能改回原名，重试删除时一并处理 {}: {error}", pending.display());
+                }
+            }
+        };
+
         index.before_write();
-        std::fs::remove_file(&path).map_err(|_| RecordError::NotFound)?;
+        if let Err(error) = remove(&path) {
+            unstage();
+            return Err(delete_error("记录文件", error));
+        }
+        if let Some((_, pending)) = &staged {
+            if let Err(error) = remove(pending) {
+                // 改名之后才被占用：录音还在，把记录原样写回去
+                unstage();
+                let restored = json_store::write_bytes_atomic(&path, &original);
+                index.invalidate();
+                restored.map_err(|restore| {
+                    std::io::Error::new(restore.kind(), format!("录音文件无法删除：{error}；记录写回失败：{restore}"))
+                })?;
+                return Err(delete_error("录音文件", error));
+            }
+        }
         index.after_write(|records| records.retain(|r| r.id != id));
         Ok(())
     }
@@ -584,6 +631,30 @@ impl RecordRepo {
         record.updated_at = now_rfc3339();
         self.write_locked(&mut index, &record)
     }
+}
+
+/// 删除过程中录音的临时名：同目录 `<文件名>.deleting`。
+fn pending_delete_path(audio: &Path) -> PathBuf {
+    let mut name = audio.as_os_str().to_os_string();
+    name.push(".deleting");
+    PathBuf::from(name)
+}
+
+/// 文件是否存在；读不到状态（权限等）时返回错误，不当成不存在。
+fn is_existing_file(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// 删除记录时的文件错误：只有文件确实不在才算「记录不存在」，其余写明是哪个文件、什么原因。
+fn delete_error(what: &str, error: std::io::Error) -> RecordError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return RecordError::NotFound;
+    }
+    RecordError::Io(std::io::Error::new(error.kind(), format!("{what}无法删除：{error}")))
 }
 
 /// 生成新记录 id（UUID v4，保持文件名安全且不依赖时间精度）。
@@ -985,6 +1056,170 @@ mod tests {
         let other = RecordRepo::new(&dir);
         other.insert(sample("rec-3", "另一实例写入")).unwrap();
         assert_eq!(search(&repo, "另一实例", "all", false).1, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 占用一个文件，让它删不掉、也改不了名；丢弃时解除。
+    /// Windows 用不允许共享删除的只读句柄；其他平台没有这种语义，把所在目录设为只读得到同样的失败。
+    struct Occupied {
+        #[cfg(windows)]
+        _handle: std::fs::File,
+        #[cfg(unix)]
+        dir: PathBuf,
+    }
+
+    impl Occupied {
+        #[cfg(windows)]
+        fn new(path: &Path) -> Self {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            Self { _handle: std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap() }
+        }
+
+        #[cfg(unix)]
+        fn new(path: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            Self { dir }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Occupied {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// 一条带录音的记录；返回（记录文件, 录音文件）。
+    fn insert_with_audio(repo: &RecordRepo, id: &str) -> (PathBuf, PathBuf) {
+        let audio = repo.audio_dir().join(format!("{id}.flac"));
+        std::fs::write(&audio, b"fLaC").unwrap();
+        repo.insert(Record { audio_path: format!("{id}.flac"), ..sample(id, "占用测试") }).unwrap();
+        assert_eq!(repo.load_all().0.len(), 1, "先建立索引");
+        (repo.record_path(id), audio)
+    }
+
+    fn listed(repo: &RecordRepo) -> Vec<String> {
+        repo.load_all().0.into_iter().map(|record| record.id).collect()
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn 删除_录音被占用时报io失败_记录与录音都保留_解除后可重试() {
+        let (repo, dir) = repo("delete-audio-busy");
+        let (json, audio) = insert_with_audio(&repo, "rec-busy");
+        let occupied = Occupied::new(&audio);
+        let result = repo.delete("rec-busy");
+        drop(occupied);
+        assert!(matches!(result, Err(RecordError::Io(_))), "{result:?}");
+        assert!(json.is_file() && audio.is_file(), "两个文件都要保留");
+        assert_eq!(listed(&repo), ["rec-busy"]);
+        assert!(repo.audio_file("rec-busy").unwrap().is_some(), "录音仍能播放");
+
+        repo.delete("rec-busy").unwrap();
+        assert!(listed(&repo).is_empty());
+        assert!(file_names(repo.records_dir()).is_empty() && file_names(repo.audio_dir()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 删除_记录被占用时报io失败_记录与录音都保留_解除后可重试() {
+        let (repo, dir) = repo("delete-json-busy");
+        let (json, audio) = insert_with_audio(&repo, "rec-busy");
+        let occupied = Occupied::new(&json);
+        let result = repo.delete("rec-busy");
+        drop(occupied);
+        assert!(matches!(result, Err(RecordError::Io(_))), "不能报成记录不存在：{result:?}");
+        assert!(json.is_file() && audio.is_file(), "两个文件都要保留");
+        assert_eq!(listed(&repo), ["rec-busy"]);
+
+        repo.delete("rec-busy").unwrap();
+        assert!(listed(&repo).is_empty());
+        assert!(file_names(repo.records_dir()).is_empty() && file_names(repo.audio_dir()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 删除_记录这一步失败_录音改回原名() {
+        let (repo, dir) = repo("delete-json-step");
+        let (json, audio) = insert_with_audio(&repo, "rec-step");
+        let denied = |path: &Path| -> std::io::Result<()> {
+            assert_eq!(path, json, "记录没删掉之前不能去删录音");
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        };
+        let result = repo.delete_with("rec-step", |from, to| std::fs::rename(from, to), denied);
+        assert!(matches!(result, Err(RecordError::Io(_))), "{result:?}");
+        assert!(json.is_file());
+        assert_eq!(std::fs::read(&audio).unwrap(), b"fLaC");
+        assert_eq!(file_names(repo.audio_dir()), ["rec-step.flac"], "不留待删名");
+        assert_eq!(listed(&repo), ["rec-step"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 删除_改名之后录音才被占用_记录原样写回_重试成功() {
+        let (repo, dir) = repo("delete-audio-step");
+        let (json, audio) = insert_with_audio(&repo, "rec-step");
+        let before = std::fs::read(&json).unwrap();
+        let result = repo.delete_with(
+            "rec-step",
+            |from, to| std::fs::rename(from, to),
+            |path| match path == json {
+                true => std::fs::remove_file(path),
+                false => Err(std::io::ErrorKind::PermissionDenied.into()),
+            },
+        );
+        assert!(matches!(result, Err(RecordError::Io(_))), "{result:?}");
+        assert_eq!(std::fs::read(&json).unwrap(), before, "记录逐字节还原");
+        assert_eq!(std::fs::read(&audio).unwrap(), b"fLaC");
+        assert_eq!(listed(&repo), ["rec-step"], "索引与磁盘一致");
+
+        repo.delete("rec-step").unwrap();
+        assert!(listed(&repo).is_empty());
+        assert!(file_names(repo.records_dir()).is_empty() && file_names(repo.audio_dir()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 删除_录音没能改回原名_重试时一并删掉() {
+        let (repo, dir) = repo("delete-unstage");
+        let (json, audio) = insert_with_audio(&repo, "rec-step");
+        let result = repo.delete_with(
+            "rec-step",
+            |from, to| match from == audio {
+                true => std::fs::rename(from, to),
+                false => Err(std::io::ErrorKind::PermissionDenied.into()),
+            },
+            |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+        );
+        assert!(matches!(result, Err(RecordError::Io(_))), "{result:?}");
+        assert!(json.is_file());
+        assert_eq!(file_names(repo.audio_dir()), ["rec-step.flac.deleting"], "录音内容还在");
+
+        repo.delete("rec-step").unwrap();
+        assert!(listed(&repo).is_empty());
+        assert!(file_names(repo.audio_dir()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 删除_录音已不在时照常删记录_记录不存在才是not_found() {
+        let (repo, dir) = repo("delete-no-audio");
+        let (json, audio) = insert_with_audio(&repo, "rec-lost");
+        std::fs::remove_file(&audio).unwrap();
+        repo.delete("rec-lost").unwrap();
+        assert!(!json.exists() && listed(&repo).is_empty());
+        assert!(matches!(repo.delete("rec-lost"), Err(RecordError::NotFound)));
+
+        repo.insert(sample("rec-text", "没有录音")).unwrap();
+        repo.delete("rec-text").unwrap();
+        assert!(listed(&repo).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

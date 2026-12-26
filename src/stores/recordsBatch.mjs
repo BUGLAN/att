@@ -5,15 +5,27 @@ export function retainVisibleRecordIds(selectedIds, records) {
   return new Set([...selectedIds].filter((id) => visible.has(id)))
 }
 
+/** 后端回 404：记录已经不在（其他端删过），与文件删不掉（500）区分开 */
+export function isRecordMissing(error) {
+  return error?.status === 404
+}
+
+/** failedReason：第一条删除失败的原因（后端文案，没有失败时为空串） */
 export function summarizeRecordDeleteResults(ids, results) {
   const deletedIds = []
+  const missingIds = []
   const failedIds = []
+  let failedReason = ''
   ids.forEach((id, index) => {
-    if (results[index]?.status === 'fulfilled') {
+    const result = results[index]
+    if (result?.status === 'fulfilled') {
       deletedIds.push(id)
+    } else if (isRecordMissing(result?.reason)) {
+      missingIds.push(id)
     } else {
       failedIds.push(id)
+      failedReason ||= result?.reason?.message || ''
     }
   })
-  return { deletedIds, failedIds }
+  return { deletedIds, missingIds, failedIds, failedReason }
 }

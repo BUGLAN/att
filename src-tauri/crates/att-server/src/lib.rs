@@ -2438,6 +2438,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn records_删除_文件删不掉500并写明原因_不存在404() {
+        let state = test_state("delete-errors").await;
+        insert_audio_record(&state.core, "rec-audio");
+        // 待删名被一个非空目录占着：各平台上录音都改不了名
+        let blocker = state.core.records.audio_dir().join("rec-audio.flac.deleting");
+        std::fs::create_dir_all(blocker.join("x")).unwrap();
+        let (status, error) = request_with_body(&state, "DELETE", "/api/records/rec-audio", json!({})).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+        assert!(error["detail"].as_str().unwrap().contains("录音文件无法删除"), "{error}");
+        assert_eq!(get_json(&state, "/api/records/rec-audio").await.0, StatusCode::OK);
+        assert!(state.core.records.audio_file("rec-audio").unwrap().is_some(), "录音还在");
+
+        std::fs::remove_dir_all(&blocker).unwrap();
+        let (status, _) = request_with_body(&state, "DELETE", "/api/records/rec-audio", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = request_with_body(&state, "DELETE", "/api/records/rec-audio", json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn records_重新识别_成功覆盖原文并记下引擎与语言() {
         let (base, _requests) = att_core::llm::testing::stub_routes(vec![att_core::llm::testing::StubRoute::json(
             "POST /v1/tools/asr",

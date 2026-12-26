@@ -92,12 +92,21 @@ test('记录集选择：筛选或翻页后只保留当前页可见项', () => {
   assert.deepEqual([...selected], ['a', 'b', 'old'], '返回新集合，不修改原选择')
 })
 
-test('批量删除：按 allSettled 结果区分成功与失败项', () => {
-  const summary = summarizeRecordDeleteResults(['a', 'b', 'c'], [
+test('批量删除：按 allSettled 结果区分成功、已不存在与删不掉的', () => {
+  const rejected = (status, message) => ({ status: 'rejected', reason: Object.assign(new Error(message), { status }) })
+  const summary = summarizeRecordDeleteResults(['a', 'b', 'c', 'd', 'e'], [
     { status: 'fulfilled' },
-    { status: 'rejected', reason: new Error('删除失败') },
-    { status: 'fulfilled' }
+    rejected(500, '录音文件无法删除：文件被占用'),
+    rejected(404, '记录不存在'),
+    { status: 'fulfilled' },
+    rejected(undefined, '无法连接后端服务')
   ])
-  assert.deepEqual(summary, { deletedIds: ['a', 'c'], failedIds: ['b'] })
+  assert.deepEqual(summary, {
+    deletedIds: ['a', 'd'],
+    missingIds: ['c'],
+    failedIds: ['b', 'e'],
+    failedReason: '录音文件无法删除：文件被占用'
+  })
+  assert.equal(summarizeRecordDeleteResults(['a'], [{ status: 'fulfilled' }]).failedReason, '')
 })
 

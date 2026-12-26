@@ -3,6 +3,7 @@ import { useRecordsStore } from '@/stores/records'
 import { useAppStore } from '@/stores/app'
 import { useOptimizationStreamStore } from '@/stores/optimizationStream'
 import { useElectron } from './useElectron'
+import { isRecordMissing } from '@/stores/recordsBatch.mjs'
 import { buildExportFilename, downloadFromUrl } from '@/utils/exportDownload.mjs'
 import {
   RETRANSCRIBE_MAX_WAIT_MS,
@@ -43,7 +44,11 @@ export function useRecords() {
       await recordsStore.deleteRecord(id)
       appStore.showToast('记录已删除')
     } catch (error) {
-      appStore.showToast('删除记录失败')
+      if (isRecordMissing(error)) {
+        appStore.showToast('记录已不存在', { tone: 'warn' })
+      } else {
+        appStore.showToast(`删除记录失败：${error.message}`, { tone: 'error', duration: 6000 })
+      }
       throw error
     }
   }

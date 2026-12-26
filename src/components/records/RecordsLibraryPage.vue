@@ -370,15 +370,18 @@ async function confirmDelete() {
   if (!ids.length) {
     return
   }
-  const { deletedIds, failedIds } = await recordsStore.deleteRecords(ids)
+  const { deletedIds, missingIds, failedIds, failedReason } = await recordsStore.deleteRecords(ids)
   if (deletedIds.length) {
     appStore.showToast(deletedIds.length > 1 ? `已删除 ${deletedIds.length} 条记录` : '记录已删除', { tone: 'success' })
   }
-  if (failedIds.length) {
-    appStore.showToast(`${failedIds.length} 条记录删除失败`, { tone: 'error' })
+  if (missingIds.length) {
+    appStore.showToast(`${missingIds.length} 条记录已不存在`, { tone: 'warn' })
   }
-  const deleted = new Set(deletedIds)
-  selectedIds.value = new Set([...selectedIds.value].filter((id) => !deleted.has(id)))
+  if (failedIds.length) {
+    appStore.showToast(`${failedIds.length} 条记录删除失败：${failedReason}`, { tone: 'error', duration: 6000 })
+  }
+  const gone = new Set([...deletedIds, ...missingIds])
+  selectedIds.value = new Set([...selectedIds.value].filter((id) => !gone.has(id)))
   if (!failedIds.length && selectMode.value && ids.length > 1) {
     selectMode.value = false
   }

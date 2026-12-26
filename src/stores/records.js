@@ -1,7 +1,7 @@
 ﻿import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { useElectron } from '@/composables/useElectron'
-import { summarizeRecordDeleteResults } from './recordsBatch.mjs'
+import { isRecordMissing, summarizeRecordDeleteResults } from './recordsBatch.mjs'
 
 export const useRecordsStore = defineStore('records', () => {
   const { api, tray } = useElectron()
@@ -53,29 +53,34 @@ export const useRecordsStore = defineStore('records', () => {
     }
   }
 
+  function dropRecords(ids) {
+    const dropped = new Set(ids)
+    records.value = records.value.filter((record) => !dropped.has(record.id))
+    syncTrayMenu()
+  }
+
   async function deleteRecord(id) {
     try {
       await api.deleteRecord(id)
-      records.value = records.value.filter((record) => record.id !== id)
-      syncTrayMenu()
+      dropRecords([id])
     } catch (e) {
       console.error('Failed to delete record:', e)
+      if (isRecordMissing(e)) {
+        dropRecords([id])
+      }
       throw e
     }
   }
 
   async function deleteRecords(ids) {
     const results = await Promise.allSettled(ids.map((id) => api.deleteRecord(id)))
-    const { deletedIds, failedIds } = summarizeRecordDeleteResults(ids, results)
-    const deleted = new Set(deletedIds)
-    records.value = records.value.filter((record) => !deleted.has(record.id))
-    syncTrayMenu()
+    const summary = summarizeRecordDeleteResults(ids, results)
+    dropRecords([...summary.deletedIds, ...summary.missingIds])
 
-    if (failedIds.length) {
-      const firstFailure = results.find((result) => result.status === 'rejected')
-      console.error('Failed to delete records:', firstFailure?.reason)
+    if (summary.failedIds.length) {
+      console.error('Failed to delete records:', summary.failedReason)
     }
-    return { deletedIds, failedIds }
+    return summary
   }
 
   async function optimizeRecord(id) {
