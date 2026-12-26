@@ -13,8 +13,10 @@ import { api } from '@/api/client'
 import { useElectron } from '@/composables/useElectron'
 import { useSettingsStore } from '@/stores/settings'
 import {
+  CANCEL_UNCONFIRMED,
   buildTranscribeRequest,
   clearFinishedQueueItems,
+  createUnconfirmedJobs,
   defaultTranscribeEngine,
   describeJobProgress,
   enqueuePaths,
@@ -81,7 +83,6 @@ export function useFileTranscribe() {
   }
 
   let queueRunning = false
-  let currentJobId = ''
   // 轮询等待可被「取消」提前唤醒
   let wakePoll = null
 
@@ -96,6 +97,13 @@ export function useFileTranscribe() {
       wakePoll = done
     })
   }
+
+  // 取消没能确认的任务：同一文件再次提交前要先确认它已经结束
+  const unconfirmedJobs = createUnconfirmedJobs({
+    getJob: api.getTranscribeJob,
+    cancelJob: api.cancelTranscribeJob,
+    delay: pollDelay
+  })
 
   // 设置是异步加载的，之后用户也可能去设置页换引擎：没手动选过就一直跟随
   watch(() => settingsStore.settings.asr_provider, (provider) => {
@@ -233,9 +241,11 @@ export function useFileTranscribe() {
       getJob: api.getTranscribeJob,
       onState: applyJobState,
       onPollError: () => {
-        statusText.value = '暂时无法读取转写进度，正在重试…'
+        statusText.value = cancelRequested.value
+          ? '取消还没确认，正在重试…'
+          : '暂时无法读取转写进度，正在重试…'
       },
-      cancelJob: sendCancel,
+      cancelJob: api.cancelTranscribeJob,
       cancelRequested: () => cancelRequested.value,
       delay: pollDelay,
       onCancel: (reason) => {
@@ -253,25 +263,14 @@ export function useFileTranscribe() {
     throw new Error(job.error || '转写任务失败')
   }
 
-  async function sendCancel(jobId) {
-    try {
-      await api.cancelTranscribeJob(jobId)
-    } catch (err) {
-      // 任务已结束或过期（404）：轮询会拿到最终状态，这里不再报错
-    }
-  }
-
-  /** 取消正在转写的文件：任务在下一个检查点退出，排队中的文件随后继续。 */
-  async function cancelCurrent() {
+  /** 取消正在转写的文件：由轮询发出取消并等确认，任务在下一个检查点退出，排队中的文件随后继续。 */
+  function cancelCurrent() {
     if (!isBusy.value || cancelRequested.value) {
       return
     }
     cancelRequested.value = true
     progressInfo.value = { ...progressInfo.value, label: '正在取消…' }
     statusText.value = '正在取消…'
-    if (currentJobId) {
-      await sendCancel(currentJobId)
-    }
     wakePoll?.()
   }
 
@@ -307,7 +306,6 @@ export function useFileTranscribe() {
       statusText.value = ''
       progressInfo.value = { percent: null, label: '' }
       cancelRequested.value = false
-      currentJobId = ''
     }
   }
 
@@ -332,7 +330,6 @@ export function useFileTranscribe() {
     filePath.value = path
     error.value = ''
     cancelRequested.value = false
-    currentJobId = ''
     progressInfo.value = { percent: null, label: '正在提交转写…' }
     statusText.value = '正在提交转写…'
 
@@ -362,7 +359,12 @@ export function useFileTranscribe() {
       }
     }
 
+    let jobId = ''
     try {
+      if (unconfirmedJobs.has(request.path)) {
+        statusText.value = '正在确认上一次转写已停止…'
+        await unconfirmedJobs.settle(request.path)
+      }
       const payload = await submitTranscribeRequest({
         submit: () => api.transcribeFile(request),
         cancelRequested: () => cancelRequested.value,
@@ -375,12 +377,9 @@ export function useFileTranscribe() {
         return { status: 'cancelled', error: '' }
       }
       if (isAsyncJobAccepted(payload)) {
-        currentJobId = payload.job_id
-        // 提交期间（算哈希、探测时长）已经点了取消：拿到任务号立刻取消
-        if (cancelRequested.value) {
-          await sendCancel(currentJobId)
-        }
-        const polled = await pollJobResult(payload.job_id, request.path)
+        // 提交期间（算哈希、探测时长）已经点了取消时，轮询一开始就会发出取消
+        jobId = payload.job_id
+        const polled = await pollJobResult(jobId, request.path)
         if (polled.status === 'cancelled') {
           return { status: 'cancelled', error: '' }
         }
@@ -398,9 +397,10 @@ export function useFileTranscribe() {
       pushHistory(normalized)
       return { status: 'done', error: '' }
     } catch (err) {
+      if (err?.code === CANCEL_UNCONFIRMED) {
+        unconfirmedJobs.add(request.path, jobId)
+      }
       return fail(err?.message || '转写失败，请稍后重试')
-    } finally {
-      currentJobId = ''
     }
   }
 

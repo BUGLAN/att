@@ -4,6 +4,7 @@
  * 覆盖四块：
  * 1. 请求构造与响应归一 —— 与后端 POST /api/transcribe 契约一一对应；
  * 2. 202 异步任务的轮询策略 —— 1s 起步、逐次退避到 5s；进度停滞 15 分钟则取消并等待终态；
+ *    取消 1 分钟内得不到确认就报错结束，旧任务确认结束前同一文件不重新提交；
  * 3. 识别 / 校对进度的展示与多文件排队；
  * 4. 展示格式化 —— 时长、文件名、扩展名预检。
  */
@@ -19,6 +20,8 @@ export const JOB_POLL_INITIAL_DELAY_MS = 1000
 export const JOB_POLL_MAX_DELAY_MS = 5000
 export const JOB_POLL_MAX_WAIT_MS = 15 * 60 * 1000
 export const JOB_CANCEL_POLL_DELAY_MS = 400
+// 取消后连续这么久没能确认（取消请求没送达，或读不到任务状态）就不再等
+export const JOB_CANCEL_CONFIRM_MS = 60 * 1000
 
 /**
  * 识别引擎下拉的元数据（与后端 engine 参数一一对应）。
@@ -295,9 +298,21 @@ export function jobProgressSignature(job) {
   ].join('|')
 }
 
+/** 取消没能确认时抛出的错误码：任务可能仍在处理，不能当成已取消。 */
+export const CANCEL_UNCONFIRMED = 'cancel_unconfirmed'
+
+function cancelUnconfirmedError(reason) {
+  const error = new Error(`无法确认任务已取消，可能仍在处理（${reason}）`)
+  error.code = CANCEL_UNCONFIRMED
+  return error
+}
+
 /**
  * 轮询一个后台任务直到终态。
- * 单次 GET 失败继续重试；进度停滞或用户取消时发送一次取消，再短间隔轮询到 cancelled/failed。
+ * 单次 GET 失败继续重试；进度停滞或用户取消时发送取消（没送达就重发），再短间隔轮询到终态。
+ * 取消之后有两个期限，到期抛 {@link CANCEL_UNCONFIRMED}：
+ * - 连续 confirmMs 没能确认（取消没送达，或读不到状态）；
+ * - 取消已送达，但 maxStallMs 后任务仍没停。
  */
 export async function pollTranscribeJob({
   jobId,
@@ -309,58 +324,125 @@ export async function pollTranscribeJob({
   cancelRequested = () => false,
   delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now = Date.now,
-  maxStallMs = JOB_POLL_MAX_WAIT_MS
+  maxStallMs = JOB_POLL_MAX_WAIT_MS,
+  confirmMs = JOB_CANCEL_CONFIRM_MS
 }) {
   let attempt = 0
   let lastSignature = ''
   let lastAdvanceAt = now()
-  let cancelSent = false
+  let cancelStartedAt = null
+  let cancelDelivered = false
+  let lastConfirmedAt = 0
+  let failures = 0
+
+  const startCancel = (reason) => {
+    cancelStartedAt = now()
+    lastConfirmedAt = cancelStartedAt
+    onCancel(reason)
+  }
 
   while (true) {
-    const requested = Boolean(cancelRequested())
-    if (requested && !cancelSent) {
-      await cancelJob(jobId)
-      cancelSent = true
-      onCancel('requested')
+    if (cancelStartedAt == null && cancelRequested()) {
+      startCancel('requested')
+    }
+    let failure = null
+    if (cancelStartedAt != null && !cancelDelivered) {
+      try {
+        await cancelJob(jobId)
+        cancelDelivered = true
+      } catch (error) {
+        // 任务已不存在（404）时由下面的查询给出最终结论
+        failure = error
+        onPollError(error)
+      }
     }
     attempt += 1
-    await delay(cancelSent ? JOB_CANCEL_POLL_DELAY_MS : nextJobPollDelay(attempt))
+    await delay(cancelStartedAt != null
+      ? Math.min(JOB_CANCEL_POLL_DELAY_MS * 2 ** failures, JOB_POLL_MAX_DELAY_MS)
+      : nextJobPollDelay(attempt))
 
-    let job
+    let job = null
     try {
       job = await getJob(jobId)
     } catch (error) {
       if (error?.status === 404) {
         throw error
       }
+      failure = error
       onPollError(error)
-      if (!cancelSent && isJobPollExpired(now() - lastAdvanceAt, { maxWaitMs: maxStallMs })) {
-        await cancelJob(jobId)
-        cancelSent = true
-        onCancel('stalled')
+    }
+
+    if (job) {
+      onState(job)
+      if (job.status === 'done' || job.status === 'cancelled' || job.status === 'failed') {
+        return job
+      }
+      if (cancelStartedAt != null && job.cancel_requested) {
+        cancelDelivered = true
+      }
+      const signature = jobProgressSignature(job)
+      if (signature !== lastSignature) {
+        lastSignature = signature
+        lastAdvanceAt = now()
+      }
+    }
+
+    if (cancelStartedAt == null) {
+      if (isJobPollExpired(now() - lastAdvanceAt, { maxWaitMs: maxStallMs })) {
+        startCancel('stalled')
       }
       continue
     }
-
-    onState(job)
-    if (job?.status === 'done' || job?.status === 'cancelled' || job?.status === 'failed') {
-      return job
+    if (job && cancelDelivered) {
+      failures = 0
+      lastConfirmedAt = now()
+    } else {
+      failures += 1
+      if (isJobPollExpired(now() - lastConfirmedAt, { maxWaitMs: confirmMs })) {
+        throw cancelUnconfirmedError(failure?.message || '读不到任务状态')
+      }
     }
-
-    const signature = jobProgressSignature(job)
-    if (signature !== lastSignature) {
-      lastSignature = signature
-      lastAdvanceAt = now()
-    } else if (!cancelSent && isJobPollExpired(now() - lastAdvanceAt, { maxWaitMs: maxStallMs })) {
-      await cancelJob(jobId)
-      cancelSent = true
-      onCancel('stalled')
+    if (isJobPollExpired(now() - cancelStartedAt, { maxWaitMs: maxStallMs })) {
+      throw cancelUnconfirmedError('取消已发出，但任务一直没有停止')
     }
+  }
+}
 
-    if (cancelRequested() && !cancelSent) {
-      await cancelJob(jobId)
-      cancelSent = true
-      onCancel('requested')
+/**
+ * 取消没能确认的任务（文件路径 → 任务号）：同一文件再次提交前先 `settle`，
+ * 确认旧任务已经结束才放行，避免同一文件重复处理。
+ */
+export function createUnconfirmedJobs({ getJob, cancelJob, delay, now, confirmMs = JOB_CANCEL_CONFIRM_MS }) {
+  const jobs = new Map()
+  return {
+    add(path, jobId) {
+      jobs.set(path, jobId)
+    },
+    has(path) {
+      return jobs.has(path)
+    },
+    /** 再发一次取消并等旧任务结束（任务已不存在也算结束）；到 confirmMs 仍不能确认就抛错。 */
+    async settle(path) {
+      if (!jobs.has(path)) {
+        return
+      }
+      try {
+        await pollTranscribeJob({
+          jobId: jobs.get(path),
+          getJob,
+          cancelJob,
+          cancelRequested: () => true,
+          delay,
+          now,
+          maxStallMs: confirmMs,
+          confirmMs
+        })
+      } catch (error) {
+        if (error?.status !== 404) {
+          throw new Error(`未重新提交：${error.message}`)
+        }
+      }
+      jobs.delete(path)
     }
   }
 }
