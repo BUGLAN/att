@@ -56,9 +56,14 @@ pub const RECORDING_EXTENSION: &str = "flac";
 
 /// 录音落盘：16k 单声道 PCM16 无损压缩为 FLAC（tmp 写入并 fsync 后再 rename）。
 pub fn write_recording_16k(path: &Path, samples: &[i16]) -> std::io::Result<()> {
+    write_recording_16k_chunks(path, &[samples])
+}
+
+/// 同 [`write_recording_16k`]，采样分成先后相接的几段存放：长录音不必先拼成一整段。
+pub fn write_recording_16k_chunks(path: &Path, chunks: &[&[i16]]) -> std::io::Result<()> {
     json_store::write_file_atomic(path, |file| {
         let mut writer = std::io::BufWriter::new(file);
-        encode_flac_16k(samples, &mut writer)?;
+        encode_flac_16k(chunks, &mut writer)?;
         writer.flush()
     })
 }
@@ -66,7 +71,7 @@ pub fn write_recording_16k(path: &Path, samples: &[i16]) -> std::io::Result<()> 
 /// 编码 16k 单声道 PCM16 FLAC 到内存。
 pub fn flac_bytes_16k(samples: &[i16]) -> std::io::Result<Vec<u8>> {
     let mut cursor = std::io::Cursor::new(Vec::new());
-    encode_flac_16k(samples, &mut cursor)?;
+    encode_flac_16k(&[samples], &mut cursor)?;
     Ok(cursor.into_inner())
 }
 
@@ -76,7 +81,7 @@ type SeekPoint = (u64, u64, u16);
 ///
 /// STREAMINFO 和 SEEKTABLE 在文件开头，但总样本数、帧大小与 seek 偏移要编码完才知道。
 /// 这里先按确定长度占位，再顺序写音频帧，最后 seek 回文件开头补写元数据。
-fn encode_flac_16k<W: Write + Seek>(samples: &[i16], writer: &mut W) -> std::io::Result<()> {
+fn encode_flac_16k<W: Write + Seek>(chunks: &[&[i16]], writer: &mut W) -> std::io::Result<()> {
     use flacenc::component::BitRepr;
     use flacenc::error::Verify;
     use flacenc::source::{Context, Fill, FrameBuf};
@@ -86,7 +91,8 @@ fn encode_flac_16k<W: Write + Seek>(samples: &[i16], writer: &mut W) -> std::io:
         .map_err(|(_, error)| std::io::Error::other(format!("FLAC 编码参数无效: {error:?}")))?;
     let block_size = config.block_size;
     let sample_rate = TARGET_RATE as usize;
-    let seek_windows = seek_point_windows(samples.len(), block_size, sample_rate);
+    let total_samples: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+    let seek_windows = seek_point_windows(total_samples, block_size, sample_rate);
     let header_len = flac_header_len(seek_windows.len());
     writer.write_all(&vec![0u8; header_len])?;
 
@@ -107,9 +113,10 @@ fn encode_flac_16k<W: Write + Seek>(samples: &[i16], writer: &mut W) -> std::io:
     let mut stream_offset = 0u64;
     let mut next_target = 0u64;
 
-    for (frame_number, chunk) in samples.chunks(block_size).enumerate() {
+    let mut samples = chunks.iter().copied().flatten().map(|&value| i32::from(value));
+    for frame_number in 0..total_samples.div_ceil(block_size) {
         wide.clear();
-        wide.extend(chunk.iter().map(|&value| i32::from(value)));
+        wide.extend(samples.by_ref().take(block_size));
         frame_buf
             .fill_interleaved(&wide)
             .map_err(|error| std::io::Error::other(format!("FLAC 填充帧失败: {error:?}")))?;
@@ -138,7 +145,7 @@ fn encode_flac_16k<W: Write + Seek>(samples: &[i16], writer: &mut W) -> std::io:
     }
 
     debug_assert_eq!(seek_points.len(), seek_windows.len());
-    debug_assert_eq!(sample, samples.len() as u64);
+    debug_assert_eq!(sample, total_samples as u64);
     let stream_info = header_stream.stream_info_mut();
     stream_info.set_md5_digest(&context.md5_digest());
     stream_info.set_total_samples(context.total_samples());
@@ -455,12 +462,16 @@ fn power_db(power: f64) -> f64 {
 /// 按短帧能量估计一段 16k 录音里有多少「像人声」的声音：底噪自适应（取安静帧的电平），
 /// 再数高出底噪一定分贝的时长。只看能量，不区分人声与其他声音（敲键盘也算），所以只用来兜「整段没人说话」。
 pub fn speech_activity(samples: &[i16]) -> SpeechActivity {
-    let total_seconds = samples.len() as f64 / TARGET_RATE as f64;
-    let powers: Vec<f64> = samples
-        .as_chunks::<VOICE_FRAME>()
-        .0
-        .iter()
-        .map(|frame| frame.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum::<f64>() / VOICE_FRAME as f64)
+    speech_activity_chunks(&[samples])
+}
+
+/// 同 [`speech_activity`]，采样分成先后相接的几段存放。
+pub fn speech_activity_chunks(chunks: &[&[i16]]) -> SpeechActivity {
+    let total_samples: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+    let total_seconds = total_samples as f64 / TARGET_RATE as f64;
+    let mut squares = chunks.iter().copied().flatten().map(|&s| (s as f64 / 32768.0).powi(2));
+    let powers: Vec<f64> = (0..total_samples / VOICE_FRAME)
+        .map(|_| squares.by_ref().take(VOICE_FRAME).sum::<f64>() / VOICE_FRAME as f64)
         .collect();
     // 100ms 滑动平均（当前帧及之前 4 帧；开头不足 5 帧按实有帧数平均）
     let mut levels = Vec::with_capacity(powers.len());
@@ -726,6 +737,19 @@ mod tests {
                 "{sample_count} 个样本的 FLAC 输出必须与修改前一致"
             );
         }
+    }
+
+    #[test]
+    fn 分段存放的采样_编码与人声估计和整段一致() {
+        let samples: Vec<i16> =
+            (0..50_001).map(|i| ((i as f64 * 0.07).sin() * 9000.0) as i16 + (i % 13) as i16).collect();
+        let (head, rest) = samples.split_at(12_347);
+        let (middle, tail) = rest.split_at(33);
+        let parts = [head, middle, &[], tail];
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        encode_flac_16k(&parts, &mut encoded).unwrap();
+        assert_eq!(encoded.into_inner(), flac_bytes_16k(&samples).unwrap());
+        assert_eq!(format!("{:?}", speech_activity_chunks(&parts)), format!("{:?}", speech_activity(&samples)));
     }
 
     #[test]

@@ -10,6 +10,7 @@
 compile_error!("ATT 桌面应用只支持 macOS 与 Windows");
 
 mod app_update;
+mod captured_audio;
 mod clipboard;
 mod clipboard_image;
 mod clipboard_panel;

@@ -64,6 +64,7 @@
 //! 前端事件：`recording:state`（相位 + 文本 + 记录）、`recording:partial`（实时文本）、
 //! `recording:level`（音量 0..1）。
 
+use crate::captured_audio::{capture_channel, CapturedAudio, Pcm};
 use crate::desktop::FocusTarget;
 use crate::typing::StreamTyping;
 use att_core::llm::cleaning;
@@ -158,16 +159,6 @@ fn next_session_id(counter: &mut u64) -> u64 {
     *counter
 }
 
-/// Actor 侧留一份采集音频。会话任务卡死时拿不到它自己的 `all`，仍可用这里落盘。
-fn append_captured_samples(samples: &Mutex<Vec<i16>>, pcm: &[i16]) {
-    let mut samples = samples.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    samples.extend_from_slice(pcm);
-}
-
-fn snapshot_captured_samples(samples: &Mutex<Vec<i16>>) -> Vec<i16> {
-    samples.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
-}
-
 /// 识别为空是否要保存失败记录：短录音仍按误触/空操作处理。
 fn should_record_empty_transcript(duration: f64) -> bool {
     duration > EMPTY_TRANSCRIPT_RECORD_SECONDS
@@ -239,6 +230,8 @@ fn multi_drain_fallback_timeout() -> Duration {
     parse_multi_drain_fallback(std::env::var("ATT_MULTI_DRAIN_FALLBACK_SECONDS").ok().as_deref())
 }
 
+/// 多段切段每次喂给切段器的采样数：20ms，与采集线程的出块节奏一致。
+const SEGMENT_FEED_SAMPLES: usize = 320;
 /// 多段模式同时在途的识别请求上限：长录音分段很多时，避免瞬间打满在线接口或争抢本地推理锁。
 const MULTI_TRANSCRIBE_CONCURRENCY: usize = 2;
 /// 多段收尾的默认保底时间。实际等待会按剩余段数、并发上限和单段超时继续放大；
@@ -253,7 +246,7 @@ const WATCHDOG_GRACE: Duration = Duration::from_secs(3);
 
 /// 会话任务的最终产出。
 struct SessionOutcome {
-    samples: Vec<i16>,
+    samples: Pcm,
     text: String,
     /// 识别失败原因（有部分文本时为降级成功）
     error: Option<String>,
@@ -447,8 +440,8 @@ struct Active {
     stopped_at: Option<Instant>,
     /// 本次用的识别引擎与语言（落库写进记录）
     asr: AsrInfo,
-    /// 采集回调同步归档的整段 PCM；会话任务无回应时看门狗据此保住录音。
-    captured_samples: Arc<Mutex<Vec<i16>>>,
+    /// 与会话任务共用的采集缓冲；会话任务无回应时看门狗据此保住录音。
+    captured: CapturedAudio,
     /// 开始录音时的前台窗口：结果输出前核对，避免焦点切换后打进别的输入框
     focus_target: Option<FocusTarget>,
     /// 本地引擎录音会话持有的模型使用闸门，防止录音途中模型被删除。
@@ -471,7 +464,7 @@ struct EarlierPart {
     text: String,
     cancel: Option<oneshot::Sender<()>>,
     timed_out: bool,
-    captured_samples: Arc<Mutex<Vec<i16>>>,
+    captured: CapturedAudio,
     _model_gate: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
@@ -509,10 +502,10 @@ impl LiveText {
 
 /// 几截录音的结果按先后拼成一段；被取消的（误触、没说话）不计入。
 fn merge_outcomes(parts: impl IntoIterator<Item = SessionOutcome>) -> SessionOutcome {
-    let mut merged = SessionOutcome { samples: Vec::new(), text: String::new(), error: None, cancelled: false };
+    let mut merged = SessionOutcome { samples: Pcm::default(), text: String::new(), error: None, cancelled: false };
     let mut errors: Vec<String> = Vec::new();
     for part in parts.into_iter().filter(|part| !part.cancelled) {
-        merged.samples.extend(part.samples);
+        merged.samples.append(part.samples);
         merged.text = stt::join_text(&merged.text, part.text.trim());
         errors.extend(part.error.filter(|error| !errors.contains(error)));
     }
@@ -552,7 +545,7 @@ fn into_earlier_parts(mut active: Active) -> Vec<EarlierPart> {
             text: active.live_text.current(),
             cancel: active.cancel,
             timed_out: active.timed_out,
-            captured_samples: active.captured_samples,
+            captured: active.captured,
             _model_gate: active._model_gate,
         });
     }
@@ -1066,7 +1059,7 @@ impl Actor {
             }
         };
         tracing::info!("优化选中文本（{} 字）", text.chars().count());
-        let record = self.save_record(&[], 0.0, Some(text.clone()), None, 0.0, None).await;
+        let record = self.save_record(&Pcm::default(), 0.0, Some(text.clone()), None, 0.0, None).await;
         let Some(record_id) = record.get("id").and_then(Value::as_str).map(str::to_string) else {
             return self.emit_state("error", json!({ "message": "保存记录失败，未开始优化" }));
         };
@@ -1214,14 +1207,12 @@ impl Actor {
         let focus_target = crate::desktop::foreground_target();
 
         // 采集最先启动（按下即收数），建连与静音并行进行
-        let (audio_tx, audio_rx) = mpsc::unbounded_channel::<Vec<i16>>();
+        let (capture_writer, captured) = capture_channel();
         let level_app = self.app.clone();
         let mut last_level_emit = Instant::now() - LEVEL_EMIT_INTERVAL;
         // 与多段切段同一个阈值判定「有没有说话」（多段模式本就据此丢弃无声分片）
         let heard = Arc::new(AtomicBool::new(false));
         let heard_by_level = heard.clone();
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let captured_by_chunk = captured.clone();
         let silence_db = settings.silence_level as f64;
         let mut voiced_samples = 0usize;
         let on_chunk: att_audio::ChunkCallback = Box::new(move |pcm, level| {
@@ -1231,8 +1222,7 @@ impl Actor {
                     heard_by_level.store(true, Ordering::Relaxed);
                 }
             }
-            append_captured_samples(&captured_by_chunk, pcm);
-            let _ = audio_tx.send(pcm.to_vec());
+            capture_writer.append(pcm);
             if last_level_emit.elapsed() >= LEVEL_EMIT_INTERVAL {
                 last_level_emit = Instant::now();
                 let _ = level_app.emit("recording:level", json!({ "level": level }));
@@ -1297,7 +1287,7 @@ impl Actor {
             started: Instant::now(),
             stopped_at: None,
             asr,
-            captured_samples: captured,
+            captured: captured.clone(),
             focus_target,
             _model_gate: model_gate,
             earlier,
@@ -1318,14 +1308,14 @@ impl Actor {
                 let app = self.app.clone();
                 let config = streaming_config.expect("流式模式已校验为支持的引擎");
                 tauri::async_runtime::spawn(streaming_task(
-                    id, config, language, warm, audio_rx, cancel_rx, heard, live, live_text, app, tx,
+                    id, config, language, warm, captured, cancel_rx, heard, live, live_text, app, tx,
                 ));
             }
             Mode::Batch => {
                 self.set_phase(Phase::Recording);
                 let message = if voice_rewrite { "请说出改写要求，松开结束" } else { "正在录音" };
                 self.emit_state("recording", json!({ "message": message }));
-                tauri::async_runtime::spawn(batch_task(id, engine, language, audio_rx, cancel_rx, tx));
+                tauri::async_runtime::spawn(batch_task(id, engine, language, captured, cancel_rx, tx));
             }
             Mode::Multi => {
                 self.set_phase(Phase::Recording);
@@ -1340,7 +1330,7 @@ impl Actor {
                     active.multi_drain_policy = Some(policy);
                 }
                 tauri::async_runtime::spawn(multi_task(
-                    id, engine, language, audio_rx, cancel_rx, segmenter, live, live_text, app, tx, policy, budget_tx,
+                    id, engine, language, captured, cancel_rx, segmenter, live, live_text, app, tx, policy, budget_tx,
                 ));
             }
         }
@@ -1472,7 +1462,7 @@ impl Actor {
                 let _ = cancel.send(());
             }
             if hard {
-                let samples = snapshot_captured_samples(&part.captured_samples);
+                let samples = part.captured.snapshot();
                 let text = part.text.clone();
                 self.on_part_done(id, SessionOutcome { samples, text, error: None, cancelled: true }).await;
             }
@@ -1492,7 +1482,7 @@ impl Actor {
             }
             return;
         }
-        let samples = snapshot_captured_samples(&active.captured_samples);
+        let samples = active.captured.snapshot();
         self.on_part_done(id, SessionOutcome { samples, text: String::new(), error: None, cancelled: true }).await;
     }
 
@@ -1611,7 +1601,7 @@ impl Actor {
                     }
                 }
             }
-        } else if let Some(activity) = missing_voice(&outcome.samples) {
+        } else if let Some(activity) = missing_voice(&outcome.samples.chunks_from(0)) {
             // 识别出了字，但录音里几乎没有人声：多半是底噪或一下杂音被识别成了词（实测按住 16s 没说话，识别出「Clean.」）。
             // 不送优化、不复制也不输入；记录照常保存并在 error 里注明，便于回听排查
             tracing::info!(
@@ -1925,7 +1915,7 @@ impl Actor {
     /// `asr`：识别用的引擎与语言；优化选中文本建的文本记录没有识别，传 None。
     async fn save_record(
         &self,
-        samples: &[i16],
+        samples: &Pcm,
         duration: f64,
         text: Option<String>,
         error: Option<String>,
@@ -1937,9 +1927,11 @@ impl Actor {
         // 没有音频（优化选中文本建的文本记录）：不落空音频文件，audio_path 留空
         let audio_ok = !samples.is_empty() && {
             let audio_path = self.core.records.audio_dir().join(&audio_name);
-            let samples = samples.to_vec();
-            let wrote =
-                tokio::task::spawn_blocking(move || att_core::audio::write_recording_16k(&audio_path, &samples)).await;
+            let samples = samples.clone();
+            let wrote = tokio::task::spawn_blocking(move || {
+                att_core::audio::write_recording_16k_chunks(&audio_path, &samples.chunks_from(0))
+            })
+            .await;
             if !matches!(wrote, Ok(Ok(()))) {
                 tracing::error!("录音落盘失败: {wrote:?}");
             }
@@ -2050,11 +2042,11 @@ impl Actor {
 }
 
 /// 识别出了字但录音里几乎没有人声时，返回人声估计（用于日志）；没有音频（强制收尾带回的空结果）时不判定。
-fn missing_voice(samples: &[i16]) -> Option<att_core::audio::SpeechActivity> {
-    if samples.is_empty() {
+fn missing_voice(chunks: &[&[i16]]) -> Option<att_core::audio::SpeechActivity> {
+    if chunks.iter().all(|chunk| chunk.is_empty()) {
         return None;
     }
-    let activity = att_core::audio::speech_activity(samples);
+    let activity = att_core::audio::speech_activity_chunks(chunks);
     (!activity.heard_voice()).then_some(activity)
 }
 
@@ -2592,7 +2584,7 @@ async fn streaming_task(
     config: StreamingConfig,
     language: String,
     warm: Option<WarmReceiver>,
-    audio_rx: mpsc::UnboundedReceiver<Vec<i16>>,
+    audio: CapturedAudio,
     cancel_rx: oneshot::Receiver<()>,
     heard: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
@@ -2617,7 +2609,7 @@ async fn streaming_task(
         }
         let _ = app.emit("recording:partial", json!({ "text": text }));
     });
-    streaming_session(id, config, language, warm, audio_rx, cancel_rx, on_text, tx, STREAM_PING_INTERVAL).await;
+    streaming_session(id, config, language, warm, audio, cancel_rx, on_text, tx, STREAM_PING_INTERVAL).await;
 }
 
 /// 出字进度：识别回调与会话任务共用。
@@ -2653,7 +2645,8 @@ struct StreamRun {
     language: String,
     on_partial: StreamingCallback,
     progress: Arc<Mutex<StreamProgress>>,
-    all: Vec<i16>,
+    /// 已录音频，与采集线程共用；补发时从这里按位置重读
+    audio: CapturedAudio,
     /// 当前连接从哪个采样开始识别（之前的都已定稿）
     offset: usize,
     /// 已交给当前连接的采样位置
@@ -2689,9 +2682,12 @@ impl StreamRun {
     async fn push_rest(&mut self) -> Result<(), StreamError> {
         let Some(session) = self.session.as_mut() else { return Ok(()) };
         // pushed 仅用于本地发送，不代表服务端识别进度。
-        for chunk in self.all[self.pushed..].chunks(SAMPLE_RATE as usize) {
-            session.push(chunk).await?;
-            self.pushed += chunk.len();
+        // 只推到此刻为止：推送期间新录的留给下一轮，中间才有机会处理取消与心跳。
+        let captured = self.audio.len();
+        while self.pushed < captured {
+            let end = captured.min(self.pushed + SAMPLE_RATE as usize);
+            session.push(&self.audio.read(self.pushed, end)).await?;
+            self.pushed = end;
         }
         Ok(())
     }
@@ -2717,7 +2713,7 @@ impl StreamRun {
             let mut progress = self.progress();
             progress.floor = progress.shown.chars().count();
         }
-        tracing::info!("流式识别改用新连接，补发 {} 采样", self.all.len() - self.offset);
+        tracing::info!("流式识别改用新连接，补发 {} 采样", self.audio.len() - self.offset);
         self.connect = Some(connect_stream(&self.config, &self.language, self.on_partial.clone(), None));
     }
 
@@ -2765,7 +2761,8 @@ impl StreamRun {
                     let samples = (self.pushed - self.offset).saturating_sub(stt::sauc::STREAM_CHUNK_SAMPLES);
                     let text = session.current_text();
                     (samples > 0
-                        && (!text.trim().is_empty() || !has_voice(&self.all[self.offset..self.offset + samples])))
+                        && (!text.trim().is_empty()
+                            || !has_voice(&[&self.audio.read(self.offset, self.offset + samples)])))
                     .then_some(doubao::ConfirmedPrefix { samples, text })
                 }
                 _ => None,
@@ -2793,13 +2790,14 @@ impl StreamRun {
         if self.offset == 0 {
             return false;
         }
-        let remaining = &self.all[self.offset..];
+        let recorded = self.audio.snapshot();
+        let remaining = recorded.chunks_from(self.offset);
         if matches!(self.config, StreamingConfig::Doubao(_)) {
             // 新连接可能已经把纯静音识别出字，只交付上一条连接确认过的文字。
-            return remaining.iter().all(|&x| x == 0);
+            return remaining.iter().copied().flatten().all(|&x| x == 0);
         }
         let progress = self.progress();
-        !has_voice(remaining) && progress.shown == progress.settled
+        !has_voice(&remaining) && progress.shown == progress.settled
     }
 
     /// 收音结束后发末包收尾，返回整场文字与降级原因；末尾没识别到、已安排重连时返回 `None`。
@@ -2810,7 +2808,7 @@ impl StreamRun {
             self.interrupted(StreamError { message: "识别服务提前结束了会话".into(), transient: true });
             return None;
         }
-        let backlog = if self.resent { (self.all.len() - self.offset) as f64 / SAMPLE_RATE / 2.0 } else { 0.0 };
+        let backlog = if self.resent { (self.audio.len() - self.offset) as f64 / SAMPLE_RATE / 2.0 } else { 0.0 };
         let timeout = self.config.finish_timeout() + Duration::from_secs_f64(backlog);
         let progress = match &session {
             StreamingSession::Doubao(s) => Some(s.progress()),
@@ -2843,8 +2841,8 @@ impl StreamRun {
     }
 }
 
-fn has_voice(samples: &[i16]) -> bool {
-    !samples.is_empty() && missing_voice(samples).is_none()
+fn has_voice(chunks: &[&[i16]]) -> bool {
+    chunks.iter().any(|chunk| !chunk.is_empty()) && missing_voice(chunks).is_none()
 }
 
 /// 流式会话：建连与采集并行，建连期间样本先缓存，就绪后冲刷；音频通道关闭即发末包收尾。
@@ -2857,7 +2855,7 @@ async fn streaming_session(
     config: StreamingConfig,
     language: String,
     warm: Option<WarmReceiver>,
-    mut audio_rx: mpsc::UnboundedReceiver<Vec<i16>>,
+    mut audio: CapturedAudio,
     mut cancel_rx: oneshot::Receiver<()>,
     on_text: StreamingCallback,
     tx: mpsc::UnboundedSender<Cmd>,
@@ -2888,7 +2886,7 @@ async fn streaming_session(
         language,
         on_partial,
         progress,
-        all: Vec::new(),
+        audio: audio.clone(),
         offset: 0,
         pushed: 0,
         connect: Some(connect),
@@ -2903,6 +2901,8 @@ async fn streaming_session(
         failure: None,
     };
     let mut failure_reported = false;
+    // 已经处理到的采样数
+    let mut seen = 0;
 
     let finished = loop {
         if let Some(deadline) = run.ack_deadline {
@@ -2925,7 +2925,7 @@ async fn streaming_session(
                 let _ = tx.send(Cmd::Failed(id));
             }
         } else if run.released.is_some() && run.ack_deadline.is_none() {
-            if (run.all.len() as f64 / SAMPLE_RATE) < MIN_DURATION_SECONDS {
+            if (run.audio.len() as f64 / SAMPLE_RATE) < MIN_DURATION_SECONDS {
                 break Some((String::new(), None));
             }
             if run.nothing_left() {
@@ -2993,15 +2993,15 @@ async fn streaming_session(
                             run.config.label(),
                             started.elapsed(),
                             if from_warm { "复用预热连接" } else { "新建连接" },
-                            run.all.len()
+                            run.audio.len()
                         );
                     }
                     Err(error) => run.interrupted(error),
                 }
             }
-            chunk = audio_rx.recv(), if run.released.is_none() => match chunk {
-                Some(pcm) => {
-                    run.all.extend_from_slice(&pcm);
+            captured = audio.wait_for(seen + 1), if run.released.is_none() => match captured {
+                Some(captured) => {
+                    seen = captured;
                     tokio::select! {
                         _ = &mut cancel_rx => break None,
                         result = run.push_rest() => {
@@ -3018,13 +3018,6 @@ async fn streaming_session(
 
     // 取消也带回已收的音频与文字：用户取消时由 Actor 丢弃，看门狗超时时据此保存
     let cancelled = finished.is_none();
-    if cancelled {
-        // 写入阻塞时采集端可能还有积压。看门狗取消也要带回已经采集的尾音。
-        audio_rx.close();
-        while let Ok(chunk) = audio_rx.try_recv() {
-            run.all.extend_from_slice(&chunk);
-        }
-    }
     let (text, error) = finished.unwrap_or_else(|| (run.shown(), None));
     if let Some(session) = run.session.take() {
         if !matches!(session, StreamingSession::Doubao(_)) || !cancelled {
@@ -3045,7 +3038,7 @@ async fn streaming_session(
         ms(run.released.map(|at| at - started)),
         ms(run.released.map(|at| at.elapsed())),
     );
-    let _ = tx.send(Cmd::Done(id, SessionOutcome { samples: run.all, text, error, cancelled }));
+    let _ = tx.send(Cmd::Done(id, SessionOutcome { samples: audio.snapshot(), text, error, cancelled }));
 }
 
 /// 单段会话：录完整段后一次性批量识别。
@@ -3053,38 +3046,35 @@ async fn batch_task(
     id: u64,
     engine: stt::Engine,
     language: String,
-    mut audio_rx: mpsc::UnboundedReceiver<Vec<i16>>,
+    mut audio: CapturedAudio,
     mut cancel_rx: oneshot::Receiver<()>,
     tx: mpsc::UnboundedSender<Cmd>,
 ) {
-    let mut all: Vec<i16> = Vec::new();
-    loop {
-        tokio::select! {
-            _ = &mut cancel_rx => {
-                let _ = tx.send(Cmd::Done(id, SessionOutcome {
-                    samples: all, text: String::new(), error: None, cancelled: true,
-                }));
-                return;
-            }
-            chunk = audio_rx.recv() => match chunk {
-                Some(pcm) => all.extend_from_slice(&pcm),
-                None => break,
-            },
+    tokio::select! {
+        _ = &mut cancel_rx => {
+            let _ = tx.send(Cmd::Done(id, SessionOutcome {
+                samples: audio.snapshot(), text: String::new(), error: None, cancelled: true,
+            }));
+            return;
         }
+        _ = audio.wait_closed() => {}
     }
-    let (text, error, cancelled) = if (all.len() as f64 / SAMPLE_RATE) < MIN_DURATION_SECONDS {
+    let samples = audio.snapshot();
+    let (text, error, cancelled) = if (samples.len() as f64 / SAMPLE_RATE) < MIN_DURATION_SECONDS {
         (String::new(), None, false)
     } else {
+        // 识别接口要连续的整段：临时拼一份，识别完（落盘前）就释放
+        let whole = samples.to_vec();
         // 识别期间同样响应取消（ChatGPT 听写默认可等 120s）
         tokio::select! {
-            result = engine.transcribe_pcm(&language, &all) => match result {
+            result = engine.transcribe_pcm(&language, &whole) => match result {
                 Ok(transcript) => (transcript.text, transcript.warning, false),
                 Err(error) => (String::new(), Some(error), false),
             },
             _ = &mut cancel_rx => (String::new(), None, true),
         }
     };
-    let _ = tx.send(Cmd::Done(id, SessionOutcome { samples: all, text, error, cancelled }));
+    let _ = tx.send(Cmd::Done(id, SessionOutcome { samples, text, error, cancelled }));
 }
 
 /// 启动一个分段识别任务；共享信号量限制同时进入引擎的分段数量。
@@ -3122,6 +3112,18 @@ async fn abort_multi_segments(tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
     }
 }
 
+/// 把 `[start, end)` 喂给切段器，返回期间切出的分段。
+/// 静音按块判定：一次积压了多少都按固定块长喂，切段结果才不受任务调度快慢影响。
+fn cut_segments(
+    audio: &CapturedAudio,
+    start: usize,
+    end: usize,
+    segmenter: &mut att_core::audio::Segmenter,
+) -> Vec<Vec<i16>> {
+    let pcm = audio.read(start, end);
+    pcm.chunks(SEGMENT_FEED_SAMPLES).filter_map(|chunk| segmenter.push(chunk)).collect()
+}
+
 /// 按原始分段顺序拼接成功结果；失败和超时段不参与拼接。
 fn join_multi_texts(texts: &[Option<Result<stt::BatchTranscript, String>>]) -> String {
     texts
@@ -3141,7 +3143,7 @@ async fn multi_task(
     id: u64,
     engine: stt::Engine,
     language: String,
-    mut audio_rx: mpsc::UnboundedReceiver<Vec<i16>>,
+    mut audio: CapturedAudio,
     mut cancel_rx: oneshot::Receiver<()>,
     mut segmenter: att_core::audio::Segmenter,
     live: Arc<AtomicBool>,
@@ -3151,7 +3153,7 @@ async fn multi_task(
     policy: MultiDrainPolicy,
     drain_budget_tx: watch::Sender<Option<Duration>>,
 ) {
-    let mut all: Vec<i16> = Vec::new();
+    let mut segmented = 0;
     let (result_tx, mut result_rx) = mpsc::unbounded_channel::<(usize, Result<stt::BatchTranscript, String>)>();
     let mut texts: Vec<Option<Result<stt::BatchTranscript, String>>> = Vec::new();
     let mut segment_tasks = Vec::new();
@@ -3184,20 +3186,25 @@ async fn multi_task(
                 abort_multi_segments(&mut segment_tasks).await;
                 let text = join_multi_texts(&texts);
                 let _ = tx.send(Cmd::Done(id, SessionOutcome {
-                    samples: all, text, error: None, cancelled: true,
+                    samples: audio.snapshot(), text, error: None, cancelled: true,
                 }));
                 return;
             }
-            chunk = audio_rx.recv() => match chunk {
-                Some(pcm) => {
-                    all.extend_from_slice(&pcm);
-                    if let Some(segment) = segmenter.push(&pcm) {
-                        texts.push(None);
-                        spawn_segment(texts.len() - 1, segment);
+            captured = audio.wait_for(segmented + SEGMENT_FEED_SAMPLES) => {
+                // 收音结束时把不足一块的尾巴也喂进去
+                let ready = match captured {
+                    Some(captured) => captured - (captured - segmented) % SEGMENT_FEED_SAMPLES,
+                    None => {
+                        audio_open = false;
+                        audio.len()
                     }
+                };
+                for segment in cut_segments(&audio, segmented, ready, &mut segmenter) {
+                    texts.push(None);
+                    spawn_segment(texts.len() - 1, segment);
                 }
-                None => audio_open = false,
-            },
+                segmented = ready;
+            }
             Some((index, result)) = result_rx.recv() => {
                 texts[index] = Some(result);
                 emit_partial(&join_multi_texts(&texts));
@@ -3221,7 +3228,7 @@ async fn multi_task(
                 abort_multi_segments(&mut segment_tasks).await;
                 let text = join_multi_texts(&texts);
                 let _ = tx.send(Cmd::Done(id, SessionOutcome {
-                    samples: all, text, error: None, cancelled: true,
+                    samples: audio.snapshot(), text, error: None, cancelled: true,
                 }));
                 return;
             }
@@ -3256,7 +3263,7 @@ async fn multi_task(
         reasons.push(format!("{pending} 个分段识别超时"));
     }
     let error = (!reasons.is_empty()).then(|| reasons.join("；"));
-    let _ = tx.send(Cmd::Done(id, SessionOutcome { samples: all, text, error, cancelled: false }));
+    let _ = tx.send(Cmd::Done(id, SessionOutcome { samples: audio.snapshot(), text, error, cancelled: false }));
 }
 
 #[cfg(test)]
@@ -3265,15 +3272,14 @@ mod tests {
     use super::voice_rewrite_can_resume;
     use super::OutputMute;
     use super::{
-        abort_multi_segments, append_captured_samples, batch_plan, cancel_binding_modifiers,
-        compose_voice_rewrite_raw_text, counts_as_timeout, finalize_budget, finalize_budget_for_provider,
-        join_multi_texts, missing_voice, next_session_id, no_voice_state, parse_multi_drain_fallback,
-        processing_seconds, quiet_end_message, quiet_end_reason, record_hotkey_step, recorded_until,
-        should_record_empty_transcript, snapshot_captured_samples, spawn_multi_segment, start_cancel_modifiers,
-        start_failure_phase, streaming_config_for, withhold_partial_stream_output, BatchPlan, Mode, MultiDrainPolicy,
-        Phase, RecordHotkeyStep, StreamingConfig, HOLD_RELEASE_GRACE, MIN_DURATION_SECONDS,
+        abort_multi_segments, batch_plan, cancel_binding_modifiers, compose_voice_rewrite_raw_text, counts_as_timeout,
+        cut_segments, finalize_budget, finalize_budget_for_provider, join_multi_texts, missing_voice, next_session_id,
+        no_voice_state, parse_multi_drain_fallback, processing_seconds, quiet_end_message, quiet_end_reason,
+        record_hotkey_step, recorded_until, should_record_empty_transcript, spawn_multi_segment,
+        start_cancel_modifiers, start_failure_phase, streaming_config_for, withhold_partial_stream_output, BatchPlan,
+        Mode, MultiDrainPolicy, Phase, RecordHotkeyStep, StreamingConfig, HOLD_RELEASE_GRACE, MIN_DURATION_SECONDS,
         MULTI_DRAIN_DEFAULT_FALLBACK, MULTI_DRAIN_SCHEDULING_SLACK, MULTI_TRANSCRIBE_CONCURRENCY, NO_VOICE_MESSAGE,
-        WATCHDOG_SLACK,
+        SEGMENT_FEED_SAMPLES, WATCHDOG_SLACK,
     };
     use super::{
         can_continue, continued_from_nothing, continued_text, earlier_text, into_earlier_parts, merge_outcomes,
@@ -3284,6 +3290,7 @@ mod tests {
         StreamingPartial, WarmReceiver, WarmSender, FIRST_CONNECT_ATTEMPTS, RECONNECT_AFTER_RELEASE,
         RECONNECT_DELAY_MAX, WARM_ACK_TIMEOUT, WARM_CONNECT_WAIT, WARM_HEALTHY, WARM_RETRY_MAX, WARM_TICK,
     };
+    use crate::captured_audio::{capture_channel, Pcm};
     use att_core::settings::hotkey::HotkeyAction::{ClipboardPanel, Record, RecordToggle, VoiceRewriteSelection};
     use att_core::settings::hotkey::ModSet;
     use att_core::stt::{self, doubao};
@@ -3398,6 +3405,8 @@ mod tests {
         Reject,
         /// TCP 接上后隔这么久直接断开、不做 WebSocket 握手（建连失败，耗时由桩决定，不看系统拒连快慢）
         FailHandshakeAfter(Duration),
+        /// 与 `Alive` 相同，但不留收到的采样（量长录音内存时用，免得把桩自己的副本算进去）
+        Discard,
     }
 
     fn stub_result_frame(text: &str, last: bool) -> Vec<u8> {
@@ -3471,8 +3480,10 @@ mod tests {
                         }
                         packets += 1;
                         // 头 4 字节 + 长度 4 字节，其余是 i16 音频；flags 的 bit1 = 末包
-                        samples.lock().unwrap()[index]
-                            .extend(data[8..].as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)));
+                        if !matches!(script, StubConn::Discard) {
+                            samples.lock().unwrap()[index]
+                                .extend(data[8..].as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)));
+                        }
                         let last = data[1] & 0b0010 != 0;
                         if matches!(script, StubConn::DelayedFinal) {
                             if last {
@@ -3580,7 +3591,7 @@ mod tests {
         warm: Option<WarmReceiver>,
         samples: Vec<i16>,
     ) -> (SessionOutcome, Vec<String>) {
-        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (audio_tx, audio) = capture_channel();
         let (_cancel_tx, cancel_rx) = oneshot::channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -3588,14 +3599,14 @@ mod tests {
         let on_text: StreamingCallback = Arc::new(move |partial: StreamingPartial| {
             sink.lock().unwrap().push(partial.text);
         });
-        audio_tx.send(samples).unwrap();
+        audio_tx.append(&samples);
         drop(audio_tx);
         let session = streaming_session(
             7,
             StreamingConfig::Doubao(config),
             "zh".into(),
             warm,
-            audio_rx,
+            audio,
             cancel_rx,
             on_text,
             tx,
@@ -3627,7 +3638,7 @@ mod tests {
         seconds: &[Vec<i16>],
         pace: Duration,
     ) -> (SessionOutcome, bool, Vec<String>) {
-        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (audio_tx, audio) = capture_channel();
         let (_cancel_tx, cancel_rx) = oneshot::channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -3640,14 +3651,14 @@ mod tests {
             config,
             "zh".into(),
             None,
-            audio_rx,
+            audio,
             cancel_rx,
             on_text,
             tx,
             super::STREAM_PING_INTERVAL,
         ));
         for chunk in seconds.concat().chunks(1600) {
-            audio_tx.send(chunk.to_vec()).unwrap();
+            audio_tx.append(chunk);
             tokio::time::sleep(pace).await;
         }
         drop(audio_tx);
@@ -3682,7 +3693,7 @@ mod tests {
     async fn 出字后只收不回_录音中恢复并从确认点续传() {
         let (endpoint, accepted, received) =
             stub_doubao_counting(vec![StubConn::ReadOnly, StubConn::Says("接上")]).await;
-        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (audio_tx, audio) = capture_channel();
         let (_cancel, cancel_rx) = oneshot::channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let session = tokio::spawn(streaming_session(
@@ -3690,14 +3701,14 @@ mod tests {
             StreamingConfig::Doubao(stub_config(endpoint)),
             "zh".into(),
             None,
-            audio_rx,
+            audio,
             cancel_rx,
             Arc::new(|_| {}),
             tx,
             Duration::from_millis(100),
         ));
         let a = voiced_second();
-        audio_tx.send(a.clone()).unwrap();
+        audio_tx.append(&a);
         tokio::time::timeout(Duration::from_secs(4), async {
             while accepted.load(Ordering::SeqCst) < 2 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3706,7 +3717,7 @@ mod tests {
         .await
         .expect("松开之前就应重连");
         let b = vec![666; 16_000];
-        audio_tx.send(b.clone()).unwrap();
+        audio_tx.append(&b);
         drop(audio_tx);
         tokio::time::timeout(Duration::from_secs(3), session).await.unwrap().unwrap();
         let expected = [a, b].concat();
@@ -3714,14 +3725,14 @@ mod tests {
         assert!(matches!(rx.recv().await, Some(Cmd::Connected(1))));
         let Some(Cmd::Done(1, outcome)) = rx.recv().await else { panic!("录音不应被中断") };
         assert_eq!(outcome.text, "前文接上");
-        assert_eq!(outcome.samples, expected);
+        assert_eq!(outcome.samples.to_vec(), expected);
         assert_eq!(outcome.error, None);
     }
 
     #[tokio::test]
     async fn 长静音只回心跳_不会因为没有新文字重连() {
         let (endpoint, accepted) = stub_doubao(vec![StubConn::Quiet]).await;
-        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (audio_tx, audio) = capture_channel();
         let (_cancel, cancel_rx) = oneshot::channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let session = tokio::spawn(streaming_session(
@@ -3729,16 +3740,16 @@ mod tests {
             StreamingConfig::Doubao(stub_config(endpoint)),
             "zh".into(),
             None,
-            audio_rx,
+            audio,
             cancel_rx,
             Arc::new(|_| {}),
             tx,
             Duration::from_millis(100),
         ));
-        audio_tx.send(vec![0; 16000]).unwrap();
+        audio_tx.append(&vec![0; 16000]);
         assert!(matches!(rx.recv().await, Some(Cmd::Connected(1))));
         tokio::time::sleep(Duration::from_millis(850)).await;
-        audio_tx.send(voiced_second()).unwrap();
+        audio_tx.append(&voiced_second());
         drop(audio_tx);
         tokio::time::timeout(Duration::from_secs(3), session).await.unwrap().unwrap();
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
@@ -3769,7 +3780,7 @@ mod tests {
     #[tokio::test]
     async fn 服务端不再读取_补发卡住时可以立即取消() {
         let (endpoint, _) = stub_doubao(vec![StubConn::Blocked]).await;
-        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (audio_tx, audio) = capture_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (ready, mut first) = mpsc::unbounded_channel();
@@ -3778,7 +3789,7 @@ mod tests {
             StreamingConfig::Doubao(stub_config(endpoint)),
             "zh".into(),
             None,
-            audio_rx,
+            audio,
             cancel_rx,
             Arc::new(move |_| {
                 let _ = ready.send(());
@@ -3787,10 +3798,10 @@ mod tests {
             super::STREAM_PING_INTERVAL,
         ));
         let count = 8 * 1024 * 1024;
-        audio_tx.send(vec![1000; count]).unwrap();
+        audio_tx.append(&vec![1000; count]);
         tokio::time::timeout(Duration::from_secs(3), first.recv()).await.unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        audio_tx.send(vec![226; 320]).unwrap();
+        audio_tx.append(&vec![226; 320]);
         cancel_tx.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(1), session).await.expect("不能等到写入超时才取消").unwrap();
         let mut done = None;
@@ -3802,7 +3813,7 @@ mod tests {
         let outcome = done.unwrap();
         assert!(outcome.cancelled);
         assert_eq!(outcome.samples.len(), count + 320);
-        assert_eq!(outcome.samples.last(), Some(&226));
+        assert_eq!(outcome.samples.to_vec().last(), Some(&226));
     }
 
     #[tokio::test]
@@ -3903,7 +3914,7 @@ mod tests {
     #[tokio::test]
     async fn 一开始就连不上_很快叫停并报原因() {
         let (endpoint, accepted) = stub_doubao(vec![StubConn::FailHandshakeAfter(Duration::ZERO)]).await;
-        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (audio_tx, audio) = capture_channel();
         let (_cancel_tx, cancel_rx) = oneshot::channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let config = StreamingConfig::Doubao(stub_config(endpoint));
@@ -3913,26 +3924,26 @@ mod tests {
             config,
             "zh".into(),
             None,
-            audio_rx,
+            audio,
             cancel_rx,
             on_text,
             tx,
             super::STREAM_PING_INTERVAL,
         ));
-        audio_tx.send(voiced_second()).unwrap();
+        audio_tx.append(&voiced_second());
         // 一直不松开，等到叫停为止：叫停必须发生在录音期间，而不是松开后的收尾里
         let first =
             tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.expect("从没连上过：录音途中就要告诉用户");
         assert!(matches!(first, Some(Cmd::Failed(7))));
         assert_eq!(accepted.load(Ordering::SeqCst), FIRST_CONNECT_ATTEMPTS as usize);
         // 叫停到真正停下采集之间还会来音频，也要带回
-        audio_tx.send(voiced_second()).unwrap();
+        audio_tx.append(&voiced_second());
         drop(audio_tx);
         tokio::time::timeout(Duration::from_secs(5), session).await.expect("已叫停，松开后应立即结束").unwrap();
         let Some(Cmd::Done(7, outcome)) = rx.recv().await else { panic!("会话应回报结果") };
         assert!(!outcome.cancelled);
         assert!(outcome.error.unwrap().contains("无法连接豆包语音服务"));
-        assert_eq!(outcome.samples, [voiced_second(), voiced_second()].concat());
+        assert_eq!(outcome.samples.to_vec(), [voiced_second(), voiced_second()].concat());
         assert_eq!(accepted.load(Ordering::SeqCst), FIRST_CONNECT_ATTEMPTS as usize, "叫停后不再重连");
     }
 
@@ -3945,7 +3956,7 @@ mod tests {
         let (outcome, stopped, _) = speak(endpoint, std::slice::from_ref(&audio), Duration::from_millis(100)).await;
         assert!(!stopped, "已经松开了，不用再叫停录音");
         assert!(outcome.error.unwrap().contains("无法连接豆包语音服务"));
-        assert_eq!(outcome.samples, audio);
+        assert_eq!(outcome.samples.to_vec(), audio);
         assert!(accepted.load(Ordering::SeqCst) > 1, "松开后还要再试几次");
         assert!(started.elapsed() < RECONNECT_AFTER_RELEASE + RECONNECT_DELAY_MAX + Duration::from_secs(5));
     }
@@ -3959,9 +3970,41 @@ mod tests {
         assert!(!stopped);
         assert_eq!(outcome.text, "你好世界");
         assert_eq!(outcome.error, None);
-        assert_eq!(outcome.samples, audio);
+        assert_eq!(outcome.samples.to_vec(), audio);
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
         assert_eq!(received.lock().unwrap()[1], audio);
+    }
+
+    /// 长录音从采集、推流到落盘的内存峰值，默认忽略。单独跑测试二进制，看系统统计的峰值：
+    /// ATT_TEST_MINUTES=30 /usr/bin/time -l target/debug/deps/att_app_lib-<hash> --exact recording::tests::长录音收尾内存峰值 --ignored
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn 长录音收尾内存峰值() {
+        let minutes: usize = std::env::var("ATT_TEST_MINUTES").map_or(30, |value| value.parse().unwrap());
+        let (endpoint, _) = stub_doubao(vec![StubConn::Discard]).await;
+        let (audio_tx, audio) = capture_channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let config = StreamingConfig::Doubao(stub_config(endpoint));
+        let on_text: StreamingCallback = Arc::new(|_| {});
+        let ping = super::STREAM_PING_INTERVAL;
+        tokio::spawn(streaming_session(7, config, "zh".into(), None, audio, cancel_rx, on_text, tx, ping));
+        let second = voiced_second();
+        for _ in 0..minutes * 60 {
+            audio_tx.append(&second);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        drop(audio_tx);
+        let outcome = loop {
+            if let Cmd::Done(7, outcome) = rx.recv().await.expect("会话应回报结果") {
+                break outcome;
+            }
+        };
+        assert_eq!(outcome.samples.len(), minutes * 60 * 16_000);
+        let dir = std::env::temp_dir().join(format!("att-long-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        att_core::audio::write_recording_16k_chunks(&dir.join("long.flac"), &outcome.samples.chunks_from(0)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -4051,18 +4094,18 @@ mod tests {
     #[tokio::test]
     async fn 流式会话_等待末包时取消会立即退出并带回中间稿() {
         let (endpoint, _) = stub_doubao(vec![StubConn::DelayedFinal]).await;
-        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (audio_tx, audio) = capture_channel();
         let (cancel, cancel_rx) = oneshot::channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (partial, mut seen) = mpsc::unbounded_channel();
-        audio_tx.send(voiced_second()).unwrap();
+        audio_tx.append(&voiced_second());
         drop(audio_tx);
         let session = tokio::spawn(streaming_session(
             1,
             StreamingConfig::Doubao(stub_config(endpoint)),
             "zh".into(),
             None,
-            audio_rx,
+            audio,
             cancel_rx,
             Arc::new(move |p| {
                 let _ = partial.send(p.text);
@@ -4080,7 +4123,7 @@ mod tests {
         let Some(Cmd::Done(1, outcome)) = rx.recv().await else { panic!("缺少取消结果") };
         assert!(outcome.cancelled);
         assert_eq!(outcome.text, "今天开会");
-        assert_eq!(outcome.samples, voiced_second());
+        assert_eq!(outcome.samples.to_vec(), voiced_second());
     }
 
     #[tokio::test]
@@ -4234,11 +4277,47 @@ mod tests {
     }
 
     #[test]
-    fn 看门狗归档保留全部已采集音频() {
-        let samples = Mutex::new(Vec::new());
-        append_captured_samples(&samples, &[1, 2, 3]);
-        append_captured_samples(&samples, &[4, 5]);
-        assert_eq!(snapshot_captured_samples(&samples), vec![1, 2, 3, 4, 5]);
+    fn 多段切段_一次来多少采样都切成同样的分段() {
+        let second = voiced_second();
+        let mut whole = [second.clone(), second.clone(), second.clone(), vec![0; 24_000], second.clone()].concat();
+        whole.extend_from_slice(&second[..100]);
+        let cut = |batch: usize| {
+            let (writer, audio) = capture_channel();
+            let mut segmenter = att_core::audio::Segmenter::new(-50.0, 0.8);
+            let (mut segments, mut fed) = (Vec::new(), 0);
+            for chunk in whole.chunks(batch) {
+                writer.append(chunk);
+                let ready = audio.len() - (audio.len() - fed) % SEGMENT_FEED_SAMPLES;
+                segments.extend(cut_segments(&audio, fed, ready, &mut segmenter));
+                fed = ready;
+            }
+            segments.extend(cut_segments(&audio, fed, audio.len(), &mut segmenter));
+            segments.extend(segmenter.finish());
+            segments
+        };
+        let segments = cut(320);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments.concat(), whole, "分段首尾相接，不丢不重");
+        assert_eq!(cut(317), segments);
+        assert_eq!(cut(50_000), segments);
+    }
+
+    fn pcm(samples: &[i16]) -> Pcm {
+        let (writer, audio) = capture_channel();
+        writer.append(samples);
+        audio.snapshot()
+    }
+
+    #[test]
+    fn 接着录_几截采样按先后相接() {
+        let take = |samples: &[i16], cancelled| SessionOutcome {
+            samples: pcm(samples),
+            text: String::new(),
+            error: None,
+            cancelled,
+        };
+        let merged = merge_outcomes([take(&[1, 2, 3], false), take(&[9], true), take(&[4, 5], false)]);
+        assert_eq!(merged.samples.to_vec(), [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -4296,7 +4375,12 @@ mod tests {
     }
 
     fn part(samples: usize, text: &str, error: Option<&str>, cancelled: bool) -> SessionOutcome {
-        SessionOutcome { samples: vec![1; samples], text: text.into(), error: error.map(str::to_string), cancelled }
+        SessionOutcome {
+            samples: pcm(&vec![1; samples]),
+            text: text.into(),
+            error: error.map(str::to_string),
+            cancelled,
+        }
     }
 
     /// 一个处在收尾中的会话。
@@ -4322,7 +4406,7 @@ mod tests {
             started: Instant::now(),
             stopped_at: None,
             asr: AsrInfo { provider: "doubao_asr", language: "zh".into() },
-            captured_samples: Arc::default(),
+            captured: capture_channel().1,
             focus_target: None,
             _model_gate: None,
             earlier: Vec::new(),
@@ -4797,7 +4881,7 @@ mod tests {
     fn 没听到人声_不输出且悬浮窗提示检查麦克风() {
         // 没有音频（强制收尾带回的空结果）不判定；有音频但全是静音则判定为没听到
         assert!(missing_voice(&[]).is_none());
-        assert!(missing_voice(&[0; 32_000]).is_some());
+        assert!(missing_voice(&[&[0; 32_000]]).is_some());
 
         let mut payload = no_voice_state("Clean.", Value::Null);
         assert_eq!(payload["text"], "", "text 留空：主窗口只弹提示，不当成一次成功的转写");
