@@ -41,15 +41,20 @@ mod update;
 use att_core::records::export::{self as record_export, ExportFormat};
 use att_core::records::{RecordError, RecordFilter, RecordUpdate};
 use att_core::state::CoreState;
+use axum::body::Body;
 use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+/// 回放音频时每次从文件读取的字节数。
+const AUDIO_CHUNK_BYTES: u64 = 64 * 1024;
 
 pub struct ServerState {
     pub core: Arc<CoreState>,
@@ -866,41 +871,63 @@ async fn records_delete(
 }
 
 /// 音频播放：支持单段 `Range` 请求（WebView 拖动进度条时按 206 回传），其余完整回传。
+/// 两种响应都边读边发，内存占用不随文件大小增长。
 async fn records_audio(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
     request_headers: HeaderMap,
 ) -> impl IntoResponse {
     match state.core.records.audio_file(&id) {
-        Ok(Some(path)) => match tokio::fs::read(&path).await {
-            Ok(bytes) => {
-                let total = bytes.len() as u64;
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, att_core::audio::audio_content_type(&path).parse().unwrap());
-                headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-                let range = request_headers.get(header::RANGE).and_then(|value| value.to_str().ok());
-                match parse_byte_range(range, total) {
-                    ByteRange::Unsatisfiable => {
-                        headers.insert(header::CONTENT_RANGE, format!("bytes */{total}").parse().unwrap());
-                        (StatusCode::RANGE_NOT_SATISFIABLE, headers).into_response()
-                    }
-                    ByteRange::Full => {
-                        headers.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
-                        (StatusCode::OK, headers, bytes).into_response()
-                    }
-                    ByteRange::Partial { start, end } => {
-                        let body = bytes[start as usize..=end as usize].to_vec();
-                        headers.insert(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}").parse().unwrap());
-                        headers.insert(header::CONTENT_LENGTH, (end - start + 1).to_string().parse().unwrap());
-                        (StatusCode::PARTIAL_CONTENT, headers, body).into_response()
-                    }
-                }
+        Ok(Some(path)) => {
+            let range = request_headers.get(header::RANGE).and_then(|value| value.to_str().ok());
+            match audio_response(&path, range).await {
+                Ok(response) => response,
+                Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
             }
-            Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        },
+        }
         Ok(None) => err(StatusCode::NOT_FOUND, "音频不存在".into()).into_response(),
         Err(e) => map_record_error(e).into_response(),
     }
+}
+
+/// 先取文件大小算出区间，再只读这一段。
+async fn audio_response(path: &std::path::Path, range: Option<&str>) -> std::io::Result<Response> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let total = file.metadata().await?.len();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, att_core::audio::audio_content_type(path).parse().unwrap());
+    headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    let (status, start, length) = match parse_byte_range(range, total) {
+        ByteRange::Unsatisfiable => {
+            headers.insert(header::CONTENT_RANGE, format!("bytes */{total}").parse().unwrap());
+            return Ok((StatusCode::RANGE_NOT_SATISFIABLE, headers).into_response());
+        }
+        ByteRange::Full => (StatusCode::OK, 0, total),
+        ByteRange::Partial { start, end } => {
+            headers.insert(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}").parse().unwrap());
+            (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
+        }
+    };
+    headers.insert(header::CONTENT_LENGTH, length.to_string().parse().unwrap());
+    file.seek(std::io::SeekFrom::Start(start)).await?;
+    Ok((status, headers, Body::from_stream(file_chunks(file, length))).into_response())
+}
+
+/// 从文件当前位置起分块读 `length` 字节。文件中途变短时以错误结束：
+/// 响应头已按原长度发出，连接会断开，播放端不会把缺了一截的数据当成完整音频。
+fn file_chunks(file: tokio::fs::File, length: u64) -> impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> {
+    futures_util::stream::try_unfold((file, length), |(mut file, remaining)| async move {
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let mut chunk = vec![0; remaining.min(AUDIO_CHUNK_BYTES) as usize];
+        let read = file.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "音频文件在读取过程中变短"));
+        }
+        chunk.truncate(read);
+        Ok(Some((chunk, (file, remaining - read as u64))))
+    })
 }
 
 /// 单段 `Range` 的解析结果。
@@ -1197,7 +1224,6 @@ async fn prompts_set_default(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::Body;
     use http_body_util::BodyExt;
     use std::net::TcpListener;
     use std::sync::Mutex;
@@ -1794,6 +1820,20 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{range}");
             assert_eq!(body, content, "{range}");
         }
+    }
+
+    #[tokio::test]
+    async fn 音频分块读取_文件中途变短时报错而不是提前正常结束() {
+        use futures_util::TryStreamExt;
+
+        let path = std::env::temp_dir().join(format!("att-server-audio-short-{}", std::process::id()));
+        std::fs::write(&path, b"abcd").unwrap();
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let error = file_chunks(file, 5).try_collect::<Vec<_>>().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        assert_eq!(file_chunks(file, 4).try_collect::<Vec<_>>().await.unwrap().concat(), b"abcd");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

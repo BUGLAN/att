@@ -12,11 +12,12 @@ local-engines = ["att-core/local-engines"]
 [dependencies]
 att-core = { path = "../att-core", default-features = false }
 axum = "0.8"
-tokio = { workspace = true }
+# io-util：回放音频按区间 seek + 分块读取
+tokio = { workspace = true, features = ["io-util"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tower-http = { version = "0.6", features = ["cors"] }
-# NDJSON 流式响应（记录优化）
+# 流式响应：NDJSON（记录优化）、音频回放
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing = { workspace = true }
 # 记录筛选的本地日期与批量导出文件名的时间
