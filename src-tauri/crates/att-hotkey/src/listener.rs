@@ -1,7 +1,7 @@
 //! 底层键盘监听入口：平台钩子 → 每个动作一台 [`Matcher`] → 回调（动作 + 按下/松开）。
 //!
 //! 绑定由 `bindings()` 在每次键事件时读取设置层发布的无锁快照（改键即时生效，无需重启监听）；
-//! 锁存期间每 250ms 用系统真实键态重同步一次（防粘滞：焦点切换/锁屏吞掉松开事件）。
+//! 锁存期间每 250ms 用系统真实键态重同步一次，Windows 还会校正未触发快捷键的普通键。
 //! 每次触发（按下 / 松开）都记一行日志，带触发来源与当时的修饰键：按住录音被意外打断时据此判断是谁报的松开。
 
 use crate::matcher::Matcher;
@@ -10,8 +10,9 @@ use att_core::settings::hotkey::ModSet;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
 #[cfg(any(target_os = "macos", windows))]
-use std::time::Duration;
+pub(super) const RESYNC_INTERVAL_MS: u32 = 250;
 
 /// 监听能不能吞掉命中的主键（macOS 有「辅助功能」权限时装的是可拦截监听；Windows 低级钩子总能吞）。
 /// 只在启动监听时确定：macOS 运行中补授权不会让已装的只读监听变成可拦截，要重启应用。
@@ -34,7 +35,7 @@ pub enum Source {
     Modifiers,
     /// 普通按键事件（及其携带的修饰键）
     Key,
-    /// 锁存期间按系统真实键态的定时校正
+    /// 按系统真实键态的定时校正
     Resync,
 }
 
@@ -153,14 +154,41 @@ impl Shared {
         self.with_matchers(Source::Key, hid, |m| m.on_key(raw, hid, down))
     }
 
-    #[cfg(any(target_os = "macos", windows))]
-    fn resync(&self, physical: ModSet) {
-        self.with_matchers(Source::Resync, None, |m| m.resync(physical));
-    }
-
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     fn is_latched(&self) -> bool {
         self.matchers.lock().map(|m| m.values().any(Matcher::is_latched)).unwrap_or(false)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn resync_windows(&self, modifiers: impl FnOnce() -> ModSet, is_down: impl Fn(u32) -> bool) {
+        use crate::windows::hid_from_key;
+
+        let mut matchers = self.matchers.lock().unwrap_or_else(|e| e.into_inner());
+        if !matchers.values().any(|m| m.is_latched() || m.other_keys() != 0) {
+            return;
+        }
+        let physical = crate::with_synthetic_window(|synthetic, _| {
+            if synthetic {
+                return None;
+            }
+            let mods = modifiers();
+            // 每个原始键只采样一次。任一动作拦截的主键，在其他匹配器里也要保留。
+            let protected: Vec<_> = matchers.values().filter_map(|m| m.suppressed_key(mods)).collect();
+            let mut sampled = BTreeMap::new();
+            let mut keep = |vk| {
+                *sampled
+                    .entry(vk)
+                    .or_insert_with(|| hid_from_key(vk).is_some_and(|hid| protected.contains(&hid)) || is_down(vk))
+            };
+            for matcher in matchers.values_mut() {
+                matcher.retain_keys(&mut keep, hid_from_key);
+            }
+            Some(mods)
+        });
+        drop(matchers);
+        if let Some(physical) = physical {
+            self.with_matchers(Source::Resync, None, |m| m.resync_latch(physical));
+        }
     }
 }
 
@@ -189,16 +217,17 @@ pub fn start(bindings: BindingSource, sink: EventSink) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         crate::macos::spawn(shared.clone())?;
         #[cfg(windows)]
-        crate::windows::spawn(shared.clone())?;
+        crate::windows::spawn(shared)?;
 
-        // 防粘滞轮询：只在锁存期间做真实键态比对
+        // Windows 在钩子消息循环里按相同间隔校正。
+        #[cfg(target_os = "macos")]
         std::thread::Builder::new()
             .name("att-hotkey-resync".into())
             .spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(std::time::Duration::from_millis(RESYNC_INTERVAL_MS.into()));
                 if shared.is_latched() {
                     if let Some(physical) = physical_modifiers() {
-                        shared.resync(physical);
+                        shared.with_matchers(Source::Resync, None, |m| m.resync(physical));
                     }
                 }
             })
@@ -214,6 +243,122 @@ mod tests {
 
     fn spec(action: HotkeyAction, mods: ModSet, key: Option<char>) -> HotkeySpec {
         HotkeySpec { action, modifiers: mods, hid_key: key.and_then(hid_from_char) }
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use super::*;
+        use crate::windows::{hid_from_key, key_event, SYNTHETIC_TEST_LOCK};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP};
+        use HotkeyAction::{ClipboardPanel, Record};
+        use KeyPhase::{Pressed, Released};
+
+        const ALT: ModSet = ModSet { ctrl: false, alt: true, shift: false, meta: false };
+        const WIN_ALT: ModSet = ModSet { meta: true, ..ALT };
+        const V: u32 = b'V' as u32;
+        const X: u32 = b'X' as u32;
+
+        fn listener() -> (Shared, std::sync::mpsc::Receiver<(HotkeyAction, KeyPhase)>) {
+            let specs = Arc::new(vec![spec(Record, WIN_ALT, None), spec(ClipboardPanel, ALT, Some('v'))]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let shared = Shared {
+                matchers: Mutex::new(BTreeMap::new()),
+                bindings: Arc::new(move || specs.clone()),
+                sink: Arc::new(move |action, phase| tx.send((action, phase)).unwrap()),
+            };
+            (shared, rx)
+        }
+
+        fn key(shared: &Shared, vk: u32, message: u32) -> bool {
+            key_event(vk, 0, message).is_some_and(|(raw, down)| shared.on_key(raw, hid_from_key(raw), down))
+        }
+
+        fn alt_v(shared: &Shared) {
+            shared.on_modifiers(ALT, Source::Modifiers);
+            assert!(key(shared, V, WM_KEYDOWN));
+            assert!(key(shared, V, WM_KEYUP));
+            shared.on_modifiers(ModSet::default(), Source::Modifiers);
+        }
+
+        #[test]
+        fn 孤立的无效键码不阻塞_alt_v() {
+            for vk in [0, 255, u32::MAX] {
+                let (shared, events) = listener();
+                assert!(!key(&shared, vk, WM_KEYDOWN));
+                alt_v(&shared);
+                assert_eq!(
+                    events.try_iter().collect::<Vec<_>>(),
+                    [(ClipboardPanel, Pressed), (ClipboardPanel, Released)]
+                );
+            }
+            for vk in [1, 254] {
+                assert_eq!(key_event(vk, 0, WM_KEYDOWN), Some((vk, true)));
+            }
+        }
+
+        #[test]
+        fn 漏掉松开时未锁存也校正_校正本身不启动录音() {
+            let _guard = SYNTHETIC_TEST_LOCK.lock().unwrap();
+            let (shared, events) = listener();
+            key(&shared, X, WM_KEYDOWN);
+            key(&shared, 0x20, WM_KEYDOWN); // 空格没有 HID 映射
+            shared.on_modifiers(WIN_ALT, Source::Modifiers);
+            shared.resync_windows(|| WIN_ALT, |_| false);
+            assert!(events.try_recv().is_err());
+            assert!(shared.matchers.lock().unwrap().values().all(|m| m.other_keys() == 0));
+            shared.on_modifiers(ModSet::default(), Source::Modifiers);
+            alt_v(&shared);
+            shared.on_modifiers(WIN_ALT, Source::Modifiers);
+            shared.on_modifiers(ModSet::default(), Source::Modifiers);
+            assert_eq!(
+                events.try_iter().collect::<Vec<_>>(),
+                [(ClipboardPanel, Pressed), (ClipboardPanel, Released), (Record, Pressed), (Record, Released)]
+            );
+        }
+
+        #[test]
+        fn 只清理已松开的键_额外按键仍阻止触发() {
+            let _guard = SYNTHETIC_TEST_LOCK.lock().unwrap();
+            let (shared, events) = listener();
+            key(&shared, X, WM_KEYDOWN);
+            key(&shared, 0x20, WM_KEYDOWN);
+            shared.resync_windows(ModSet::default, |vk| vk == X);
+            assert!(shared.matchers.lock().unwrap().values().all(|m| m.other_keys() == 1));
+            shared.on_modifiers(ALT, Source::Modifiers);
+            assert!(!key(&shared, V, WM_KEYDOWN));
+            assert!(!key(&shared, V, WM_KEYUP));
+            shared.on_modifiers(WIN_ALT, Source::Modifiers);
+            assert!(events.try_recv().is_err());
+        }
+
+        #[test]
+        fn 吞掉的_v_跨校正自动重复只触发一次_松开修饰键可恢复() {
+            let _guard = SYNTHETIC_TEST_LOCK.lock().unwrap();
+            let (shared, events) = listener();
+            shared.on_modifiers(ALT, Source::Modifiers);
+            assert!(key(&shared, V, WM_KEYDOWN));
+            shared.resync_windows(|| ALT, |_| false);
+            assert!(shared.matchers.lock().unwrap().values().all(|m| m.other_keys() == 1));
+            assert!(key(&shared, V, WM_KEYDOWN));
+            shared.resync_windows(ModSet::default, |_| false);
+            assert!(shared.matchers.lock().unwrap().values().all(|m| m.other_keys() == 0));
+            assert_eq!(events.try_iter().collect::<Vec<_>>(), [(ClipboardPanel, Pressed), (ClipboardPanel, Released)]);
+            shared.on_modifiers(ModSet { ctrl: true, ..ModSet::default() }, Source::Modifiers);
+            assert!(!key(&shared, V, WM_KEYDOWN));
+            assert!(!key(&shared, V, WM_KEYUP));
+            assert!(events.try_recv().is_err());
+        }
+
+        #[test]
+        fn 模拟输入期间不采样也不清键() {
+            let _guard = SYNTHETIC_TEST_LOCK.lock().unwrap();
+            let (shared, _events) = listener();
+            key(&shared, X, WM_KEYDOWN);
+            crate::begin_synthetic();
+            shared.resync_windows(|| panic!("不应采样修饰键"), |_| panic!("不应采样普通键"));
+            crate::end_synthetic();
+            assert!(shared.matchers.lock().unwrap().values().all(|m| m.other_keys() == 1));
+        }
     }
 
     #[test]

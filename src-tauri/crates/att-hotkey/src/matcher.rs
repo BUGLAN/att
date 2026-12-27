@@ -78,19 +78,39 @@ impl Matcher {
         self.refresh()
     }
 
-    /// 物理键态重同步（防粘滞）：修饰键以系统真实状态为准，非修饰键全部视为已松开。
+    /// 只有修饰键快照时，主键组合失效就一并清除普通键（macOS）。
     pub fn resync(&mut self, physical_mods: ModSet) -> Option<KeyPhase> {
+        if self.latched
+            && self.spec.as_ref().is_some_and(|spec| spec.hid_key.is_some() && physical_mods != spec.modifiers)
+        {
+            self.keys.clear();
+            self.hid_keys.clear();
+        }
+        self.resync_latch(physical_mods)
+    }
+
+    /// 被钩子吞掉的主键可能查不到系统按下状态，组合仍有效时等它自己的松开事件。
+    #[cfg(windows)]
+    pub(crate) fn suppressed_key(&self, physical_mods: ModSet) -> Option<u16> {
+        self.spec.as_ref().filter(|spec| self.latched && spec.modifiers == physical_mods)?.hid_key
+    }
+
+    /// 按保留下来的原始键重建 HID，避免清理一个键时误删另一个仍按着的映射。
+    #[cfg(windows)]
+    pub(crate) fn retain_keys(&mut self, mut keep: impl FnMut(u32) -> bool, hid_from_key: fn(u32) -> Option<u16>) {
+        let before = self.keys.len();
+        self.keys.retain(|&raw| keep(raw));
+        if self.keys.len() != before {
+            self.hid_keys = self.keys.iter().copied().filter_map(hid_from_key).collect();
+        }
+    }
+
+    /// 校正只能结束已触发的动作，清掉残留键时不能顺带启动录音。
+    pub(crate) fn resync_latch(&mut self, physical_mods: ModSet) -> Option<KeyPhase> {
         if !self.latched {
             return None;
         }
         self.mods = physical_mods;
-        let Some(spec) = &self.spec else {
-            return self.refresh();
-        };
-        if spec.hid_key.is_some() && physical_mods != spec.modifiers {
-            self.keys.clear();
-            self.hid_keys.clear();
-        }
         self.refresh()
     }
 

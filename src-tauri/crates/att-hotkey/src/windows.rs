@@ -2,7 +2,7 @@
 //!
 //! 命中快捷键的主键事件在钩子里吞掉（返回非零），不再送给前台应用。
 
-use crate::listener::{Shared, Source};
+use crate::listener::{Shared, Source, RESYNC_INTERVAL_MS};
 use crate::SYNTHETIC_EVENT_TAG;
 use att_core::settings::hotkey::{hid_from_char, ModSet};
 use std::sync::{Arc, OnceLock};
@@ -12,8 +12,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, KBDLLHOOKSTRUCT, MSG,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer, SetTimer, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER,
 };
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
@@ -55,7 +56,7 @@ fn is_down(vk: u32) -> bool {
 }
 
 /// Windows 虚拟键码 → HID：设置项只录入字母数字；Esc 由内部取消绑定单独使用。
-fn hid_from_key(vk: u32) -> Option<u16> {
+pub(super) fn hid_from_key(vk: u32) -> Option<u16> {
     if vk == VK_ESCAPE {
         Some(crate::HID_ESCAPE)
     } else {
@@ -97,20 +98,24 @@ fn canonical_modifier(vk: u32) -> u32 {
     }
 }
 
+/// KBDLLHOOKSTRUCT 只定义了 1..=254。越界事件可能没有对应的松开，不能进入匹配器。
+/// 掩护键和落墨模拟的输入（如粘贴的 Ctrl+V）也原样传递。
+pub(super) fn key_event(vk: u32, extra: usize, message: u32) -> Option<(u32, bool)> {
+    if !(1..=254).contains(&vk) || vk == u32::from(VK_MASK_KEY) || extra == SYNTHETIC_EVENT_TAG as usize {
+        return None;
+    }
+    match message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => Some((vk, true)),
+        WM_KEYUP | WM_SYSKEYUP => Some((vk, false)),
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         if let Some(shared) = SHARED.get() {
             let info = &*(lparam as *const KBDLLHOOKSTRUCT);
-            let message = wparam as u32;
-            // 自己模拟的按键（掩护键、自动输入、粘贴的 Ctrl+V）不参与匹配：
-            // 否则掩护键会被当成「又按了一个键」，粘贴的 Ctrl 会让按住的组合被判成松开
-            if info.vkCode == VK_MASK_KEY as u32 || info.dwExtraInfo == SYNTHETIC_EVENT_TAG as usize {
-                return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
-            }
-            let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-            let up = message == WM_KEYUP || message == WM_SYSKEYUP;
-            if down || up {
-                let vk = info.vkCode;
+            if let Some((vk, down)) = key_event(info.vkCode, info.dwExtraInfo, wparam as u32) {
                 if is_modifier(vk) {
                     let modifiers = crate::with_synthetic_window(|synthetic, releases| {
                         if synthetic {
@@ -127,8 +132,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     }
                 } else {
                     // 非修饰键事件也顺带校正一次修饰键（与 macOS 每个事件带完整 flags 对齐）
-                    let sampled_modifiers =
-                        crate::with_synthetic_window(|synthetic, _| (!synthetic).then(|| modifiers_with(None)));
+                    let sampled_modifiers = physical_modifiers();
                     if let Some(modifiers) = sampled_modifiers {
                         shared.on_modifiers(modifiers, Source::Key);
                     }
@@ -169,7 +173,7 @@ fn send_mask_key() {
 
 /// 在专用线程上安装低级键盘钩子并泵消息。
 pub fn spawn(shared: Arc<Shared>) -> Result<(), String> {
-    if SHARED.set(shared).is_err() {
+    if SHARED.set(shared.clone()).is_err() {
         return Err("键盘监听已启动".into());
     }
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -182,17 +186,35 @@ pub fn spawn(shared: Arc<Shared>) -> Result<(), String> {
                 let _ = ready_tx.send(Err("安装键盘钩子失败".into()));
                 return;
             }
+            // 钩子返回后系统才更新异步键态。在同一消息循环校正，避免另一线程把刚按下的键当成已松开。
+            let timer = SetTimer(std::ptr::null_mut(), 0, RESYNC_INTERVAL_MS, None);
+            if timer == 0 {
+                let error = std::io::Error::last_os_error();
+                UnhookWindowsHookEx(hook);
+                let _ = ready_tx.send(Err(format!("启动热键校正定时器失败: {error}")));
+                return;
+            }
             crate::listener::set_suppresses_keys(true);
             let _ = ready_tx.send(Ok(()));
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.hwnd.is_null() && msg.message == WM_TIMER && msg.wParam == timer {
+                    shared.resync_windows(|| modifiers_with(None), is_down);
+                    continue;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            KillTimer(std::ptr::null_mut(), timer);
+            UnhookWindowsHookEx(hook);
         })
         .map_err(|e| format!("无法启动热键线程: {e}"))?;
     ready_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or_else(|_| Err("键盘监听启动超时".into()))
 }
+
+// 模拟输入窗口是进程级状态，涉及它的测试不能并行修改或采样。
+#[cfg(test)]
+pub(super) static SYNTHETIC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -206,6 +228,7 @@ mod tests {
 
     #[test]
     fn 合成窗口跳过键态校正并记住物理松开() {
+        let _guard = super::SYNTHETIC_TEST_LOCK.lock().unwrap();
         let vk = super::VK_LMENU;
         crate::begin_synthetic();
         assert_eq!(physical_modifiers(), None);
