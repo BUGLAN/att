@@ -232,6 +232,33 @@ mod tests {
     }
 
     #[test]
+    fn 未映射的额外普通键阻止_alt_v_误触发() {
+        const ALT: ModSet = ModSet { ctrl: false, alt: true, shift: false, meta: false };
+        const VK_V: u32 = 0x56;
+        const VK_F7: u32 = 0x76;
+        let v = hid_from_char('v');
+
+        // Windows F7 没有可用的 HID 主键；它仍进入普通键集合，不能被当成额外的 Alt+V 主键。
+        let mut m = Matcher::default();
+        m.set_spec(spec(ALT, Some('v')));
+        m.on_modifiers(ALT);
+        assert_eq!(m.on_key(VK_F7, None, true), None);
+        assert_eq!(m.other_keys(), 1);
+        assert!(!m.is_latched());
+        assert_eq!(m.on_key(VK_F7, None, false), None);
+        assert_eq!(m.on_key(VK_V, v, true), Some(KeyPhase::Pressed));
+        assert_eq!(m.on_key(VK_V, v, false), Some(KeyPhase::Released));
+
+        let mut with_f7 = Matcher::default();
+        with_f7.set_spec(spec(ALT, Some('v')));
+        with_f7.on_modifiers(ALT);
+        assert_eq!(with_f7.on_key(VK_F7, None, true), None);
+        assert_eq!(with_f7.on_key(VK_V, v, true), None);
+        assert_eq!(with_f7.other_keys(), 2);
+        assert!(!with_f7.is_latched(), "按着的额外 F7 仍计作普通键");
+    }
+
+    #[test]
     fn 换绑定与重同步_合成释放() {
         let mut m = Matcher::default();
         m.set_spec(spec(CMD_ALT, None));

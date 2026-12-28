@@ -56,10 +56,12 @@ fn is_down(vk: u32) -> bool {
 
 /// Windows 虚拟键码 → HID：设置项只录入字母数字；Esc 由内部取消绑定单独使用。
 fn hid_from_key(vk: u32) -> Option<u16> {
-    if vk == VK_ESCAPE {
-        Some(crate::HID_ESCAPE)
-    } else {
-        char::from_u32(vk).filter(|c| c.is_ascii_alphanumeric()).and_then(hid_from_char)
+    match vk {
+        VK_ESCAPE => Some(crate::HID_ESCAPE),
+        // 只接受主键盘字母和数字。小键盘（0x60..=0x6F）与功能键（0x70..=0x87）的键码
+        // 也落在 ASCII 字符区间，不能按字符可打印性判断。
+        0x30..=0x39 | 0x41..=0x5A => char::from_u32(vk).and_then(hid_from_char),
+        _ => None,
     }
 }
 
@@ -197,11 +199,37 @@ pub fn spawn(shared: Arc<Shared>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{hid_from_key, physical_modifiers};
+    use att_core::settings::hotkey::hid_from_char;
 
     #[test]
     fn esc_映射到_hid_供内部取消绑定使用() {
         assert_eq!(hid_from_key(super::VK_ESCAPE), Some(crate::HID_ESCAPE));
         assert_eq!(hid_from_key(b'R' as u32), att_core::settings::hotkey::hid_from_char('r'));
+    }
+
+    #[test]
+    fn 字母数字键按虚拟键码映射到主键盘_hid() {
+        for c in 'a'..='z' {
+            let vk = c.to_ascii_uppercase() as u32;
+            assert_eq!(hid_from_key(vk), hid_from_char(c), "字母 VK 0x{vk:02X}");
+        }
+        for c in '0'..='9' {
+            assert_eq!(hid_from_key(c as u32), hid_from_char(c), "数字 VK 0x{:02X}", c as u32);
+        }
+        assert_eq!(hid_from_key(0x3A), None, "0x3A..=0x40 未定义");
+        assert_eq!(hid_from_key(0x40), None, "0x3A..=0x40 未定义");
+    }
+
+    #[test]
+    fn 功能键和小键盘不映射为字母数字_hid() {
+        assert_eq!(hid_from_key(0x56), hid_from_char('v'), "V");
+        assert_eq!(hid_from_key(0x76), None, "F7 不能误映射成小写 v");
+        for vk in 0x70..=0x87 {
+            assert_eq!(hid_from_key(vk), None, "功能键 VK 0x{vk:02X}");
+        }
+        for vk in 0x60..=0x6F {
+            assert_eq!(hid_from_key(vk), None, "小键盘 VK 0x{vk:02X}");
+        }
     }
 
     #[test]
