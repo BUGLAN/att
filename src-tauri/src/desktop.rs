@@ -107,6 +107,43 @@ fn copy_selection_inner(while_shortcut_held: bool) -> Result<Option<String>, Str
     Ok(text)
 }
 
+/// 翻译用的取选区：模拟复制，读完把用户剪贴板原样放回（阻塞约 0.1~1s，允许快捷键仍被按住）。
+///
+/// 与 [`copy_selection`] 的区别是不留痕迹：先完整保管原内容，保管不全就报错、不去复制；读完只在剪贴板
+/// 仍是这次复制的内容时才放回，期间用户自己复制了别的东西就不动它。整个过程剪贴板监控暂停，不进历史。
+/// 返回 `Ok(None)`：没有选中文字。
+pub(crate) fn copy_selection_preserving(owner: isize) -> Result<Option<String>, String> {
+    use att_selection::snapshot::{is_whole_line_copy, Snapshot};
+    platform::ensure_typing_ready().map_err(|e| e.replace("自动输入", "读取选中文本"))?;
+    let _paused = crate::clipboard::pause_capture();
+    let snapshot =
+        Snapshot::capture().map_err(|reason| format!("无法保留剪贴板里原有的内容，已放弃读取选区：{reason}"))?;
+    let before = platform::clipboard_change_count().ok_or("当前平台暂不支持读取选中文本")?;
+    platform::copy_while_shortcut_held()?;
+    let deadline = Instant::now() + COPY_TIMEOUT;
+    // 有的应用分两步写（先清空再放内容）：内容还空着就继续等。读到文字马上结束，把占用剪贴板的时间压到最短——
+    // 之后再出现的写入是用户自己的复制，不能当成这次复制的后续
+    let (copied, text) = loop {
+        std::thread::sleep(COPY_POLL);
+        let count = platform::clipboard_change_count().unwrap_or(before);
+        let text = if count == before { None } else { read_clipboard_text() };
+        let steady = platform::clipboard_change_count() == Some(count);
+        if (steady && text.is_some()) || Instant::now() >= deadline {
+            break (count, text);
+        }
+    };
+    if copied == before {
+        return Ok(None);
+    }
+    let text = text.filter(|text| !text.trim().is_empty() && !is_whole_line_copy());
+    match snapshot.restore(copied, owner) {
+        Ok(true) => crate::clipboard::skip_restored(before),
+        Ok(false) => tracing::info!("读取选区期间剪贴板有新内容，不放回旧内容"),
+        Err(reason) => return Err(format!("没能放回剪贴板原有的内容：{reason}")),
+    }
+    Ok(text)
+}
+
 /// 系统剪贴板的换代计数（macOS `NSPasteboard.changeCount` / Windows `GetClipboardSequenceNumber`）：
 /// 任何程序写一次剪贴板就变；读取很便宜，不碰剪贴板内容。其他平台返回 `None`。
 pub(crate) fn clipboard_change_count() -> Option<i64> {

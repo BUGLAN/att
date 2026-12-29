@@ -41,6 +41,8 @@ test('搜索：关键词大小写不敏感，只保留命中页并去掉空分�
   const clipboard = buildNavGroups('悬浮框')
   assert.deepEqual(clipboard.flatMap((group) => group.items.map((item) => item.id)), ['clipboard'])
 
+  assert.deepEqual(buildNavGroups('划词').flatMap((group) => group.items.map((item) => item.id)), ['translate'])
+
   const startup = buildNavGroups('开机自启')
   assert.deepEqual(startup.flatMap((group) => group.items.map((item) => item.id)), ['startup-window'])
 

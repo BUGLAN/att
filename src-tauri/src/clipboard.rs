@@ -15,6 +15,7 @@ use att_core::state::CoreState;
 use att_core::storage::json_store;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,33 @@ static INTERNAL_WRITES: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 /// 本应用写完剪贴板后的换代计数（最近几次）：监控看到即跳过，不读内容
 static INTERNAL_CHANGES: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 const INTERNAL_CHANGES_KEPT: usize = 8;
+
+/// 正在借用剪贴板读选区（[`pause_capture`]）的层数：大于 0 时监控不读内容
+static PAUSED: AtomicUsize = AtomicUsize::new(0);
+/// 监控最近处理过的换代计数：据此判断借用之前的内容有没有入过库
+static LAST_SEEN: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// 借用剪贴板期间暂停监控，丢弃时恢复。
+pub(crate) struct CapturePause;
+
+impl Drop for CapturePause {
+    fn drop(&mut self) {
+        PAUSED.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn pause_capture() -> CapturePause {
+    PAUSED.fetch_add(1, Ordering::SeqCst);
+    CapturePause
+}
+
+/// 借用结束、原内容已放回：`before` 是借用前的换代计数。那份内容监控已经见过时，这次放回不算新复制；
+/// 没见过（刚复制就按了翻译快捷键）就照常入库，不能丢。
+pub(crate) fn skip_restored(before: i64) {
+    if LAST_SEEN.load(Ordering::SeqCst) == before {
+        mark_internal_change();
+    }
+}
 
 /// 写剪贴板成功后调用：记下此刻的换代计数（拿不到计数的平台什么也不做，靠内容标记）。
 pub(crate) fn mark_internal_change() {
@@ -103,7 +131,12 @@ pub(crate) fn start(core: Arc<CoreState>) {
         };
         tracing::info!("剪贴板监控已启动（{}ms 轮询）", POLL_INTERVAL.as_millis());
         loop {
+            LAST_SEEN.store(last_change.unwrap_or(i64::MIN), Ordering::SeqCst);
             std::thread::sleep(POLL_INTERVAL);
+            // 翻译正借用剪贴板读选区：不推进计数，等它放回原内容后再看
+            if PAUSED.load(Ordering::SeqCst) > 0 {
+                continue;
+            }
             if core.backup_maintenance_active() {
                 last_change = crate::desktop::clipboard_change_count();
                 continue;
@@ -319,6 +352,16 @@ mod tests {
         }
         assert!(!consume_change(-120), "太早的已被挤掉");
         assert!(consume_change(-101));
+    }
+
+    #[test]
+    fn 借用剪贴板_可嵌套_丢弃后恢复监控() {
+        let first = pause_capture();
+        let second = pause_capture();
+        drop(first);
+        assert_eq!(PAUSED.load(Ordering::SeqCst), 1, "还有一层没结束");
+        drop(second);
+        assert_eq!(PAUSED.load(Ordering::SeqCst), 0);
     }
 
     #[test]

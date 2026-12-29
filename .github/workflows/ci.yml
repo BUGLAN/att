@@ -78,18 +78,18 @@ jobs:
         working-directory: src-tauri
         run: cargo fmt --all -- --check
 
-      - name: Clippy（core / server / hotkey / qwen / audio）
+      - name: Clippy（core / server / hotkey / selection / qwen / audio）
         working-directory: src-tauri
         run: >-
           cargo clippy
-          -p att-core -p att-server -p att-hotkey -p att-qwen -p att-audio
+          -p att-core -p att-server -p att-hotkey -p att-selection -p att-qwen -p att-audio
           --no-default-features --all-targets -- -D warnings
 
-      - name: Rust 测试（core / server / hotkey / qwen / audio）
+      - name: Rust 测试（core / server / hotkey / selection / qwen / audio）
         working-directory: src-tauri
         run: >-
           cargo test
-          -p att-core -p att-server -p att-hotkey -p att-qwen -p att-audio
+          -p att-core -p att-server -p att-hotkey -p att-selection -p att-qwen -p att-audio
           --no-default-features
 
   rust-windows:
@@ -110,11 +110,11 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Clippy（Windows 专属 core / hotkey / qwen）
+      - name: Clippy（Windows 专属 core / hotkey / selection / qwen）
         working-directory: src-tauri
         run: >-
           cargo clippy
-          -p att-core -p att-hotkey -p att-qwen
+          -p att-core -p att-hotkey -p att-selection -p att-qwen
           --no-default-features --all-targets -- -D warnings
 
       - name: Rust 测试（qwen）

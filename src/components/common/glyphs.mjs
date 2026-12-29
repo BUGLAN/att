@@ -45,6 +45,20 @@ export const ACTION_GLYPHS = Object.freeze({
   close: '關'
 })
 
+/** 翻译悬浮窗的旁注：标在每段内容左侧，说明这一段是什么 */
+export const TRANSLATE_GLYPHS = Object.freeze({
+  brand: '譯',
+  source: '原',
+  translation: '譯',
+  explanation: '解',
+  question: '問',
+  answer: '答',
+  send: '送',
+  stop: '止',
+  permission: '權',
+  pin: '釘'
+})
+
 /** 剪贴板条目类型（code 在界面上叫「长文本」） */
 export const CLIP_TYPE_GLYPHS = Object.freeze({
   text: '文',

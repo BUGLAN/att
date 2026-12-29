@@ -322,11 +322,87 @@ pub(crate) fn open_main_window(app: AppHandle) {
 }
 
 /// 悬浮窗「设置」按钮：唤起主窗口并跳到设置页（旧 main:open-settings 通道）。
+/// `section` 是设置页的分页标识（如 `llm`），不给就停在上次的分页。
 #[tauri::command]
-pub(crate) fn open_main_settings(app: AppHandle) {
+pub(crate) fn open_main_settings(app: AppHandle, section: Option<String>) {
     use tauri::Emitter;
     crate::show_main_window(&app);
-    let _ = app.emit_to("main", "navigate:settings", ());
+    let _ = app.emit_to("main", "navigate:settings", section);
+}
+
+// ---------------- 划词翻译 ----------------
+
+/// 悬浮窗页面挂载时拉取当前会话（页面加载晚于第一次推送的情形）；没有会话返回 null。
+#[tauri::command]
+pub(crate) fn get_translate_session() -> Value {
+    crate::translate::panel::session()
+}
+
+/// ✕ / 窗口内按 Esc：收起，焦点在窗口里时还给原来的应用。
+#[tauri::command]
+pub(crate) fn translate_panel_close(app: AppHandle) {
+    crate::translate::panel::close(&app, true);
+}
+
+/// 用户点了追问输入框或在内容里选了字：窗口这时才接收键盘焦点。
+#[tauri::command]
+pub(crate) fn translate_panel_focus(app: AppHandle) {
+    crate::translate::panel::focus(&app);
+}
+
+#[tauri::command]
+pub(crate) fn translate_panel_pin(app: AppHandle, pinned: bool) {
+    crate::translate::panel::set_pinned(&app, pinned);
+}
+
+/// 开始拖动：`edges` 为 null 是移动窗口，否则是拖那几条边调整尺寸。
+#[tauri::command]
+pub(crate) fn translate_panel_drag_start(edges: Option<crate::translate::panel::Edges>) {
+    crate::translate::panel::drag_start(edges);
+}
+
+/// 拖动中 / 松手（`done`）：位置按系统光标算，松手时把尺寸记进设置。
+#[tauri::command]
+pub(crate) fn translate_panel_drag(app: AppHandle, done: bool) {
+    if done {
+        crate::translate::panel::drag_end(&app);
+    } else {
+        crate::translate::panel::drag_update(&app);
+    }
+}
+
+#[tauri::command]
+pub(crate) fn get_translate_panel_layout(app: AppHandle) -> Value {
+    crate::translate::panel::layout(&app)
+}
+
+#[tauri::command]
+pub(crate) fn translate_panel_reset_size(app: AppHandle) {
+    crate::translate::panel::reset_size(&app);
+}
+
+#[tauri::command]
+pub(crate) fn translate_panel_reset_position(app: AppHandle) {
+    crate::translate::panel::reset_position(&app);
+}
+
+/// 图标页面挂载时拉取当前显示的内容；没有返回 null。
+#[tauri::command]
+pub(crate) fn get_translate_icon_view() -> Value {
+    crate::translate::icon::view()
+}
+
+/// 点了「譯」图标：翻译当时的选区。放到别的线程：首次会创建悬浮窗。
+#[tauri::command]
+pub(crate) async fn translate_icon_click(app: AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || crate::translate::icon::click(&app)).await;
+}
+
+/// 正在运行、有界面的应用（设置页「排除的应用」）：`[{ id, name }]`。
+#[tauri::command]
+pub(crate) async fn list_running_apps() -> Vec<Value> {
+    let apps = tauri::async_runtime::spawn_blocking(att_selection::running_apps).await.unwrap_or_default();
+    apps.into_iter().map(|app| json!({ "id": app.id, "name": app.name })).collect()
 }
 
 /// 悬浮窗页面挂载时拉取最近状态（页面加载晚于首次推送的情形）。

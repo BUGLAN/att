@@ -119,13 +119,13 @@ fn match_named_tag_at(chars: &[char], start: usize, tag: &str) -> Option<usize> 
     (index < len && chars[index] == '>').then_some(index - start + 1)
 }
 
-/// 从 `chars[start] == '<'` 起匹配任一信封标签的 `<[/] tag >` 变体（大小写、空白），返回消耗的字符数。
-fn match_tag_at(chars: &[char], start: usize) -> Option<usize> {
-    ENVELOPE_TAGS.iter().find_map(|tag| match_named_tag_at(chars, start, tag))
-}
-
 /// 中和信封标签（把命中的 `<` 换成 `&lt;`，正文仍可读但不再构成边界）。不截断，长度由调用方把关。
 pub fn sanitize_for_envelope(raw: &str) -> String {
+    neutralize_tags(raw, &ENVELOPE_TAGS)
+}
+
+/// 中和 `tags` 里任一标签的 `<[/] tag >` 变体（大小写、空白）；划词翻译用自己的一组标签。
+pub fn neutralize_tags(raw: &str, tags: &[&str]) -> String {
     if !raw.contains('<') {
         return raw.to_string();
     }
@@ -134,7 +134,7 @@ pub fn sanitize_for_envelope(raw: &str) -> String {
     let mut index = 0;
     while index < chars.len() {
         if chars[index] == '<' {
-            if let Some(consumed) = match_tag_at(&chars, index) {
+            if let Some(consumed) = tags.iter().find_map(|tag| match_named_tag_at(&chars, index, tag)) {
                 out.push_str("&lt;");
                 out.extend(&chars[index + 1..index + consumed]);
                 index += consumed;

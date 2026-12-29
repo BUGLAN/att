@@ -75,6 +75,17 @@ pub const MOUSE_SHAKE_ROUNDS_RANGE: (f64, f64) = (0.75, 4.0);
 /// 唤出的录音图标等人点击的时长范围（秒）。
 pub const MOUSE_SHAKE_HOLD_SECONDS_RANGE: (f64, f64) = (1.0, 30.0);
 
+/// 划词翻译悬浮窗的默认尺寸与最小尺寸（逻辑像素，不含阴影边）；上限取决于当时的屏幕，由窗口层夹取。
+pub const TRANSLATE_PANEL_DEFAULT_SIZE: (i64, i64) = (460, 420);
+pub const TRANSLATE_PANEL_MIN_SIZE: (i64, i64) = (360, 280);
+
+/// 不自动显示划词图标的应用：`id` 在 macOS 是 bundle id，Windows 是小写的可执行文件名；`name` 只用于展示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcludedApp {
+    pub id: String,
+    pub name: String,
+}
+
 /// 默认值变更需要升级旧设置时，递增修订号并在 `upgrade_legacy_defaults` 中补充迁移。
 pub const SETTINGS_REVISION: i64 = 2;
 
@@ -206,6 +217,25 @@ pub struct UserSettings {
     pub last_used_preset_id: Option<String>,
     /// 「优化选中文本」用的预设；None = 跟随 `default_preset_id`
     pub rewrite_preset_id: Option<String>,
+    // ---- 划词翻译（快捷键与开关存在 `hotkeys` 的 TranslateSelection 绑定里）----
+    /// 选中文字后自动显示「譯」图标；旧数据缺字段 = 关闭
+    pub translate_icon_enabled: bool,
+    /// 翻译用的模型；None = 跟随 LLM 服务的默认模型
+    pub translate_model_id: Option<String>,
+    /// 默认模式：`learn` 学习解读 | `quick` 快速翻译
+    pub translate_mode: String,
+    /// 源语言：`auto` 或 [`crate::translate::LANGUAGES`] 里的语种码
+    pub translate_source_lang: String,
+    pub translate_target_lang: String,
+    pub translate_explain_lang: String,
+    /// 不自动显示图标的应用（快捷键仍可用）
+    #[serde(default, deserialize_with = "deserialize_excluded_apps_lenient")]
+    pub translate_excluded_apps: Vec<ExcludedApp>,
+    /// 悬浮窗尺寸，只由拖动写入（[`UserSettings::set_translate_panel_size`]），不在 PUT 白名单里
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
+    pub translate_panel_width: i64,
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
+    pub translate_panel_height: i64,
     // ---- 热键（新版多绑定模型，取代旧 hotkey 单对象）----
     /// 宽容读：认不出的绑定（如更新版本新增的动作）只丢那一条，不能让整份设置回落默认值
     #[serde(default, deserialize_with = "deserialize_hotkeys_lenient")]
@@ -283,6 +313,15 @@ impl UserSettings {
             default_preset_id: None,
             last_used_preset_id: None,
             rewrite_preset_id: None,
+            translate_icon_enabled: false,
+            translate_model_id: None,
+            translate_mode: "learn".into(),
+            translate_source_lang: "auto".into(),
+            translate_target_lang: "zh-CN".into(),
+            translate_explain_lang: "zh-CN".into(),
+            translate_excluded_apps: Vec::new(),
+            translate_panel_width: TRANSLATE_PANEL_DEFAULT_SIZE.0,
+            translate_panel_height: TRANSLATE_PANEL_DEFAULT_SIZE.1,
             hotkeys: vec![
                 HotkeyBinding::default_binding(platform),
                 HotkeyBinding::default_for(HotkeyAction::RecordToggle, platform),
@@ -291,6 +330,7 @@ impl UserSettings {
                 HotkeyBinding::default_for(HotkeyAction::ShowMainWindow, platform),
                 HotkeyBinding::default_for(HotkeyAction::VoiceRewriteSelection, platform),
                 HotkeyBinding::default_for(HotkeyAction::CyclePreset, platform),
+                HotkeyBinding::default_for(HotkeyAction::TranslateSelection, platform),
             ],
             settings_revision: SETTINGS_REVISION,
         }
@@ -348,9 +388,18 @@ impl UserSettings {
             HotkeyAction::ShowMainWindow,
             HotkeyAction::VoiceRewriteSelection,
             HotkeyAction::CyclePreset,
+            HotkeyAction::TranslateSelection,
         ] {
             if self.binding_of(action).is_none() {
-                self.hotkeys.push(HotkeyBinding::default_for(action, platform));
+                let mut binding = HotkeyBinding::default_for(action, platform);
+                // 用户早就把这组键给了别的动作：新动作先停用，否则之后任何设置都会因撞键保存失败
+                if let Some(taken) = self.hotkeys.iter().find(|b| b.enabled && b.same_combo(&binding)) {
+                    if binding.enabled {
+                        tracing::warn!("{}的默认快捷键已被{}占用，暂不启用", action.label(), taken.action.label());
+                    }
+                    binding.enabled = false;
+                }
+                self.hotkeys.push(binding);
             }
         }
         // 触发方式由动作决定，存盘字段跟着归一（防止手改 / 旧数据里不一致）
@@ -424,6 +473,12 @@ impl UserSettings {
         self.clipboard_panel_max_width = defaults.clipboard_panel_max_width;
     }
 
+    /// 写入划词翻译悬浮窗尺寸（只保证不小于最小尺寸；上限由窗口层按屏幕夹取）。
+    pub fn set_translate_panel_size(&mut self, width: i64, height: i64) {
+        self.translate_panel_width = width.max(TRANSLATE_PANEL_MIN_SIZE.0);
+        self.translate_panel_height = height.max(TRANSLATE_PANEL_MIN_SIZE.1);
+    }
+
     /// 指定动作的绑定；还没有时给平台默认值。
     fn binding_or_default(&self, action: HotkeyAction, platform: Platform) -> HotkeyBinding {
         self.binding_of(action).cloned().unwrap_or_else(|| HotkeyBinding::default_for(action, platform))
@@ -481,6 +536,7 @@ const EXTRA_HOTKEY_FIELDS: &[(HotkeyAction, &str, &str)] = &[
     (HotkeyAction::ShowMainWindow, "show_main_window_hotkey", "show_main_window_enabled"),
     (HotkeyAction::VoiceRewriteSelection, "voice_rewrite_hotkey", "voice_rewrite_enabled"),
     (HotkeyAction::CyclePreset, "cycle_preset_hotkey", "cycle_preset_enabled"),
+    (HotkeyAction::TranslateSelection, "translate_hotkey", "translate_enabled"),
 ];
 
 /// 设置更新结果：值真正变化的运行时键、清理相关的键（供上层触发重载模型 / 清理）。
@@ -705,6 +761,37 @@ pub fn apply_settings_update(
                 settings.rewrite_preset_id = (!id.is_empty()).then(|| id.to_string());
             }
 
+            // ---- 划词翻译 ----
+            // 空串 = 跟随默认模型
+            "translate_model_id" => {
+                let id = value.as_str().ok_or_else(|| type_error("字符串"))?.trim();
+                settings.translate_model_id = (!id.is_empty()).then(|| id.to_string());
+            }
+            "translate_mode" => {
+                let mode = value.as_str().ok_or_else(|| type_error("字符串"))?;
+                if !matches!(mode, "learn" | "quick") {
+                    return Err(format!("字段 translate_mode 取值非法: {mode}"));
+                }
+                settings.translate_mode = mode.into();
+            }
+            "translate_source_lang" | "translate_target_lang" | "translate_explain_lang" => {
+                let lang = value.as_str().ok_or_else(|| type_error("字符串"))?;
+                let auto_source = key == "translate_source_lang" && lang == "auto";
+                if !auto_source && crate::translate::language_name(lang).is_none() {
+                    return Err(format!("字段 {key} 不支持的语言: {lang}"));
+                }
+                match key.as_str() {
+                    "translate_source_lang" => settings.translate_source_lang = lang.into(),
+                    "translate_target_lang" => settings.translate_target_lang = lang.into(),
+                    _ => settings.translate_explain_lang = lang.into(),
+                }
+            }
+            "translate_excluded_apps" => {
+                let apps: Vec<ExcludedApp> =
+                    serde_json::from_value(value.clone()).map_err(|_| type_error("应用列表（id、name）"))?;
+                settings.translate_excluded_apps = normalize_excluded_apps(apps);
+            }
+
             // ---- 整数键 ----
             "qwen_asr_max_new_tokens" => {
                 let mut tokens = settings.qwen_asr_max_new_tokens;
@@ -800,6 +887,7 @@ pub fn apply_settings_update(
             "auto_copy_to_clipboard" => set_bool(&mut settings.auto_copy_to_clipboard, value, &type_error)?,
             "auto_download_updates" => set_bool(&mut settings.auto_download_updates, value, &type_error)?,
             "launch_at_login" => set_bool(&mut settings.launch_at_login, value, &type_error)?,
+            "translate_icon_enabled" => set_bool(&mut settings.translate_icon_enabled, value, &type_error)?,
 
             // 未知键：静默丢弃（契约如此）
             _ => {}
@@ -903,6 +991,31 @@ where
     let value = Value::deserialize(deserializer)?;
     let words = value.as_array().map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>());
     Ok(crate::stt::hotwords::normalize(words.unwrap_or_default()))
+}
+
+/// 排除应用宽容反序列化：结构不对的条目跳过，不拖垮整份设置。
+fn deserialize_excluded_apps_lenient<'de, D>(deserializer: D) -> Result<Vec<ExcludedApp>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    let items = value.as_array().cloned().unwrap_or_default();
+    Ok(normalize_excluded_apps(items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect()))
+}
+
+/// 去掉空标识与重复项；没有名称时用标识代替。
+fn normalize_excluded_apps(apps: Vec<ExcludedApp>) -> Vec<ExcludedApp> {
+    let mut kept: Vec<ExcludedApp> = Vec::new();
+    for app in apps {
+        let id = app.id.trim().to_string();
+        if id.is_empty() || kept.iter().any(|other| other.id.eq_ignore_ascii_case(&id)) {
+            continue;
+        }
+        let name = app.name.trim();
+        let name = if name.is_empty() { id.clone() } else { name.to_string() };
+        kept.push(ExcludedApp { id, name });
+    }
+    kept
 }
 
 /// 剥离退役键（原地）。
@@ -1164,6 +1277,88 @@ mod tests {
         assert!(view["hotkey"].is_object(), "旧 hotkey 兼容字段必须存在");
         assert_eq!(view["launch_at_login"], json!(false));
         assert_eq!(view["main_window_close_action"], json!("tray"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 划词翻译_旧数据兜底_保存重读与取值校验() {
+        let dir = temp_dir("translate");
+        let path = dir.join("settings.json");
+        let crypto = Crypto::load_or_create(&dir).unwrap();
+        std::fs::write(&path, json!({ "asr_provider": "whisper" }).to_string()).unwrap();
+        let mut settings = UserSettings::load(&path, Platform::Macos);
+        assert!(!settings.translate_icon_enabled, "自动划词默认关闭");
+        assert!(settings.binding_of(HotkeyAction::TranslateSelection).unwrap().enabled, "快捷键翻译默认开启");
+        assert_eq!((settings.translate_mode.as_str(), settings.translate_source_lang.as_str()), ("learn", "auto"));
+        assert_eq!((settings.translate_panel_width, settings.translate_panel_height), (460, 420));
+
+        let body = json!({
+            "translate_icon_enabled": true,
+            "translate_model_id": "mdl-1",
+            "translate_mode": "quick",
+            "translate_source_lang": "en",
+            "translate_target_lang": "ja",
+            "translate_explain_lang": "zh-TW",
+            "translate_excluded_apps": [
+                { "id": "com.apple.Terminal", "name": "终端" },
+                { "id": "COM.apple.terminal", "name": "重复" },
+                { "id": " ", "name": "空" },
+                { "id": "code.exe", "name": "" }
+            ],
+            "translate_hotkey": { "modifiers": ["ctrl", "alt"], "key": "t" },
+            // 尺寸只由拖动写入，设置页带回来的旧值不能覆盖
+            "translate_panel_width": 999
+        });
+        apply_settings_update(&mut settings, &body, Platform::Macos, &crypto).unwrap();
+        settings.set_translate_panel_size(520, 100);
+        settings.save(&path).unwrap();
+        let reloaded = UserSettings::load(&path, Platform::Macos);
+        assert!(reloaded.translate_icon_enabled);
+        assert_eq!(reloaded.translate_model_id.as_deref(), Some("mdl-1"));
+        assert_eq!(reloaded.translate_target_lang, "ja");
+        assert_eq!(
+            reloaded.translate_excluded_apps,
+            vec![
+                ExcludedApp { id: "com.apple.Terminal".into(), name: "终端".into() },
+                ExcludedApp { id: "code.exe".into(), name: "code.exe".into() },
+            ]
+        );
+        assert_eq!((reloaded.translate_panel_width, reloaded.translate_panel_height), (520, 280), "不小于最小尺寸");
+        assert_eq!(reloaded.public_view(Platform::Macos)["translate_hotkey"]["display"], "⌃⌥T");
+
+        apply_settings_update(&mut settings, &json!({ "translate_model_id": "" }), Platform::Macos, &crypto).unwrap();
+        assert!(settings.translate_model_id.is_none(), "空串 = 跟随默认模型");
+        for bad in [
+            json!({ "translate_mode": "deep" }),
+            json!({ "translate_target_lang": "auto" }),
+            json!({ "translate_source_lang": "xx" }),
+            json!({ "translate_excluded_apps": ["a"] }),
+        ] {
+            assert!(apply_settings_update(&mut settings, &bad, Platform::Macos, &crypto).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 划词翻译默认键已被占用时_先停用新动作_设置仍能保存() {
+        let dir = temp_dir("translate-taken");
+        let path = dir.join("settings.json");
+        let crypto = Crypto::load_or_create(&dir).unwrap();
+        let mut old = UserSettings::with_platform(Platform::Windows);
+        old.hotkeys.retain(|b| b.action != HotkeyAction::TranslateSelection);
+        let cycle = old.hotkeys.iter_mut().find(|b| b.action == HotkeyAction::CyclePreset).unwrap();
+        cycle.modifiers = hotkey::ModSet::new(false, true, false, false);
+        cycle.hid_key = hotkey::hid_from_char('t');
+        cycle.enabled = true;
+        old.save(&path).unwrap();
+
+        let mut settings = UserSettings::load(&path, Platform::Windows);
+        assert!(!settings.binding_of(HotkeyAction::TranslateSelection).unwrap().enabled);
+        apply_settings_update(&mut settings, &json!({ "auto_optimize": true }), Platform::Windows, &crypto).unwrap();
+        let error =
+            apply_settings_update(&mut settings, &json!({ "translate_enabled": true }), Platform::Windows, &crypto)
+                .unwrap_err();
+        assert!(error.contains("翻译选中文本") && error.contains("切换优化预设"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -13,6 +13,8 @@ pub const CODE_UNSUPPORTED_PROVIDER: &str = "unsupported_provider";
 pub const CODE_OUTPUT_TRUNCATED: &str = "output_truncated";
 /// 待优化 / 改写的正文超过单次上限：不调用上游，请用户分段
 pub const CODE_INPUT_TOO_LONG: &str = "input_too_long";
+/// 一个 LLM 模型都没有配置：界面据此给出「去配置」入口
+pub const CODE_NO_MODEL: &str = "no_model";
 
 /// 面向用户的建议文案（失败原因要可执行，而不是一坨异常字符串）。
 fn user_hint(code: &str) -> &'static str {

@@ -19,7 +19,9 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, 'src/index.html'),
         floating: resolve(__dirname, 'src/floating.html'),
-        clipboardPanel: resolve(__dirname, 'src/clipboard-panel.html')
+        clipboardPanel: resolve(__dirname, 'src/clipboard-panel.html'),
+        translatePanel: resolve(__dirname, 'src/translate-panel.html'),
+        translateIcon: resolve(__dirname, 'src/translate-icon.html')
       },
       output: {
         manualChunks: {

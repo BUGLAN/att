@@ -7,6 +7,7 @@ members = [
     "crates/att-storage",
     "crates/att-hotkey",
     "crates/att-qwen",
+    "crates/att-selection",
     "crates/att-server",
     "crates/att-whisper",
 ]
@@ -50,6 +51,7 @@ tauri-build = { version = "2", features = [] }
 att-audio = { path = "crates/att-audio" }
 att-core = { path = "crates/att-core" }
 att-hotkey = { path = "crates/att-hotkey" }
+att-selection = { path = "crates/att-selection" }
 att-server = { path = "crates/att-server" }
 # macos-private-api：悬浮窗透明背景（macOS 需要私有 API）
 tauri = { version = "2", features = ["macos-private-api", "tray-icon", "image-png"] }
@@ -59,6 +61,7 @@ tauri-plugin-autostart = "2"
 # 「转文字」页的系统选择文件对话框
 tauri-plugin-dialog = "2"
 tokio = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

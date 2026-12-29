@@ -33,7 +33,9 @@ export const HOTKEY_TARGETS = Object.freeze([
     enabledField: 'cycle_preset_enabled',
     clearable: true,
     defaultEmpty: true
-  }
+  },
+  // 翻译选中文本有单独的开关（快捷键页与划词翻译页共用同一份配置）
+  { field: 'translate_hotkey', label: '翻译选中文本', enabledField: 'translate_enabled' }
 ])
 
 function sortedModifiers(modifiers = []) {

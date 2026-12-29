@@ -24,6 +24,7 @@ const REWRITE = { modifiers: ['alt'], key: 'a' }
 const TOGGLE = { modifiers: ['cmd', 'shift'], key: 't', display: '⌘⇧T' }
 const SHOW_WINDOW = { modifiers: ['ctrl', 'shift'], key: 'm', display: '⌃⇧M' }
 const VOICE = { modifiers: ['ctrl', 'shift'], key: 'y', display: '⌃⇧Y' }
+const TRANSLATE = { modifiers: ['alt'], key: 't', display: '⌥T' }
 const CYCLE = { modifiers: ['ctrl', 'alt'], key: 'p', display: '⌃⌥P' }
 
 function form(overrides = {}) {
@@ -42,11 +43,13 @@ function form(overrides = {}) {
     voice_rewrite_enabled: false,
     cycle_preset_hotkey: CYCLE,
     cycle_preset_enabled: false,
+    translate_hotkey: TRANSLATE,
+    translate_enabled: true,
     ...overrides
   }
 }
 
-test('快捷键清单：按住录音 / 点按录音 / 剪贴板悬浮框 / 优化选中文本 / 显示主窗口 / 语音改写 / 切换优化预设', () => {
+test('快捷键清单：按住录音 / 点按录音 / 剪贴板悬浮框 / 优化选中文本 / 显示主窗口 / 语音改写 / 切换优化预设 / 翻译选中文本', () => {
   assert.deepEqual(
     HOTKEY_TARGETS.map((target) => target.field),
     [
@@ -56,7 +59,8 @@ test('快捷键清单：按住录音 / 点按录音 / 剪贴板悬浮框 / 优�
       'rewrite_hotkey',
       'show_main_window_hotkey',
       'voice_rewrite_hotkey',
-      'cycle_preset_hotkey'
+      'cycle_preset_hotkey',
+      'translate_hotkey'
     ]
   )
 })
@@ -206,6 +210,13 @@ test('切换优化预设：默认为空，录入即启用，清空只关开关�
     field: 'cycle_preset_hotkey',
     label: '切换优化预设'
   })
+})
+
+test('翻译选中文本：与已有快捷键撞键时指出冲突项，关掉后不占键', () => {
+  assert.deepEqual(findHotkeyConflict(form(), 'rewrite_hotkey', TRANSLATE), { field: 'translate_hotkey', label: '翻译选中文本' })
+  assert.equal(captureHotkey(form(), 'translate_hotkey', { ...REWRITE, display: '⌥A' }).error, '⌥A 已用作优化选中文本快捷键，请换一个')
+  assert.equal(findHotkeyConflict(form({ translate_enabled: false }), 'rewrite_hotkey', TRANSLATE), null)
+  assert.deepEqual(resetHotkey(form(), 'translate_hotkey', TRANSLATE), { patch: { translate_hotkey: TRANSLATE } })
 })
 
 test('录入生命周期：焦点离开录入框就退出录入并放行按键，Esc 退出，焦点在框上才录', () => {

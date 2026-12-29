@@ -17,6 +17,7 @@ mod launch;
 mod menu;
 mod permissions;
 mod recording;
+mod translate;
 mod tray;
 mod typing;
 mod window_icon;
@@ -81,6 +82,23 @@ pub fn run() {
                 // 剪贴板悬浮框点到别处即收起（Spotlight 式）
                 if let tauri::WindowEvent::Focused(false) = event {
                     clipboard_panel::on_blur(window.app_handle());
+                }
+                return;
+            }
+            if window.label() == translate::panel::LABEL {
+                match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        translate::panel::close(window.app_handle(), true);
+                    }
+                    tauri::WindowEvent::Focused(false) => translate::panel::on_blur(window.app_handle()),
+                    _ => {}
+                }
+                return;
+            }
+            if window.label() == translate::icon::LABEL {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
                 }
                 return;
             }
@@ -281,6 +299,10 @@ pub fn run() {
             if let Err(error) = clipboard_panel::create(app.handle(), port, &backend_token) {
                 tracing::warn!("创建剪贴板悬浮框失败: {error}");
             }
+            // 划词翻译：监听选择手势，按设置预创建悬浮窗与图标窗口
+            if let Some(state) = app.try_state::<AppState>() {
+                translate::start(app.handle(), state.core.clone());
+            }
             // 托盘（四态图标 + 最近记录菜单）与剪贴板后台监控
             if let Err(error) = tray::create(app.handle()) {
                 tracing::warn!("创建托盘失败: {error}");
@@ -329,6 +351,18 @@ pub fn run() {
             commands::clipboard_panel_move,
             commands::clipboard_panel_reset_size,
             commands::clipboard_panel_reset_position,
+            commands::get_translate_session,
+            commands::translate_panel_close,
+            commands::translate_panel_focus,
+            commands::translate_panel_pin,
+            commands::translate_panel_drag_start,
+            commands::translate_panel_drag,
+            commands::get_translate_panel_layout,
+            commands::translate_panel_reset_size,
+            commands::translate_panel_reset_position,
+            commands::get_translate_icon_view,
+            commands::translate_icon_click,
+            commands::list_running_apps,
             commands::set_tray_icon,
             commands::update_tray_menu,
             commands::hide_floating_window,
@@ -514,6 +548,13 @@ fn start_hotkey_listener(
             with_cancel.push(spec);
             return Arc::new(with_cancel);
         }
+        // 翻译悬浮窗显示期间按 Esc 收起；录音中的 Esc 优先归取消录音
+        if let Some(spec) = translate::panel::escape_binding() {
+            let mut with_escape = Vec::with_capacity(specs.len() + 1);
+            with_escape.extend(specs.iter().cloned());
+            with_escape.push(spec);
+            return Arc::new(with_escape);
+        }
         specs
     });
     let sink: att_hotkey::listener::EventSink = Arc::new(move |action, phase| match action {
@@ -527,6 +568,19 @@ fn start_hotkey_listener(
             if phase == att_hotkey::KeyPhase::Pressed {
                 let app = app.clone();
                 std::thread::spawn(move || clipboard_panel::toggle(&app));
+            }
+        }
+        HotkeyAction::TranslateSelection => {
+            // 读选区最多要一秒，不能占着键盘钩子线程
+            if phase == att_hotkey::KeyPhase::Pressed {
+                let app = app.clone();
+                std::thread::spawn(move || translate::on_hotkey(&app));
+            }
+        }
+        HotkeyAction::DismissTranslation => {
+            if phase == att_hotkey::KeyPhase::Pressed {
+                let app = app.clone();
+                std::thread::spawn(move || translate::panel::close(&app, true));
             }
         }
         HotkeyAction::ShowMainWindow => {
@@ -556,14 +610,15 @@ fn start_hotkey_listener(
                     .unwrap_or_else(|| "未设置".into())
             };
             tracing::info!(
-                "全局快捷键已启用: 按住录音 {} / 点按录音 {} / 剪贴板悬浮框 {} / 优化选中文本 {} / 显示主窗口 {} / 语音改写选中文本 {} / 切换优化预设 {} / 录音中 Esc 取消",
+                "全局快捷键已启用: 按住录音 {} / 点按录音 {} / 剪贴板悬浮框 {} / 优化选中文本 {} / 显示主窗口 {} / 语音改写选中文本 {} / 切换优化预设 {} / 翻译选中文本 {} / 录音中 Esc 取消",
                 combo(HotkeyAction::Record),
                 combo(HotkeyAction::RecordToggle),
                 combo(HotkeyAction::ClipboardPanel),
                 combo(HotkeyAction::RewriteSelection),
                 combo(HotkeyAction::ShowMainWindow),
                 combo(HotkeyAction::VoiceRewriteSelection),
-                combo(HotkeyAction::CyclePreset)
+                combo(HotkeyAction::CyclePreset),
+                combo(HotkeyAction::TranslateSelection)
             );
             None
         }

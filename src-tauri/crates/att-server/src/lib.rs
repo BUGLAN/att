@@ -11,6 +11,7 @@ mod llm;
 mod models;
 mod storage;
 mod transcribe;
+mod translate;
 mod update;
 
 use att_core::records::export::{self as record_export, ExportFormat};
@@ -91,6 +92,8 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/prompts/{id}", put(prompts_update).delete(prompts_delete))
         // LLM v2（服务商目录 / 档案 / 模型 / 验证）
         .merge(llm::routes())
+        // 划词翻译（译文 / 解读 / 追问的流式请求）
+        .merge(translate::routes())
         // 剪贴板历史
         .merge(clipboard::routes())
         // 本地文件转写

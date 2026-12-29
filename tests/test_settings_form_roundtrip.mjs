@@ -151,3 +151,25 @@ test('摇动鼠标唤出：开关、阈值、自动消失秒数原样往返，�
   assert.deepEqual(optionsWithCurrent(MOUSE_SHAKE_ROUNDS, 1.25), [0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4], '不在档位里的值也要能显示')
   assert.ok(MOUSE_SHAKE_HOLD_SECONDS.includes(3), '默认的 3 秒在档位里')
 })
+
+test('划词翻译：默认值、往返与脏数据', () => {
+  const fresh = normalizeSettingsForm({})
+  assert.deepEqual(
+    [fresh.translate_enabled, fresh.translate_icon_enabled, fresh.translate_mode, fresh.translate_source_lang, fresh.translate_target_lang],
+    [true, false, 'learn', 'auto', 'zh-CN']
+  )
+  const saved = {
+    translate_enabled: false,
+    translate_icon_enabled: true,
+    translate_model_id: 'mdl-1',
+    translate_mode: 'quick',
+    translate_source_lang: 'en',
+    translate_target_lang: 'ja',
+    translate_explain_lang: 'zh-TW',
+    translate_excluded_apps: [{ id: 'com.apple.Terminal', name: '终端' }]
+  }
+  const payload = buildSettingsPayload(normalizeSettingsForm(saved), { saved })
+  for (const [field, value] of Object.entries(saved)) assert.deepEqual(payload[field], value, field)
+  assert.equal(Object.hasOwn(payload, 'translate_panel_width'), false, '尺寸只由拖动写入，不随表单提交')
+  assert.equal(normalizeSettingsForm({ translate_target_lang: 'auto' }).translate_target_lang, 'zh-CN', '目标语言不能是自动')
+})

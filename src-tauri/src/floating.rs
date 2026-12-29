@@ -76,7 +76,6 @@ pub(crate) fn create(app: &AppHandle) -> tauri::Result<()> {
     // 显示（`ShowWindow(SW_SHOW)`）不再激活窗口；显隐仍走 `window.show()` / `hide()`，
     // 保证 tao 的可见性缓存与点击穿透循环一致。
     let window = builder.build()?;
-    #[cfg(target_os = "macos")]
     prevent_activation(&window);
     tracing::debug!(
         "悬浮窗创建成功：label={LABEL} size={:?} visible={:?}",
@@ -91,7 +90,7 @@ pub(crate) fn create(app: &AppHandle) -> tauri::Result<()> {
 /// 系统只给 NSPanel 开放了「点击不激活」，而 tao 建的是 NSWindow，这里直接设面板内部用的同一个开关
 /// （2026-12 实测：不设时点击后前台变成本应用，设了以后前台不变、点击照常收到）。
 #[cfg(target_os = "macos")]
-fn prevent_activation(window: &tauri::WebviewWindow) {
+pub(crate) fn prevent_activation(window: &tauri::WebviewWindow) {
     use objc2::runtime::AnyObject;
     use objc2::{msg_send, sel};
     let Ok(ns_window) = window.ns_window() else { return };
@@ -105,6 +104,10 @@ fn prevent_activation(window: &tauri::WebviewWindow) {
         }
     }
 }
+
+/// Windows 上 `focusable(false)`（WS_EX_NOACTIVATE）已经同时管住了激活。
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn prevent_activation(_: &tauri::WebviewWindow) {}
 
 /// 页面上报胶囊区域（尺寸变化、进入 / 退出淡出时）。
 pub(crate) fn set_hit_rect(rect: Option<[f64; 4]>) {

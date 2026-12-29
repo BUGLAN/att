@@ -13,6 +13,7 @@ pub mod state;
 pub mod storage;
 pub mod stt;
 pub mod transcribe;
+pub mod translate;
 pub mod update;
 
 /// 平台标识：沿用 Electron/Node 的命名（前端 stores/settings.js 按

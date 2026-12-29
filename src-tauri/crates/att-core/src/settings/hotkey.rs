@@ -31,6 +31,10 @@ pub enum HotkeyAction {
     VoiceRewriteSelection,
     /// 切换优化预设：按预设列表顺序把录音后自动优化用的默认预设换成下一个（点按触发，默认空）
     CyclePreset,
+    /// 翻译选中文本：读取前台应用的选区，在旁边的悬浮窗里翻译（点按触发，再按一次收起）
+    TranslateSelection,
+    /// 翻译悬浮窗显示期间的内部收起键（Esc）。与 [`HotkeyAction::CancelRecording`] 一样不是设置项。
+    DismissTranslation,
 }
 
 impl HotkeyAction {
@@ -48,6 +52,11 @@ impl HotkeyAction {
         matches!(self, HotkeyAction::Record | HotkeyAction::RecordToggle)
     }
 
+    /// 只在运行时临时追加的内部动作：不写进 `settings.json`，也不参与录入校验。
+    pub fn is_internal(self) -> bool {
+        matches!(self, HotkeyAction::CancelRecording | HotkeyAction::DismissTranslation)
+    }
+
     /// 中文名（撞键提示等文案用）。
     pub fn label(self) -> &'static str {
         match self {
@@ -59,6 +68,8 @@ impl HotkeyAction {
             HotkeyAction::CancelRecording => "取消录音",
             HotkeyAction::VoiceRewriteSelection => "语音改写选中文本",
             HotkeyAction::CyclePreset => "切换优化预设",
+            HotkeyAction::TranslateSelection => "翻译选中文本",
+            HotkeyAction::DismissTranslation => "收起翻译悬浮窗",
         }
     }
 }
@@ -185,6 +196,14 @@ impl HotkeyBinding {
                 hid_key: hid_from_char('a'),
                 enabled: true,
             },
+            // 翻译选中文本默认 `⌥T` / `Alt+T`：和优化选中文本一样只带 Alt，主键由可拦截的监听吞掉
+            HotkeyAction::TranslateSelection => Self {
+                action,
+                trigger: TriggerMode::Toggle,
+                modifiers: ModSet::new(false, true, false, false),
+                hid_key: hid_from_char('t'),
+                enabled: true,
+            },
             // 显示主窗口默认不启用（快捷键为空）：用户需要时再录入
             HotkeyAction::ShowMainWindow => {
                 Self { action, trigger: TriggerMode::Toggle, enabled: false, ..Self::default_binding(platform) }
@@ -216,7 +235,7 @@ impl HotkeyBinding {
 
     /// 设置页可录入的启用绑定是否合规。未启用的绑定和内部取消键不参与校验。
     pub fn is_valid(&self) -> bool {
-        if !self.enabled || self.action == HotkeyAction::CancelRecording {
+        if !self.enabled || self.action.is_internal() {
             return true;
         }
         if self.modifiers.is_empty() {
@@ -426,6 +445,18 @@ mod tests {
     }
 
     #[test]
+    fn 翻译选中文本默认_点按的_alt_t() {
+        let binding = HotkeyBinding::default_for(HotkeyAction::TranslateSelection, Platform::Macos);
+        assert!(binding.enabled, "快捷键翻译默认开启");
+        assert_eq!(binding.trigger, TriggerMode::Toggle);
+        assert_eq!(binding.display(Platform::Macos), "⌥T");
+        assert_eq!(binding.display(Platform::Windows), "Alt+T");
+        assert_eq!(HotkeyAction::TranslateSelection.label(), "翻译选中文本");
+        assert_eq!(serde_json::to_value(HotkeyAction::TranslateSelection).unwrap(), "translate_selection");
+        assert!(HotkeyAction::DismissTranslation.is_internal() && !HotkeyAction::TranslateSelection.is_internal());
+    }
+
+    #[test]
     fn 语音改写选中文本默认_按住且为空() {
         for platform in [Platform::Macos, Platform::Windows, Platform::Linux] {
             let binding = HotkeyBinding::default_for(HotkeyAction::VoiceRewriteSelection, platform);
@@ -532,6 +563,7 @@ mod tests {
                 HotkeyAction::RewriteSelection,
                 HotkeyAction::VoiceRewriteSelection,
                 HotkeyAction::CyclePreset,
+                HotkeyAction::TranslateSelection,
             ] {
                 let binding = HotkeyBinding::default_for(action, platform);
                 assert!(binding.is_valid(), "{} 的 {:?} 默认绑定应合规", platform.as_str(), action);

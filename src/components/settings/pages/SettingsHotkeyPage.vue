@@ -189,6 +189,13 @@
 
     <section class="settings-section">
       <div class="settings-group">
+        <h3 class="settings-group-title">翻译选中文本</h3>
+        <TranslateHotkeyItems />
+      </div>
+    </section>
+
+    <section class="settings-section">
+      <div class="settings-group">
         <h3 class="settings-group-title">语音改写选中文本</h3>
         <div class="setting-item">
           <div class="setting-info">
@@ -284,6 +291,7 @@ import { inject, onMounted, ref } from 'vue'
 import BaseButton from '@/components/common/BaseButton.vue'
 import BaseInput from '@/components/common/BaseInput.vue'
 import { useElectron } from '@/composables/useElectron'
+import TranslateHotkeyItems from '../TranslateHotkeyItems.vue'
 import { SETTINGS_CTX } from '../settingsContext.js'
 
 const {

@@ -22,6 +22,7 @@ import {
   normalizeLocalModelIdleMinutes
 } from './asrEngineStatus.mjs'
 import { normalizeLimit } from './clipboardLimits.mjs'
+import { AUTO_SOURCE, LANGUAGES } from '../translate/languages.mjs'
 
 /**
  * 当前表单是否存在「尚未提交」的编辑。
@@ -171,6 +172,12 @@ export function normalizeNumericSetting(field, value, saved = {}) {
   return toFiniteNumber(value) ?? toFiniteNumber(saved?.[field]) ?? NUMERIC_SETTINGS_DEFAULTS[field]
 }
 
+/** 语种码不在清单里时回落默认值；源语言另外接受「自动检测」。 */
+function translateLanguage(value, fallback = 'zh-CN') {
+  const known = value === fallback || LANGUAGES.some((language) => language.code === value)
+  return known ? value : fallback
+}
+
 /** 默认不改写快捷键（单测用）；设置页传入按平台补默认键、生成显示文案的归一函数。 */
 const keepHotkey = (_field, hotkey) => hotkey ?? null
 
@@ -266,6 +273,16 @@ export function normalizeSettingsForm(value = {}, { previous = {}, normalizeHotk
     cycle_preset_hotkey: normalizeHotkey('cycle_preset_hotkey', value.cycle_preset_hotkey),
     // 空串 = 跟随默认优化预设
     rewrite_preset_id: value.rewrite_preset_id || '',
+    // 划词翻译：快捷键默认开启，自动图标默认关闭；模型空串 = 跟随默认模型
+    translate_enabled: value.translate_enabled ?? true,
+    translate_hotkey: normalizeHotkey('translate_hotkey', value.translate_hotkey),
+    translate_icon_enabled: value.translate_icon_enabled === true,
+    translate_model_id: value.translate_model_id || '',
+    translate_mode: value.translate_mode === 'quick' ? 'quick' : 'learn',
+    translate_source_lang: translateLanguage(value.translate_source_lang, AUTO_SOURCE.code),
+    translate_target_lang: translateLanguage(value.translate_target_lang),
+    translate_explain_lang: translateLanguage(value.translate_explain_lang),
+    translate_excluded_apps: (value.translate_excluded_apps || []).map(({ id, name }) => ({ id, name })),
     recording_mode: value.recording_mode || 'single',
     silence_threshold: value.silence_threshold ?? 1.5,
     silence_level: value.silence_level ?? -40,
@@ -344,6 +361,15 @@ export function buildSettingsPayload(form = {}, { saved = {}, normalizeHotkey = 
     cycle_preset_enabled: Boolean(form.cycle_preset_enabled),
     cycle_preset_hotkey: normalizeHotkey('cycle_preset_hotkey', form.cycle_preset_hotkey),
     rewrite_preset_id: form.rewrite_preset_id || '',
+    translate_enabled: Boolean(form.translate_enabled),
+    translate_hotkey: normalizeHotkey('translate_hotkey', form.translate_hotkey),
+    translate_icon_enabled: Boolean(form.translate_icon_enabled),
+    translate_model_id: form.translate_model_id || '',
+    translate_mode: form.translate_mode,
+    translate_source_lang: form.translate_source_lang,
+    translate_target_lang: form.translate_target_lang,
+    translate_explain_lang: form.translate_explain_lang,
+    translate_excluded_apps: form.translate_excluded_apps,
     recording_mode: form.recording_mode,
     silence_threshold: number('silence_threshold'),
     silence_level: number('silence_level'),

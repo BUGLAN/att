@@ -31,6 +31,7 @@ cargo test -p att-core --test local_engine_wiring -- --ignored --nocapture
 - 前端 HTTP 只走 `src/api/client.js`，桌面调用只走 `src/composables/useElectron.js`。启动例外限于 `src/floating.js` 的 `window.floatingAPI` 垫片和 `client.js` 获取端口、令牌的 `invoke`。
 - 录音状态只由 `src-tauri/src/recording.rs` 的 Actor 推进。前端录音纯逻辑放 `src/composables/recorder/*.mjs`，在 `tests/test_recorder_*.mjs` 补测试。
 - `src-tauri/crates/att-core` 不依赖桌面框架。`att-server` 仅监听回环地址，只提供前端在用的接口和 README 约定的外部转写接口。
+- 读取选区只走 `crates/att-selection` 的系统接口，自动检测不得碰剪贴板。主动触发需要模拟复制时用 `desktop::copy_selection_preserving`，它会完整保管并放回原内容、暂停剪贴板监控。翻译日志不记原文、译文和追问，也不记上游报错原文。
 - LLM 思考强度只经 `ModelParams.reasoning_effort` 交网关映射。上游不支持时由网关移除参数重试，`output_truncated` 等确定性失败不得回退重跑。
 
 ## 数据与凭据
@@ -44,7 +45,7 @@ cargo test -p att-core --test local_engine_wiring -- --ignored --nocapture
 
 ## 桌面与构建
 
-- 模拟按键必须打 `att_hotkey::SYNTHETIC_EVENT_TAG`（macOS 用 `EVENT_SOURCE_USER_DATA`，Windows 用 `dwExtraInfo`），避免误触发热键。悬浮窗必须 `focusable(false)`，macOS 还要 `_setPreventsActivation:`，否则会抢走输入焦点。
+- 模拟按键必须打 `att_hotkey::SYNTHETIC_EVENT_TAG`（macOS 用 `EVENT_SOURCE_USER_DATA`，Windows 用 `dwExtraInfo`），避免误触发热键。悬浮窗必须 `focusable(false)`，macOS 还要 `_setPreventsActivation:`，否则会抢走输入焦点。这类窗口里 CSS `:hover` 不可靠（WebKit 不给非活动页面更新悬停），由 Rust 按系统光标推送。
 - Windows 图片剪贴板同时写 `CF_DIB`、`CF_DIBV5`（均用 BI_RGB）和 PNG，Chromium 不兼容原先的 BI_BITFIELDS。占用时重试，清空前准备好数据，避免失败后丢失原内容。
 - macOS 开发权限归启动终端。打包沿用 [README 的签名证书](README.md#打包与发布)，保持 `bundle.macOS.hardenedRuntime=false`，避免麦克风权限和动态库校验失败。
 - 模型与下载暂存不入库。缺模型返回 409 和操作提示，不 panic。Windows 保留 `att-qwen/src/shim.c` 按绝对路径预加载 ORT，避免误用系统旧库。升级 sherpa-onnx 按 [vendor 说明](src-tauri/crates/att-qwen/vendor/README.md) 同步头文件、资产哈希与包名。

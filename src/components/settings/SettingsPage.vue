@@ -100,6 +100,7 @@ import SettingsOutputPage from './pages/SettingsOutputPage.vue'
 import SettingsAsrPage from './pages/SettingsAsrPage.vue'
 import SettingsLlmPage from './pages/SettingsLlmPage.vue'
 import SettingsPresetsPage from './pages/SettingsPresetsPage.vue'
+import SettingsTranslatePage from './pages/SettingsTranslatePage.vue'
 import SettingsStartupWindowPage from './pages/SettingsStartupWindowPage.vue'
 import SettingsPermissionsPage from './pages/SettingsPermissionsPage.vue'
 import SettingsDiagnosticsPage from './pages/SettingsDiagnosticsPage.vue'
@@ -113,6 +114,7 @@ const SECTION_COMPONENTS = {
   asr: SettingsAsrPage,
   llm: SettingsLlmPage,
   presets: SettingsPresetsPage,
+  translate: SettingsTranslatePage,
   'startup-window': SettingsStartupWindowPage,
   permissions: SettingsPermissionsPage,
   diagnostics: SettingsDiagnosticsPage,
@@ -127,6 +129,7 @@ const SECTION_ICONS = {
   asr: 'M3 12h2M7 8v8M11 5v14M15 9v6M19 7v10',
   llm: 'M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4',
   presets: 'M4 6h16M4 12h10M4 18h7',
+  translate: 'M4 6h9M8.5 4v2M11 6c-.8 3.6-3.2 6.4-6.5 8M6.5 9.5c1 1.9 2.8 3.5 5 4.5M12.5 20l4-9.5 4 9.5M14 16.8h5',
   'startup-window': 'M5 5h14v10H5zM8 19h8M12 15v4M8 9h8M12 7v4',
   permissions: 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z',
   diagnostics: 'M3 12h4l3-7 4 14 3-7h4',
@@ -170,6 +173,7 @@ const isCapturingRewriteHotkey = computed(() => captureTarget.value === 'rewrite
 const isCapturingShowMainWindowHotkey = computed(() => captureTarget.value === 'show_main_window_hotkey')
 const isCapturingVoiceRewriteHotkey = computed(() => captureTarget.value === 'voice_rewrite_hotkey')
 const isCapturingCyclePresetHotkey = computed(() => captureTarget.value === 'cycle_preset_hotkey')
+const isCapturingTranslateHotkey = computed(() => captureTarget.value === 'translate_hotkey')
 const hotkeyError = ref('')
 
 const selectedPresetId = ref('')
@@ -264,6 +268,9 @@ const panelHotkeyDisplay = computed(() => {
 const rewriteHotkeyDisplay = computed(() => {
   return form.value.rewrite_hotkey?.display || '点击录入快捷键'
 })
+const translateHotkeyDisplay = computed(() => {
+  return form.value.translate_hotkey?.display || '点击录入快捷键'
+})
 const voiceRewriteHotkeyDisplay = computed(() => {
   return isHotkeyEnabled(form.value, 'voice_rewrite_hotkey')
     ? form.value.voice_rewrite_hotkey?.display || ''
@@ -309,9 +316,15 @@ function getDefaultRewriteHotkey() {
   return normalizeHotkeyConfig({ modifiers: ['alt'], key: 'a' })
 }
 
+// 翻译选中文本默认 ⌥T / Alt+T（与 Rust 侧 HotkeyBinding::default_for 一致）
+function getDefaultTranslateHotkey() {
+  return normalizeHotkeyConfig({ modifiers: ['alt'], key: 't' })
+}
+
 function getDefaultHotkeyFor(field) {
   if (field === 'clipboard_panel_hotkey') return getDefaultPanelHotkey()
   if (field === 'rewrite_hotkey') return getDefaultRewriteHotkey()
+  if (field === 'translate_hotkey') return getDefaultTranslateHotkey()
   // 按住录音、点按录音的默认组合相同（点按录音默认为空，同键时只能启用一种）
   return getDefaultHotkey()
 }
@@ -377,6 +390,7 @@ function normalizeHotkeyConfig(hotkey, fallback = getDefaultHotkey()) {
 function normalizeHotkeyField(field, hotkey) {
   if (field === 'clipboard_panel_hotkey') return normalizeHotkeyConfig(hotkey, getDefaultPanelHotkey())
   if (field === 'rewrite_hotkey') return normalizeHotkeyConfig(hotkey, getDefaultRewriteHotkey())
+  if (field === 'translate_hotkey') return normalizeHotkeyConfig(hotkey, getDefaultTranslateHotkey())
   if (field === 'voice_rewrite_hotkey' || field === 'cycle_preset_hotkey') return normalizeHotkeyConfig(hotkey, null)
   return normalizeHotkeyConfig(hotkey)
 }
@@ -771,6 +785,8 @@ provide(SETTINGS_CTX, {
   isCapturingVoiceRewriteHotkey,
   cyclePresetHotkeyDisplay,
   isCapturingCyclePresetHotkey,
+  translateHotkeyDisplay,
+  isCapturingTranslateHotkey,
   hotkeyError,
   startHotkeyCapture,
   stopHotkeyCapture,

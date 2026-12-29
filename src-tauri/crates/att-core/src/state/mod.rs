@@ -168,6 +168,11 @@ impl CoreState {
         self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// 只读取其中几项时用：不克隆整份设置（鼠标、窗口轮询等高频调用）。
+    pub fn read_settings<T>(&self, read: impl FnOnce(&UserSettings) -> T) -> T {
+        read(&self.settings.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// 当前热键监听快照。事件线程只短暂持有读锁并克隆 `Arc`。
     pub fn hotkey_specs(&self) -> Arc<Vec<HotkeySpec>> {
         self.hotkey_specs.read().unwrap_or_else(|e| e.into_inner()).clone()

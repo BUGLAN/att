@@ -126,6 +126,8 @@ const DEFAULT_TIMEOUT_MS = 30000
 const SLOW_TIMEOUT_MS = 180000
 // 文件转写同步请求的读取超时：契约约定短文件给 15 分钟；更长的文件后端直接 202
 const TRANSCRIBE_SYNC_TIMEOUT_MS = 15 * 60 * 1000
+// 划词翻译的总上限：真正的超时由后端按模型设置和字数控制（最长 600 秒），这里只防永久挂起
+const TRANSLATE_TIMEOUT_MS = 11 * 60 * 1000
 // 备份 / 恢复可能包含几百 MB 录音：给足读写时间，超时只防永久卡死
 const BACKUP_TIMEOUT_MS = 30 * 60 * 1000
 
@@ -568,6 +570,12 @@ export const api = {
   deleteLLMModel: (id) => request('DELETE', `/llm/models/${id}`),
   verifyLLMModel: (id) => request('POST', `/llm/models/${id}/verify`, { timeout: SLOW_TIMEOUT_MS }),
   activateLLMModel: (id) => request('POST', `/llm/models/${id}/activate`),
+  // 划词翻译：译文 / 解读 / 追问的流式请求；signal 中止即放弃，后端随之停掉上游请求
+  translateStream: (body, options = {}) => streamNdjson('/translate/stream', {
+    ...options,
+    body,
+    timeout: TRANSLATE_TIMEOUT_MS
+  }),
   // 检查更新（设置页「关于」）：检查失败也是 200，原因在 check.error；下载在后台进行，轮询 getUpdateStatus 看进度
   getUpdateStatus: () => request('GET', '/update'),
   checkForUpdates: () => request('POST', '/update/check'),

@@ -114,8 +114,9 @@ onMounted(async () => {
     appStore.showToast('已复制到剪贴板')
   })
 
-  onNavigateSettings(() => {
-    appStore.openSettings()
+  // section：指定分页（翻译悬浮窗的「去配置」），没有就停在上次的分页
+  onNavigateSettings((section) => {
+    appStore.openSettings(section || '')
   })
 
   // 快捷键 / 托盘切换了默认优化预设（后端已写入设置）：设置页与首页同步显示

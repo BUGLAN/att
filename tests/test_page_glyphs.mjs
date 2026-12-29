@@ -8,6 +8,7 @@ import {
   CLIP_TYPE_GLYPHS,
   NAV_GLYPHS,
   SEALS,
+  TRANSLATE_GLYPHS,
   clipTypeGlyph,
   recorderSealState
 } from '../src/components/common/glyphs.mjs'
@@ -20,7 +21,7 @@ test('录音印章与悬浮窗同源', () => {
 })
 
 test('单字表：每项恰好一个字', () => {
-  for (const table of [NAV_GLYPHS, ACTION_GLYPHS, CLIP_TYPE_GLYPHS]) {
+  for (const table of [NAV_GLYPHS, ACTION_GLYPHS, CLIP_TYPE_GLYPHS, TRANSLATE_GLYPHS]) {
     for (const [key, glyph] of Object.entries(table)) {
       assert.equal([...glyph].length, 1, `${key} 应为单字：${glyph}`)
     }

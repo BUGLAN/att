@@ -11,6 +11,9 @@ use serde_json::{json, Value};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 
+/// 翻译悬浮窗收起时同样要把焦点还给原来的应用
+pub(crate) use platform::{activate, frontmost_app, AppRef};
+
 pub(crate) const LABEL: &str = "clipboard-panel";
 /// 面板离屏幕左右与底边的最小距离（逻辑像素，不含阴影边）
 const SCREEN_GAP: f64 = 8.0;

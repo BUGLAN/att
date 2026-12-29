@@ -1,0 +1,253 @@
+//! 划词图标（页面 translate-icon.html）：选区末尾旁边的一枚「譯」，点一下翻译这次选区。
+//! 同一个窗口也用来显示一闪而过的短提示（「请先选中文字」）。
+//!
+//! 窗口不接收焦点，图标以外的透明部分让点击穿透到下面的应用；悬停状态由这里按系统光标判断后告诉页面——
+//! 窗口不在前台时，页面不一定收得到鼠标移动。
+
+use super::screen::{screen_at, set_frame};
+use super::{panel, read_captured, Captured};
+use att_selection::geometry::place_icon;
+use att_selection::Rect;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
+
+pub(crate) const LABEL: &str = "translate-icon";
+/// 窗口尺寸与图标在其中的位置（逻辑像素，与 translate-icon.css 一致）
+const WIDTH: f64 = 320.0;
+const HEIGHT: f64 = 64.0;
+const ICON_SIZE: f64 = 28.0;
+const ICON_MARGIN: f64 = 12.0;
+/// 图标右侧留给提示文字的宽度，放不下时提示改到左侧
+const TOOLTIP_WIDTH: f64 = 120.0;
+const GAP: f64 = 8.0;
+/// 提示停留时长与离光标的距离
+const NOTICE_HOLD: Duration = Duration::from_millis(1800);
+const NOTICE_OFFSET: f64 = 14.0;
+
+const HOVER_INTERVAL: Duration = Duration::from_millis(20);
+/// 复查前台应用与开关 / 复查选区的间隔
+const CONTEXT_INTERVAL: Duration = Duration::from_millis(200);
+const SELECTION_INTERVAL: Duration = Duration::from_millis(400);
+/// 选区坐标变化超过这么多算滚动过（坐标单位）
+const SCROLLED: f64 = 2.0;
+
+struct State {
+    view: Option<Value>,
+    selection: Option<Captured>,
+    /// 图标本体的位置（全局坐标）
+    rect: Rect,
+}
+
+static STATE: Mutex<State> =
+    Mutex::new(State { view: None, selection: None, rect: Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 } });
+/// 每次显示 / 收起加一：旧的监视线程、提示计时据此退出
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn ensure(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(window) = app.get_webview_window(LABEL) {
+        return Some(window);
+    }
+    let built = tauri::WebviewWindowBuilder::new(app, LABEL, tauri::WebviewUrl::App("translate-icon.html".into()))
+        .title("落墨")
+        .inner_size(WIDTH, HEIGHT)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .visible_on_all_workspaces(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .focused(false)
+        .focusable(false)
+        .accept_first_mouse(true)
+        .shadow(false)
+        .visible(false)
+        .build();
+    match built {
+        Ok(window) => {
+            crate::floating::prevent_activation(&window);
+            let _ = window.set_ignore_cursor_events(true);
+            Some(window)
+        }
+        Err(error) => {
+            tracing::error!("创建划词图标窗口失败: {error}");
+            app.get_webview_window(LABEL)
+        }
+    }
+}
+
+/// 图标正显示着（不含短提示）。
+pub(super) fn is_visible() -> bool {
+    state().selection.is_some()
+}
+
+pub(super) fn covers(point: (f64, f64)) -> bool {
+    let state = state();
+    state.selection.is_some() && state.rect.contains(point.0, point.1)
+}
+
+pub(crate) fn view() -> Value {
+    state().view.clone().unwrap_or(Value::Null)
+}
+
+/// 在选区末尾显示图标。`probe` 是读选区时的光标位置，复查时用同一个。
+pub(super) fn show(app: &AppHandle, selection: Captured, probe: Option<(f64, f64)>) {
+    let Some(window) = ensure(app) else { return };
+    let anchor = (selection.area.end.right(), selection.area.end.bottom());
+    let Some(screen) = screen_at(app, anchor) else { return };
+    let unit = screen.unit;
+    let size = ICON_SIZE * unit;
+    let (x, y) = place_icon(&selection.area, size, GAP * unit, &screen.work);
+    let flipped = x + size + TOOLTIP_WIDTH * unit > screen.work.right();
+    let inset = if flipped { WIDTH - ICON_MARGIN - ICON_SIZE } else { ICON_MARGIN };
+    let frame = Rect::new(x - inset * unit, y - (HEIGHT - ICON_SIZE) / 2.0 * unit, WIDTH * unit, HEIGHT * unit);
+    let watched = selection.clone();
+    let sequence = {
+        let mut state = state();
+        state.rect = Rect::new(x, y, size, size);
+        state.selection = Some(selection);
+        publish(app, &mut state, json!({ "kind": "icon", "side": if flipped { "left" } else { "right" } }))
+    };
+    set_frame(&window, &frame);
+    let _ = window.show();
+    att_hotkey::listener::observe_keys(true);
+    spawn("att-translate-icon", {
+        let app = app.clone();
+        move || track_hover(&app, sequence)
+    });
+    spawn("att-translate-check", {
+        let app = app.clone();
+        move || recheck(&app, sequence, &watched, probe)
+    });
+}
+
+/// 光标附近的短提示，停留片刻自动消失，不接收点击。
+pub(super) fn notice(app: &AppHandle, text: &str) {
+    let Some(window) = ensure(app) else { return };
+    let Some(cursor) = att_selection::pointer::position() else { return };
+    let Some(screen) = screen_at(app, cursor) else { return };
+    let (width, height) = (WIDTH * screen.unit, HEIGHT * screen.unit);
+    let work = &screen.work;
+    let x = (cursor.0 - width / 2.0).min(work.right() - width).max(work.x);
+    let y = (cursor.1 + NOTICE_OFFSET * screen.unit).min(work.bottom() - height).max(work.y);
+    let sequence = {
+        let mut state = state();
+        state.selection = None;
+        publish(app, &mut state, json!({ "kind": "notice", "text": text }))
+    };
+    att_hotkey::listener::observe_keys(false);
+    let _ = window.set_ignore_cursor_events(true);
+    set_frame(&window, &Rect::new(x, y, width, height));
+    let _ = window.show();
+    let app = app.clone();
+    spawn("att-translate-notice", move || {
+        std::thread::sleep(NOTICE_HOLD);
+        if SEQUENCE.load(Ordering::SeqCst) == sequence {
+            clear(&app);
+        }
+    });
+}
+
+/// 收起图标（提示不受影响，由自己的计时收）。
+pub(super) fn hide(app: &AppHandle) {
+    if is_visible() {
+        clear(app);
+    }
+}
+
+fn clear(app: &AppHandle) {
+    {
+        let mut state = state();
+        state.selection = None;
+        state.view = None;
+        SEQUENCE.fetch_add(1, Ordering::SeqCst);
+        let _ = app.emit_to(LABEL, "translate-icon:view", Value::Null);
+    }
+    att_hotkey::listener::observe_keys(false);
+    if let Some(window) = app.get_webview_window(LABEL) {
+        let _ = window.set_ignore_cursor_events(true);
+        let _ = window.hide();
+    }
+}
+
+fn publish(app: &AppHandle, state: &mut State, view: Value) -> u64 {
+    let _ = app.emit_to(LABEL, "translate-icon:view", &view);
+    state.view = Some(view);
+    SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// 点了图标：收起它，翻译当时的选区。
+pub(crate) fn click(app: &AppHandle) {
+    let selection = state().selection.take();
+    clear(app);
+    if let Some(selection) = selection {
+        panel::open_text(app, selection);
+    }
+}
+
+/// 光标在图标上才接收点击，其余部分穿透；悬停变化告诉页面。
+fn track_hover(app: &AppHandle, sequence: u64) {
+    let Some(window) = app.get_webview_window(LABEL) else { return };
+    let mut hovered = None;
+    while SEQUENCE.load(Ordering::SeqCst) == sequence {
+        let inside = att_selection::pointer::position().is_some_and(covers);
+        if hovered != Some(inside) {
+            let _ = window.set_ignore_cursor_events(!inside);
+            let _ = app.emit_to(LABEL, "translate-icon:hover", inside);
+            hovered = Some(inside);
+        }
+        std::thread::sleep(HOVER_INTERVAL);
+    }
+}
+
+/// 显示期间复查：切了应用、关了开关、选区没了或变了、页面滚动过，图标就过期了。
+fn recheck(app: &AppHandle, sequence: u64, selection: &Captured, probe: Option<(f64, f64)>) {
+    let mut selection_checked = Instant::now();
+    // 有的应用读选区要先建无障碍树，坐标会晚一点才准：以第一次复查的坐标为基准
+    let mut native = selection.native;
+    loop {
+        std::thread::sleep(CONTEXT_INTERVAL);
+        if SEQUENCE.load(Ordering::SeqCst) != sequence {
+            return;
+        }
+        let same_app = att_selection::foreground_app().map(|app| app.pid) == selection.pid;
+        let enabled = app
+            .try_state::<crate::AppState>()
+            .is_some_and(|state| state.core.read_settings(|settings| settings.translate_icon_enabled));
+        let mut valid = same_app && enabled;
+        if valid && selection_checked.elapsed() >= SELECTION_INTERVAL {
+            selection_checked = Instant::now();
+            valid = match read_captured(probe) {
+                Some((text, area)) => {
+                    let still = match (native, area) {
+                        (Some(before), Some(now)) => {
+                            (before.end.x - now.end.x).abs() <= SCROLLED && (before.end.y - now.end.y).abs() <= SCROLLED
+                        }
+                        _ => true,
+                    };
+                    native = native.or(area);
+                    text == selection.text && still
+                }
+                None => false,
+            };
+        }
+        if !valid {
+            if SEQUENCE.load(Ordering::SeqCst) == sequence {
+                clear(app);
+            }
+            return;
+        }
+    }
+}
+
+fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
+    if let Err(error) = std::thread::Builder::new().name(name.into()).spawn(work) {
+        tracing::error!("启动线程 {name} 失败: {error}");
+    }
+}

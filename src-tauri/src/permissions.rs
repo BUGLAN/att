@@ -77,7 +77,7 @@ pub(crate) fn status() -> Value {
     let items = vec![
         item("microphone", "麦克风", "录音必需；首次录音时系统会询问", platform::microphone()),
         item("input_monitoring", "输入监控", "全局快捷键必需；授权后需重启应用才生效", platform::input_monitoring()),
-        item("accessibility", "辅助功能", "自动粘贴到焦点窗口必需", platform::accessibility()),
+        item("accessibility", "辅助功能", "自动粘贴、读取选中文字必需", platform::accessibility()),
     ];
     #[cfg(windows)]
     let items = vec![

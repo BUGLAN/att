@@ -9,7 +9,7 @@ use crate::{HotkeyAction, HotkeySpec, KeyPhase};
 use att_core::settings::hotkey::ModSet;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(any(target_os = "macos", windows))]
 use std::time::Duration;
 
@@ -25,6 +25,19 @@ pub(crate) fn set_suppresses_keys(value: bool) {
 /// 快捷键的主键会不会被吞掉（不送到前台应用）。
 pub fn suppresses_keys() -> bool {
     SUPPRESSES_KEYS.load(Ordering::SeqCst)
+}
+
+/// 有普通键按下时要通知的人（划词图标据此消失）；只在 [`observe_keys`] 打开期间调用。
+static KEY_OBSERVER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static OBSERVING_KEYS: AtomicBool = AtomicBool::new(false);
+
+/// 登记按键旁观者（只登记一次）。回调在键盘钩子线程上执行，不要阻塞；不影响按键本身，也拿不到是哪个键。
+pub fn set_key_observer(observer: impl Fn() + Send + Sync + 'static) {
+    let _ = KEY_OBSERVER.set(Box::new(observer));
+}
+
+pub fn observe_keys(active: bool) {
+    OBSERVING_KEYS.store(active, Ordering::SeqCst);
 }
 
 /// 推动匹配器的事件来源（写进触发日志）。
@@ -162,6 +175,11 @@ impl Shared {
 
     /// 返回 true 表示这次按键属于某个快捷键，平台钩子应当吞掉它（不再送给前台应用）。
     pub fn on_key(&self, raw: u32, hid: Option<u16>, down: bool) -> bool {
+        if down && OBSERVING_KEYS.load(Ordering::SeqCst) {
+            if let Some(observer) = KEY_OBSERVER.get() {
+                observer();
+            }
+        }
         self.with_matchers(Source::Key, hid, |m| m.on_key(raw, hid, down))
     }
 
@@ -301,6 +319,26 @@ mod tests {
                 (HotkeyAction::Record, KeyPhase::Pressed),
             ]
         );
+    }
+
+    #[test]
+    fn 按键旁观者_只在打开期间收到普通键按下_不影响按键() {
+        static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        set_key_observer(|| {
+            SEEN.fetch_add(1, Ordering::SeqCst);
+        });
+        let shared = Shared {
+            matchers: Mutex::new(BTreeMap::new()),
+            bindings: Arc::new(|| Arc::new(Vec::new())),
+            sink: Arc::new(|_, _| {}),
+        };
+        observe_keys(true);
+        let before = SEEN.load(Ordering::SeqCst);
+        assert!(!shared.on_key(0x35, Some(crate::HID_ESCAPE), true), "只旁观，不吞键");
+        shared.on_key(0x35, Some(crate::HID_ESCAPE), false);
+        shared.on_modifiers(ModSet::new(false, true, false, false), Source::Modifiers);
+        assert!(SEEN.load(Ordering::SeqCst) > before);
+        observe_keys(false);
     }
 
     #[test]

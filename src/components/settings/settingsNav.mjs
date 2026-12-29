@@ -18,8 +18,8 @@ export const SETTINGS_SECTIONS = Object.freeze([
     id: 'hotkey',
     group: '通用',
     label: '快捷键',
-    desc: '全局录音、优化与语音改写选中文本的快捷键，窗口在后台时同样生效。',
-    keywords: ['快捷键', '热键', '按住', '组合键', 'hotkey', '选中文本', '改写', '语音指令']
+    desc: '全局录音、优化、翻译与语音改写选中文本的快捷键，窗口在后台时同样生效。',
+    keywords: ['快捷键', '热键', '按住', '组合键', 'hotkey', '选中文本', '改写', '语音指令', '翻译']
   },
   {
     id: 'clipboard',
@@ -55,6 +55,13 @@ export const SETTINGS_SECTIONS = Object.freeze([
     label: '提示词预设',
     desc: '优化时使用的提示词：内置预设只读，也可以新增、编辑自己的预设。',
     keywords: ['提示词', '预设', 'prompt', '默认预设', '自定义', '新增预设', '编辑预设']
+  },
+  {
+    id: 'translate',
+    group: 'AI',
+    label: '划词翻译',
+    desc: '选中文字后用快捷键或「譯」图标就地翻译：两种入口、模型、模式、语言与排除的应用。',
+    keywords: ['翻译', '划词', '取词', '译文', '解读', '词典', '目标语言', '源语言', '排除应用', '翻译模型', 'translate']
   },
   {
     id: 'startup-window',

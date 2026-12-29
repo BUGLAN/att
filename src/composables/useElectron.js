@@ -175,6 +175,47 @@ export function useElectron() {
     onShow: (callback) => void addChannelListener('clipboard-panel:show', callback)
   }
 
+  // 翻译悬浮窗（translate-panel 窗口用）：位置、焦点、收起都在 Rust 侧，页面只管内容
+  const translatePanel = {
+    // 当前会话：{ id, kind, text, mode, source_lang, target_lang, explain_lang, model_id, pinned } 或 null
+    getSession: () => (isDesktop ? invoke('get_translate_session') : Promise.resolve(null)),
+    close: () => (isDesktop ? invoke('translate_panel_close') : Promise.resolve()),
+    // 用户点了输入框或选了字：窗口这时才接收键盘焦点
+    focus: () => (isDesktop ? invoke('translate_panel_focus') : Promise.resolve()),
+    pin: (pinned) => (isDesktop ? invoke('translate_panel_pin', { pinned: Boolean(pinned) }) : Promise.resolve()),
+    // edges 为 null 移动窗口，否则 { left, right, top, bottom } 调整尺寸；位移由 Rust 按系统光标算
+    dragStart: (edges = null) => (isDesktop ? invoke('translate_panel_drag_start', { edges }) : Promise.resolve()),
+    drag: (done = false) => (isDesktop ? invoke('translate_panel_drag', { done }) : Promise.resolve()),
+    // 设置页：{ width, height, default_width, default_height, moved }
+    getLayout: () => (isDesktop ? invoke('get_translate_panel_layout') : Promise.resolve(null)),
+    resetSize: () => (isDesktop ? invoke('translate_panel_reset_size') : Promise.resolve()),
+    resetPosition: () => (isDesktop ? invoke('translate_panel_reset_position') : Promise.resolve()),
+    // 光标在页面里的位置 [x, y]（CSS px），移出窗口为 null：窗口不在前台时 :hover 不可靠
+    onPointer: (callback) => void addChannelListener('translate-panel:pointer', callback),
+    onOpen: (callback) => void addChannelListener('translate-panel:open', callback),
+    onClose: (callback) => void addChannelListener('translate-panel:close', callback)
+  }
+
+  // 划词图标（translate-icon 窗口用）：view = { kind: 'icon', side } | { kind: 'notice', text } | null
+  const translateIcon = {
+    getView: () => (isDesktop ? invoke('get_translate_icon_view') : Promise.resolve(null)),
+    click: () => (isDesktop ? invoke('translate_icon_click') : Promise.resolve()),
+    onView: (callback) => void addChannelListener('translate-icon:view', callback),
+    onHover: (callback) => void addChannelListener('translate-icon:hover', callback)
+  }
+
+  // 正在运行、有界面的应用（设置页「排除的应用」）：[{ id, name }]
+  async function listRunningApps() {
+    if (!isDesktop) return []
+    return invoke('list_running_apps')
+  }
+
+  // 其他窗口里的「去设置」：唤起主窗口并跳到设置页指定分页
+  async function openMainSettings(section = '') {
+    if (!isDesktop) return
+    return invoke('open_main_settings', { section: section || null })
+  }
+
   function onPasteText(callback) {
     void addChannelListener('paste-text', callback)
   }
@@ -343,6 +384,10 @@ export function useElectron() {
     tray,
     clipboard,
     clipboardPanel,
+    translatePanel,
+    translateIcon,
+    listRunningApps,
+    openMainSettings,
     recording,
     listAudioDevices,
     getHotkeyStatus,
