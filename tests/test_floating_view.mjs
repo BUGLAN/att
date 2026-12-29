@@ -119,6 +119,20 @@ test('印章字校正：量出偏下多少就上移多少，并以暗边之上�
   assert.equal(sealGlyphNudge({}), -1)
 })
 
+test('声纹能响应轻声说话，停顿后再次轻声也能唤醒', () => {
+  // 后端用 RMS × 6 上报音量，模拟约 -40 dBFS 的底噪和 -36 dBFS 的轻声。
+  const level = (db) => 6 * 10 ** (db / 20)
+  let voice = nextVoiceState()
+  for (const start of [0, 1200]) {
+    voice = nextVoiceState(voice, level(-40), start)
+    assert.equal(voice.loud, false)
+    voice = nextVoiceState(voice, level(-36), start + 40)
+    assert.equal(voice.loud, true)
+    voice = nextVoiceState(voice, level(-40), start + 40 + WAVE_HOLD_MS)
+    assert.equal(voice.loud, false)
+  }
+})
+
 test('声纹门限：底噪不触发，过门限立即出现，停顿片刻内保持，安静够久才收起', () => {
   let voice = nextVoiceState()
   assert.equal(voice.loud, false)

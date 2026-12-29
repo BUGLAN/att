@@ -29,10 +29,10 @@ export const FAILURE_HOLD_MS = 3200
 export const NOTICE_HOLD_MS = 1600
 
 /**
- * 声纹门限：后端 recording:level = RMS × 6（夹到 0..1），0.19 ≈ -30 dBFS。
- * 比切段用的静音阈值（默认 -40 dBFS）高一截：环境底噪常在 -35 ~ -40 dBFS，不该让声纹一直跳。
+ * 声纹门限：后端 recording:level = RMS × 6（夹到 0..1），0.085 ≈ -37 dBFS。
+ * 让轻声说话也能带动声纹，仍略高于默认静音阈值（-40 dBFS）。只影响显示。
  */
-export const WAVE_SHOW_LEVEL = 0.19
+export const WAVE_SHOW_LEVEL = 0.085
 /** 音量落回门限下后，声纹再跳这么久才收成静止的点（字与字之间的停顿不闪） */
 export const WAVE_HOLD_MS = 700
 
