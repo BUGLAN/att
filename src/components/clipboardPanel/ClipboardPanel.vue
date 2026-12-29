@@ -18,11 +18,17 @@
     <!-- 头部三栏：左 印章 + 筛选，中 搜索（视线落在屏幕中线上），右 按键提示 -->
     <header
       class="panel-head"
+      :class="{ 'is-choosing': choosing }"
       title="按住空白处上下拖动，双击回到底部"
       @pointerdown="startMove"
       @dblclick="resetPosition"
     >
-      <div class="panel-head-side">
+      <div v-if="choosing" class="panel-head-side" @keydown.stop @keydown.esc="stopChoosing">
+        <button type="button" class="ui-tbtn" @click="stopChoosing">取消</button>
+        <span class="ui-meta">{{ chosen.length ? `已选 ${chosen.length} 条` : '点选文本卡片' }}</span>
+        <button v-if="chosen.length" type="button" class="ui-tbtn" @click="clearSelection">清空</button>
+      </div>
+      <div v-else class="panel-head-side">
         <span class="ui-seal panel-seal" aria-hidden="true"><span class="ui-seal-ink">{{ NAV_GLYPHS.clipboard }}</span></span>
         <nav class="ui-tabs panel-tabs" aria-label="筛选">
           <button
@@ -46,15 +52,37 @@
           aria-label="搜索剪贴板"
         >
       </label>
-      <span v-if="errorText" class="ui-meta panel-hint panel-error"><span class="ui-dot err"></span>{{ errorText }}</span>
+      <div v-if="choosing" class="panel-tools" @keydown.stop @keydown.esc="stopChoosing">
+        <BaseSelect v-model="selectedSkill" size="sm" aria-label="处理方式" :disabled="!skills.length">
+          <option value="">添加到对话</option>
+          <option v-for="skill in skills" :key="skill.id" :value="skill.id">{{ skill.name }}</option>
+        </BaseSelect>
+        <BaseButton size="sm" variant="solid" :disabled="!chosen.length" @click="send">
+          {{ selectedSkill ? '运行技能' : '发送给助手' }}
+        </BaseButton>
+      </div>
+      <span v-else-if="errorText" class="ui-meta panel-hint panel-error"><span class="ui-dot err"></span>{{ errorText }}</span>
       <span v-else class="ui-meta panel-hint">
+        <button
+          v-if="assistantEnabled"
+          class="ui-tbtn is-gold is-line"
+          type="button"
+          title="选择一条或多条文本发送给助手"
+          @keydown.enter.stop
+          @click="startChoosing"
+        >发送给助手</button>
         <span v-if="total" class="panel-count ui-mono"><b>{{ index + 1 }}</b> / {{ total }}</span>
-        <kbd class="ui-kbd">←→</kbd>选择
-        <kbd class="ui-kbd">↵</kbd>{{ commitActionLabel(primaryAction) }}
-        <kbd class="ui-kbd">{{ modKey }}↵</kbd>{{ commitActionLabel(alternateAction) }}
-        <kbd class="ui-kbd">esc</kbd>收起
+        <span class="key-hints">
+          <kbd class="ui-kbd">←→</kbd>选择
+          <kbd class="ui-kbd">↵</kbd>{{ commitActionLabel(primaryAction) }}
+          <kbd class="ui-kbd">{{ modKey }}↵</kbd>{{ commitActionLabel(alternateAction) }}
+          <kbd class="ui-kbd">esc</kbd>收起
+        </span>
       </span>
     </header>
+    <span v-if="choosing && (selectionError || errorText)" class="ui-meta panel-error choose-error" role="alert">
+      {{ selectionError || errorText }}
+    </span>
 
     <div
       ref="stripEl"
@@ -67,20 +95,23 @@
         v-for="(item, i) in items"
         :key="item.id"
         class="panel-card"
-        :class="{ 'is-on': i === index }"
+        :class="{ 'is-on': i === index, 'is-selected': choosing && isChosen(item) }"
+        :aria-pressed="choosing ? isChosen(item) : undefined"
+        :disabled="choosing && !isTextClip(item)"
         type="button"
         tabindex="-1"
         :data-index="i"
         :title="getClipboardDisplayTitle(item)"
         @mouseenter="index = i"
-        @click="commit(item, false)"
+        @click="choosing ? toggleChoice(item) : commit(item, false)"
       >
         <span class="panel-card-head">
           <span class="panel-card-glyph">{{ clipTypeGlyph(item.item_type) }}</span>
           <span>{{ getClipboardTypeLabel(item.item_type) }}</span>
           <span v-if="item.is_pinned" class="panel-card-mark" title="已置顶">{{ G.pin }}</span>
           <span v-if="item.is_favorite" class="panel-card-mark" title="已收藏">{{ G.favorite }}</span>
-          <kbd v-if="i < 9" class="ui-kbd panel-card-num">{{ modKey }}{{ i + 1 }}</kbd>
+          <span v-if="choosing" class="panel-card-num">{{ !isTextClip(item) ? '仅文本' : isChosen(item) ? '已选' : '选择' }}</span>
+          <kbd v-else-if="i < 9" class="ui-kbd panel-card-num">{{ modKey }}{{ i + 1 }}</kbd>
         </span>
 
         <span v-if="isClipboardImageItem(item)" class="panel-card-image">
@@ -114,6 +145,10 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import BaseSelect from '@/components/common/BaseSelect.vue'
+import BaseButton from '@/components/common/BaseButton.vue'
+import { assistantEnabled, loadAssistantConfig } from '@/composables/useAssistantSettings'
+import { clipboardMaterial, isTextClip, materialError, sourceSkills } from '@/components/assistant/materials.mjs'
 import { api } from '@/api/client'
 import { useElectron } from '@/composables/useElectron'
 import { ACTION_GLYPHS as G, NAV_GLYPHS, clipTypeGlyph } from '@/components/common/glyphs.mjs'
@@ -139,7 +174,7 @@ import {
 } from './clipboardPanelModel.mjs'
 import { clipboardPreviewKey, createPreviewRequestCache } from './previewCache.mjs'
 
-const { clipboard, clipboardPanel, onClipboardChanged, platform } = useElectron()
+const { assistant, clipboard, clipboardPanel, onClipboardChanged, platform } = useElectron()
 const modKey = platform === 'darwin' ? '⌘' : 'Ctrl+'
 
 // 已加载的段（按后端顺序）与筛选后的总条数
@@ -158,6 +193,67 @@ let previewsDisposed = false
 const searchInput = ref(null)
 const stripEl = ref(null)
 let committing = false
+
+// 助手模式只收集显式勾选的纯文本，不写剪贴板，不触发粘贴。
+const choosing = ref(false)
+const chosen = ref([])
+const skills = ref([])
+const selectedSkill = ref('')
+const selectionError = ref('')
+
+function isChosen(item) {
+  return chosen.value.some((entry) => entry.id === item.id)
+}
+
+function clearSelection() {
+  chosen.value = []
+  selectionError.value = ''
+}
+
+function stopChoosing() {
+  choosing.value = false
+  selectedSkill.value = ''
+  clearSelection()
+  searchInput.value?.focus()
+}
+
+function startChoosing() {
+  choosing.value = true
+  if (filter.value === 'image' || filter.value === 'file') filter.value = 'all'
+  searchInput.value?.focus()
+}
+
+function toggleChoice(item) {
+  if (!item || committing) return
+  searchInput.value?.focus()
+  selectionError.value = ''
+  if (isChosen(item)) {
+    chosen.value = chosen.value.filter((entry) => entry.id !== item.id)
+    return
+  }
+  if (!isTextClip(item)) {
+    selectionError.value = '只能选择文本、链接和长文本'
+    return
+  }
+  const next = [...chosen.value, clipboardMaterial(item)]
+  selectionError.value = materialError(next)
+  if (!selectionError.value) chosen.value = next
+}
+
+async function send() {
+  if (committing || !chosen.value.length) return
+  committing = true
+  const payload = { source: 'clipboard', materials: chosen.value, skill_id: selectedSkill.value || undefined }
+  try {
+    await clipboardPanel.hide()
+    await assistant.open(payload)
+    stopChoosing()
+  } catch {
+    selectionError.value = '打开助手失败，请重试'
+  } finally {
+    committing = false
+  }
+}
 
 // 拖动手柄：top 为 true 时改高度；side 为 -1 / 1 时改宽度（左右对称，所以位移按两倍算）
 const RESIZE_HANDLES = [
@@ -297,6 +393,10 @@ async function loadContext() {
 
 /** 每次唤起：清空搜索与筛选、回到开头、重新取第一段与设置 */
 async function resetForShow() {
+  stopChoosing()
+  void loadAssistantConfig().then((config) => {
+    skills.value = sourceSkills(config?.skills || [], 'clipboard')
+  })
   // 搜索词 / 筛选有变化时由下面的 watch 负责重新查询，这里只在没变时自己查，免得一次唤起查两遍
   const unchanged = !query.value && filter.value === 'all'
   query.value = ''
@@ -430,7 +530,7 @@ function startResize(event, handle) {
 
 // 头部里这些是可操作的控件，不当作拖动把手
 function isControl(target) {
-  return Boolean(target.closest('input, button, .ui-search'))
+  return Boolean(target.closest('input, button, select, .ui-search'))
 }
 
 // 按住头部空白处上下拖动：只改离屏幕底边的距离，水平始终居中
@@ -478,7 +578,7 @@ async function resetPosition(event) {
 }
 
 function handleKeydown(event) {
-  const intent = panelKeyIntent(event, { hasQuery: Boolean(query.value) })
+  const intent = panelKeyIntent(event, { hasQuery: Boolean(query.value), choosing: choosing.value })
   if (!intent) return
   event.preventDefault()
   switch (intent.type) {
@@ -493,6 +593,15 @@ function handleKeydown(event) {
       break
     case 'quick':
       void commit(items.value[intent.index], false)
+      break
+    case 'exit-selection':
+      stopChoosing()
+      break
+    case 'send':
+      void send()
+      break
+    case 'select':
+      toggleChoice(items.value[intent.index ?? index.value])
       break
     case 'clear-query':
       query.value = ''
@@ -605,6 +714,14 @@ onBeforeUnmount(() => {
   padding: 10px 14px 0;
 }
 
+.panel-head.is-choosing { grid-template-columns: auto minmax(120px, 1fr) auto; }
+.panel-tools { display: flex; align-items: center; gap: var(--s-2); }
+.panel-tools select { max-width: 22vw; }
+.choose-error { margin: 4px 14px 0; }
+.panel-card.is-selected { background: var(--accent-dim); border-color: var(--accent); }
+.panel-card.is-selected .panel-card-num { color: var(--accent-hi); }
+.panel-card:disabled { opacity: 0.45; cursor: default; }
+
 .panel-head-side { display: flex; align-items: center; gap: 12px; min-width: 0; overflow: hidden; }
 .panel-seal { width: 26px; height: 26px; font-size: 15px; }
 .panel.moving .panel-head { cursor: grabbing; }
@@ -614,7 +731,8 @@ onBeforeUnmount(() => {
 .panel-tabs { flex: none; border-bottom: 0; gap: 4px 14px; flex-wrap: nowrap; }
 .panel-tabs > button { padding: 6px 0; font-size: var(--fs-cap); white-space: nowrap; }
 .panel-tabs > button.is-on::after { bottom: 0; }
-.panel-hint { justify-self: end; gap: 4px; overflow: hidden; }
+.panel-hint { max-width: 100%; justify-self: end; gap: 4px; overflow: hidden; }
+.panel-hint > .ui-tbtn { flex: none; margin-right: 6px; }
 .panel-hint .ui-kbd { margin-left: 6px; }
 .panel-error { color: var(--err); }
 
@@ -640,6 +758,16 @@ onBeforeUnmount(() => {
 .panel-strip::-webkit-scrollbar { display: none; }
 .panel-strip.at-start { --fade-l: 0px; }
 .panel-strip.at-end { --fade-r: 0px; }
+
+@media (max-width: 1180px) {
+  .key-hints { display: none; }
+}
+
+@media (max-width: 980px) {
+  .panel-head { grid-template-columns: auto minmax(140px, 1fr) auto; }
+  .panel-tabs { gap: 8px; }
+  .panel-hint.panel-error { max-width: 180px; }
+}
 
 .panel-count { margin-right: 8px; }
 .panel-count b { font-weight: 600; color: var(--accent); }

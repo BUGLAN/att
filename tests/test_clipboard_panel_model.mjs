@@ -70,6 +70,17 @@ test('键盘意图：←→ 选卡片；输入法组字时不处理；Esc 先清
   assert.deepEqual(panelKeyIntent({ key: 'Escape' }), { type: 'close' })
 })
 
+test('选助手材料时只允许选择或发送，Esc 退出多选，Tab 可移到技能控件', () => {
+  const state = { choosing: true, hasQuery: true }
+  assert.deepEqual(panelKeyIntent({ key: 'Enter' }, state), { type: 'select' })
+  assert.deepEqual(panelKeyIntent({ key: '3', ctrlKey: true }, state), { type: 'select', index: 2 })
+  assert.deepEqual(panelKeyIntent({ key: 'Enter', metaKey: true }, state), { type: 'send' })
+  assert.deepEqual(panelKeyIntent({ key: 'Enter', ctrlKey: true }, state), { type: 'send' })
+  assert.deepEqual(panelKeyIntent({ key: 'Escape' }, state), { type: 'exit-selection' })
+  assert.equal(panelKeyIntent({ key: 'Enter', isComposing: true }, state), null)
+  assert.equal(panelKeyIntent({ key: 'Tab' }, state), null)
+})
+
 test('回车行为：默认粘贴，⌘↵ 换成另一种；设置为仅复制时反过来', () => {
   assert.equal(resolveCommitAction('paste'), 'paste')
   assert.equal(resolveCommitAction('paste', true), 'copy')

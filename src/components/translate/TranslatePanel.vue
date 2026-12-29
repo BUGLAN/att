@@ -3,7 +3,7 @@
     翻译悬浮窗：原文 → 译文 → 解读 → 追问，自上而下一条阅读线，每段左侧用一个旁注字标明。
     窗口尺寸只随拖动变化，内容在中间滚动；错误放在底栏。窗口平时不接收键盘焦点，点输入框或选字时才去要。
   -->
-  <section ref="root" class="panel" :class="{ 'is-dragging': dragging }" role="dialog" aria-label="划词翻译" @keydown="handleKeydown">
+  <section ref="root" class="panel" :class="{ 'is-dragging': dragging }" role="dialog" :aria-label="assistant ? '落墨助手' : '划词翻译'" @keydown="handleKeydown">
     <span
       v-for="handle in RESIZE_HANDLES"
       :key="handle.name"
@@ -14,8 +14,13 @@
     ></span>
 
     <header class="panel-head" @pointerdown="startMove">
-      <span class="ui-seal panel-seal" aria-hidden="true"><span class="ui-seal-ink">{{ T.brand }}</span></span>
+      <span class="ui-seal panel-seal" aria-hidden="true"><span class="ui-seal-ink">{{ assistant ? '墨' : T.brand }}</span></span>
+      <template v-if="assistant">
+        <b class="assistant-title">落墨助手</b>
+        <button v-if="state.kind === 'text'" type="button" class="ui-tbtn panel-redo" @click="leaveAssistant">返回翻译</button>
+      </template>
       <PanelMenu
+        v-else
         ref="languageMenu"
         class="panel-language"
         title="目标语言"
@@ -31,7 +36,7 @@
         </span>
       </PanelMenu>
       <span class="panel-grip"></span>
-      <div class="panel-modes" role="radiogroup" aria-label="模式">
+      <div v-if="!assistant" class="panel-modes" role="radiogroup" aria-label="模式">
         <button
           v-for="mode in MODES"
           :key="mode.value"
@@ -53,10 +58,26 @@
         @click="togglePin"
       >{{ T.pin }}</button>
       <button type="button" class="ui-gbtn" data-tip="关闭" aria-label="关闭" @click="translatePanel.close()">{{ G.close }}</button>
-      <span v-if="state.busy" class="ui-flow" aria-hidden="true"></span>
+      <span v-if="state.busy || assistantView?.busy" class="ui-flow" aria-hidden="true"></span>
     </header>
 
-    <div v-if="state.kind === 'permission'" class="panel-problem">
+    <template v-if="assistant">
+      <AssistantPanel
+        v-if="config?.settings.enabled"
+        :key="assistant.id"
+        ref="assistantView"
+        :session="assistant"
+        :config="config"
+        :llm="llm"
+        :model-items="modelItems"
+        @translate="startTranslation"
+      />
+      <div v-else class="panel-problem">
+        <p>{{ configError ? '助手配置读取失败' : config ? '助手已关闭' : '正在打开助手…' }}</p>
+        <button v-if="configError" type="button" class="ui-tbtn is-gold" @click="loadConfig(assistant.id)">重试</button>
+      </div>
+    </template>
+    <div v-else-if="state.kind === 'permission'" class="panel-problem">
       <span class="ui-glyph-tile ui-glyph-tile--lg">{{ T.permission }}</span>
       <p>读取选中文字需要「辅助功能」权限。<br>授权后请重启落墨。</p>
       <button type="button" class="ui-tbtn is-line is-gold" @click="openPermission">打开系统设置</button>
@@ -105,7 +126,7 @@
       </template>
     </div>
 
-    <footer v-if="state.kind !== 'permission'" class="panel-foot">
+    <footer v-if="!assistant && state.kind !== 'permission'" class="panel-foot">
       <div v-if="state.error" class="panel-error" role="alert">
         <span class="ui-dot err"></span>
         <p>{{ state.error.message }}</p>
@@ -153,6 +174,7 @@
           :value="currentModel?.id || ''"
           @select="(modelId) => controller.retranslate({ modelId })"
         ><span class="panel-model-name">{{ modelName }}</span></PanelMenu>
+        <button v-if="canTakeNotes" type="button" class="ui-tbtn panel-redo panel-notes" @click="takeNotes">学习笔记</button>
         <button type="button" class="ui-tbtn panel-redo" @click="controller.retranslate()">
           <span class="ui-tbtn-glyph">{{ G.refresh }}</span>重新翻译
         </button>
@@ -171,6 +193,7 @@ import { ACTION_GLYPHS as G, TRANSLATE_GLYPHS as T } from '@/components/common/g
 import MarkdownView, { PlainText } from './MarkdownView.js'
 import PanelMenu from './PanelMenu.vue'
 import PanelNote from './PanelNote.vue'
+import AssistantPanel from './AssistantPanel.vue'
 import { LANGUAGES, MODES, languageLabel } from './languages.mjs'
 import { effectiveModel, modelLabel } from './modelDestination.mjs'
 import {
@@ -219,6 +242,14 @@ const scroller = ref(null)
 const input = ref(null)
 const languageMenu = ref(null)
 const modelMenu = ref(null)
+const origin = ref(null)
+const assistant = ref(null)
+const assistantView = ref(null)
+const config = ref(null)
+const configError = ref(false)
+const canTakeNotes = computed(() => !state.busy && state.translation.status === 'done' &&
+  config.value?.settings.enabled && config.value.skills.some(skill => skill.enabled && skill.id === 'notes' &&
+    skill.inputs.includes('selection') && skill.inputs.includes('session')))
 
 const term = computed(() => isTerm(state.text))
 const entryLines = computed(() => termLines(state.translation.text))
@@ -253,8 +284,51 @@ async function loadModels() {
   }
 }
 
+async function loadConfig(id) {
+  config.value = null
+  configError.value = false
+  try {
+    const result = await api.getAssistantConfig()
+    if (origin.value?.id === id) config.value = result
+  } catch {
+    if (origin.value?.id === id) configError.value = true
+  }
+}
+
+function takeNotes() {
+  const materials = [{ source: 'session', label: '译文', text: state.translation.text }]
+  if (showExplanation.value && state.explanation.status === 'done') {
+    materials.push({ source: 'session', label: '解读', text: state.explanation.text })
+  }
+  for (const turn of state.turns.filter(turn => turn.status === 'done')) {
+    materials.push({ source: 'session', label: '追问', text: [turn.question, turn.text].join('\n') })
+  }
+  // 旧翻译窗口会清理原文首尾，转笔记时取回未清理的缩进与换行。
+  const text = origin.value.kind === 'text' && origin.value.original_text || state.text
+  assistant.value = { id: state.id, text, skill_id: 'notes', materials }
+}
+
+function leaveAssistant() {
+  assistantView.value?.stop()
+  assistant.value = null
+  setHovered(null)
+  void nextTick(fitInput)
+}
+
+function startTranslation(text, modelId) {
+  leaveAssistant()
+  void controller.open({ ...origin.value, kind: 'text', text, model_id: modelId || origin.value.model_id })
+}
+
 function openSession(session) {
   if (!session || session.id <= state.id) return
+  if (session.kind === 'assistant' && session.assistant_enabled === false) {
+    void translatePanel.close()
+    return
+  }
+  leaveAssistant()
+  origin.value = session
+  if (session.kind === 'assistant') assistant.value = session
   pinned.value = session.pinned === true
   expanded.value = false
   draft.value = ''
@@ -263,11 +337,15 @@ function openSession(session) {
     if (scroller.value) scroller.value.scrollTop = 0
   })
   void loadModels()
+  config.value = null
+  if (session.kind !== 'permission' && session.assistant_enabled !== false) void loadConfig(session.id)
   void controller.open(session)
 }
 
 function closeSession() {
-  setHovered(null)
+  leaveAssistant()
+  origin.value = null
+  config.value = null
   const last = state.id
   controller.reset()
   // 序号留着：关窗前发出的旧推送晚到时不能再打开
@@ -305,7 +383,7 @@ function handleKeydown(event) {
   if (inputKeyIntent(event) !== 'close') return
   event.preventDefault()
   // Esc 先收菜单，再收窗口
-  const closed = [languageMenu.value?.close(), modelMenu.value?.close()]
+  const closed = [languageMenu.value?.close(), modelMenu.value?.close(), assistantView.value?.closeMenu()]
   if (!closed.some(Boolean)) void translatePanel.close()
 }
 
@@ -390,7 +468,9 @@ function showTip(target) {
   const box = target.getBoundingClientRect()
   const panel = root.value.getBoundingClientRect()
   tip.above = box.top - panel.top > panel.height / 2
-  tip.x = Math.min(box.left + box.width / 2 - panel.left, panel.width - 44)
+  const center = box.left + box.width / 2 - panel.left
+  const halfWidth = Math.min(120, target.dataset.tip.length * 6 + 15)
+  tip.x = Math.max(halfWidth, Math.min(center, panel.width - halfWidth))
   tip.y = tip.above ? box.top - panel.top - 6 : box.bottom - panel.top + 6
   tip.text = target.dataset.tip
 }
@@ -458,6 +538,8 @@ onBeforeUnmount(() => {
 
 .panel.is-dragging .panel-head { cursor: grabbing; }
 .panel-seal { width: 22px; height: 22px; margin-right: 2px; font-size: 13px; }
+.assistant-title { font-size: var(--fs-sm); font-weight: 500; margin: 0 4px; }
+.panel-notes { margin-left: auto; }
 .panel-language { flex: 0 1 auto; }
 .panel-direction { display: inline-flex; gap: 5px; min-width: 0; overflow: hidden; }
 .panel-direction i { font-style: normal; color: var(--text-3); }
@@ -493,145 +575,6 @@ onBeforeUnmount(() => {
 /* 固定中：悬停时也保持金色，看得出是开着的 */
 .panel-head .ui-gbtn.is-on { background: var(--accent-dim); color: var(--accent-hi); }
 
-/* ---------- 正文 ---------- */
-.panel-body {
-  flex: 1;
-  min-height: 0;
-  padding: 4px 8px 8px 14px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scroll-thumb) transparent;
-}
-
-.panel-body p { margin: 0; }
-
-.panel-body :deep(.note-translation),
-.panel-body :deep(.note-explanation),
-.panel-body :deep(.note-question) { border-top: 1px solid var(--line-soft); }
-.panel-body :deep(.note-question) { padding-bottom: 2px; }
-
-.source {
-  color: var(--text-2);
-  font-size: var(--fs-sm);
-  line-height: 1.65;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-/* 单词、短语、术语：像词典里的词头 */
-.source.is-term {
-  color: var(--text-1);
-  font-family: 'Iowan Old Style', Georgia, 'Songti SC', 'Noto Serif SC', serif;
-  font-size: 21px;
-  font-weight: 600;
-  line-height: 1.3;
-}
-
-.source.is-folded {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-}
-
-.fold {
-  margin-top: 2px;
-  padding: 2px 0;
-  border: 0;
-  background: none;
-  color: var(--text-3);
-  font: inherit;
-  font-size: var(--fs-cap);
-  cursor: pointer;
-}
-
-.fold[data-hover] { color: var(--accent); }
-.fold:focus-visible { outline: none; color: var(--accent); }
-
-.translation {
-  color: var(--text-1);
-  font-size: var(--fs-md);
-  line-height: 1.75;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.waiting { padding-top: 2px; color: var(--text-3); font-size: var(--fs-sm); line-height: 1.6; }
-.question { color: var(--text-1); font-size: var(--fs-base); line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
-
-.entry { display: grid; gap: 4px; color: var(--text-1); font-size: var(--fs-md); line-height: 1.6; overflow-wrap: anywhere; }
-.entry-phonetic { color: var(--text-2); font-size: var(--fs-sm); }
-.entry-entry i { margin-right: 8px; color: var(--accent); font-family: Georgia, serif; font-size: var(--fs-base); }
-
-/* ---------- Markdown（解读与回答） ---------- */
-.panel-body :deep(.md) { color: var(--text-1); font-size: var(--fs-base); line-height: 1.72; overflow-wrap: anywhere; }
-.panel-body :deep(.md > * + *) { margin-top: 8px; }
-.panel-body :deep(.md-heading) { margin: 0; color: var(--accent-hi); font-size: var(--fs-sm); font-weight: 600; line-height: 1.7; }
-.panel-body :deep(.md > * + .md-heading) { margin-top: 14px; }
-.panel-body :deep(.md-heading + *) { margin-top: 2px; }
-.panel-body :deep(.md ul),
-.panel-body :deep(.md ol) { padding-left: 18px; }
-.panel-body :deep(.md ul), .panel-body :deep(.md ol), .panel-body :deep(.md blockquote) { margin-bottom: 0; }
-.panel-body :deep(.md li + li) { margin-top: 4px; }
-.panel-body :deep(.md li::marker) { color: var(--text-3); }
-.panel-body :deep(.md li > ul), .panel-body :deep(.md li > ol) { margin: 4px 0 0; }
-.panel-body :deep(.md blockquote) { margin-left: 0; margin-right: 0; padding-left: 10px; border-left: 2px solid var(--line-strong); color: var(--text-2); }
-.panel-body :deep(.md hr) { height: 1px; border: 0; background: var(--line-soft); }
-.panel-body :deep(code) { padding: 1px 4px; border-radius: 4px; background: var(--white-tint); font-family: var(--font-mono); font-size: 0.9em; }
-.panel-body :deep(.md-code) { margin-bottom: 0; padding: 8px 10px; overflow-x: auto; border: 1px solid var(--line-soft); border-radius: var(--r-sm); background: var(--scrim-veil); line-height: 1.55; }
-.panel-body :deep(.md-code code) { padding: 0; background: none; font-size: var(--fs-cap); overflow-wrap: normal; }
-.panel-body :deep(.md-link) { color: var(--info); }
-.panel-body :deep(.md-table) { overflow-x: auto; }
-.panel-body :deep(table) { border-collapse: collapse; font-size: var(--fs-sm); }
-.panel-body :deep(th), .panel-body :deep(td) { padding: 4px 8px; border: 1px solid var(--line-soft-strong); text-align: left; vertical-align: top; }
-
-/* ---------- 底栏 ---------- */
-.panel-foot { position: relative; z-index: 2; flex: none; padding: 8px 12px 6px; border-top: 1px solid var(--line-soft); }
-
-.panel-error { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 8px; color: var(--err); font-size: var(--fs-cap); line-height: 18px; }
-.panel-error .ui-dot { margin-top: 6px; }
-.panel-error p { flex: 1; min-width: 0; max-height: 72px; margin: 0; overflow-y: auto; overflow-wrap: anywhere; user-select: text; cursor: text; }
-.panel-error .ui-tbtn { flex: none; height: 24px; margin-top: -3px; padding: 0 8px; font-size: var(--fs-cap); }
-
-.ask {
-  display: flex;
-  align-items: flex-end;
-  gap: 4px;
-  padding: 3px 4px 3px 10px;
-  border: 1px solid var(--line-soft-strong);
-  border-radius: var(--r-sm);
-  background: var(--white-veil);
-  transition: border-color var(--t-fast) var(--ease);
-}
-
-.ask.is-focused { border-color: var(--accent-line-strong); }
-
-.ask textarea {
-  flex: 1;
-  min-width: 0;
-  height: 28px;
-  padding: 4px 0;
-  border: 0;
-  outline: 0;
-  resize: none;
-  background: none;
-  color: var(--text-1);
-  font: inherit;
-  font-size: var(--fs-sm);
-  line-height: 20px;
-  user-select: text;
-  scrollbar-width: thin;
-}
-
-.ask textarea::placeholder { color: var(--text-3); }
-.ask-button { width: 28px; height: 28px; }
-
-.panel-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; }
-.panel-model { margin-left: -6px; }
-.panel-model-name { min-height: 16px; overflow: hidden; text-overflow: ellipsis; }
-.panel-redo { flex: none; height: 26px; margin-right: -6px; padding: 0 6px; font-size: var(--fs-cap); }
-
 /* ---------- 悬停与提示 ----------
    窗口平时不是活动窗口，:hover 点过之后会卡住：先把共用按钮的 :hover 抹平，再按 [data-hover] 上色 */
 .panel :deep(.ui-gbtn:not([data-hover], .is-on)) { background: transparent; color: var(--text-3); }
@@ -653,6 +596,9 @@ onBeforeUnmount(() => {
   font-size: var(--fs-cap);
   line-height: 18px;
   white-space: nowrap;
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   pointer-events: none;
   transform: translateX(-50%);
 }

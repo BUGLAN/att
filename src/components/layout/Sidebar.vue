@@ -11,7 +11,20 @@
     <!-- 导航图标是「文字图标」（字表见 common/glyphs.mjs）：选中项是一枚金色小印章 -->
     <nav class="sidebar-nav">
       <template v-for="item in NAV_ITEMS" :key="item.page">
-        <hr v-if="item.page === 'settings'" class="sidebar-divider">
+        <template v-if="item.page === 'settings'">
+          <button
+            v-if="assistantEnabled"
+            class="nav-item"
+            type="button"
+            title="打开落墨助手"
+            aria-label="打开落墨助手"
+            @click="openAssistant"
+          >
+            <span class="nav-glyph" aria-hidden="true">{{ NAV_GLYPHS.assistant }}</span>
+            <span v-if="!collapsed" class="nav-text">落墨助手</span>
+          </button>
+          <hr class="sidebar-divider">
+        </template>
         <button
           class="nav-item"
           :class="{ active: currentPage === item.page }"
@@ -56,7 +69,9 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { assistantEnabled, loadAssistantConfig } from '@/composables/useAssistantSettings'
+import { useElectron } from '@/composables/useElectron'
 import { useAppStore } from '@/stores/app'
 import { useSettingsStore } from '@/stores/settings'
 import { NAV_GLYPHS } from '@/components/common/glyphs.mjs'
@@ -128,6 +143,19 @@ const maxWidth = computed(() => appStore.sidebarMaxWidth)
 
 // 拖到收起阈值以内：松手就会收起，边线换成实金提示
 const collapseIntent = computed(() => isResizing.value && liveWidth.value <= collapseThreshold.value)
+
+const { assistant } = useElectron()
+watch(isConnected, (connected) => {
+  if (connected) void loadAssistantConfig()
+}, { immediate: true })
+
+async function openAssistant() {
+  try {
+    await assistant.open({})
+  } catch {
+    appStore.showToast('打开落墨助手失败，请重试', { tone: 'error' })
+  }
+}
 
 function navigateTo(page) {
   appStore.setCurrentPage(page)

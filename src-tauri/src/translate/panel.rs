@@ -47,6 +47,7 @@ struct State {
     /// 用户拖过位置
     moved: bool,
     session: Option<Value>,
+    target: Option<Captured>,
     sequence: u64,
     drag: Option<Drag>,
 }
@@ -78,6 +79,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     area: None,
     moved: false,
     session: None,
+    target: None,
     sequence: 0,
     drag: None,
 });
@@ -159,12 +161,68 @@ pub(super) fn covers(point: (f64, f64)) -> bool {
 
 /// 正在翻译的原文。
 pub(super) fn current_text() -> Option<String> {
-    state().session.as_ref().and_then(|session| session["text"].as_str()).map(str::to_string)
+    state()
+        .session
+        .as_ref()
+        .filter(|s| s["kind"] == "text")
+        .and_then(|session| session["text"].as_str())
+        .map(str::to_string)
 }
 
 /// 页面挂载时拉取当前会话（窗口第一次创建时，页面加载晚于推送）。
 pub(crate) fn session() -> Value {
     state().session.clone().unwrap_or(Value::Null)
+}
+
+pub(super) fn is_current(id: u64) -> bool {
+    let state = state();
+    state.visible && state.sequence == id
+}
+
+/// 面板曾接收文字输入时，只能从面板本身让回焦点。用户切到其他应用时绝不再激活旧窗口。
+pub(super) fn prepare_output(app: &AppHandle, id: u64, action: &str) -> Result<Captured, String> {
+    let window = app.get_webview_window(LABEL).ok_or("助手窗口已关闭")?;
+    let focused = window.is_focused().unwrap_or(false);
+    let (target, restore) = {
+        let mut state = state();
+        if !state.visible || state.sequence != id {
+            return Err("助手会话已更新".into());
+        }
+        let target =
+            state.target.as_ref().filter(|t| t.allows(action)).cloned().ok_or("无法确认原来的编辑位置，请复制结果")?;
+        let restore = if focused && state.focused {
+            state.focused = false;
+            state.sync_escape();
+            state.previous
+        } else {
+            None
+        };
+        (target, restore)
+    };
+    if let Some(previous) = restore {
+        if window.is_focused().unwrap_or(false) && is_current(id) {
+            activate(previous);
+            let _ = window.set_focusable(false);
+            for _ in 0..15 {
+                if crate::desktop::focus_matches(target.focus) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    Ok(target)
+}
+
+pub(super) fn consume_target(id: u64) {
+    let mut state = state();
+    if state.sequence == id {
+        state.target = None;
+        if let Some(session) = state.session.as_mut() {
+            session["can_replace"] = json!(false);
+            session["can_insert"] = json!(false);
+        }
+    }
 }
 
 /// 面板显示期间追加的 Esc 绑定：只在没固定、没拿焦点时生效，并吞掉这次按键。
@@ -178,9 +236,37 @@ pub(crate) fn escape_binding() -> Option<HotkeySpec> {
 
 /// 翻译一段选中的文字：已显示就在原窗口更新，固定的窗口位置和尺寸都不动。
 pub(super) fn open_text(app: &AppHandle, captured: Captured) {
-    let Some(backend) = app.try_state::<crate::AppState>() else { return };
+    let text = super::clean(&captured.text);
+    open(
+        app,
+        json!({"kind":"text", "text": text, "original_text":captured.text, "source": "selection"}),
+        captured.area,
+        captured.pid,
+        Some(captured),
+    );
+}
+
+/// 助手与翻译共用同一扇窗。材料入口没有原地写回权限。
+pub(super) fn open_assistant(
+    app: &AppHandle,
+    session: Value,
+    target: Option<Captured>,
+    area: Area,
+    origin: Option<u32>,
+) -> Result<(), String> {
+    open(app, session, area, origin, target).then_some(()).ok_or_else(|| "无法打开文字助手窗口".into())
+}
+
+/// 缺少「辅助功能」权限：在同一个窗口里说明，并给出系统设置入口。
+pub(super) fn open_permission(app: &AppHandle, area: Area, pid: Option<u32>) {
+    open(app, json!({ "kind": "permission", "permission": "accessibility" }), area, pid, None);
+}
+
+fn open(app: &AppHandle, mut session: Value, area: Area, origin: Option<u32>, target: Option<Captured>) -> bool {
+    let Some(backend) = app.try_state::<crate::AppState>() else { return false };
     let options = backend.core.read_settings(|settings| {
         json!({
+            "assistant_enabled": settings.assistant.enabled,
             "mode": settings.translate_mode,
             "source_lang": settings.translate_source_lang,
             "target_lang": settings.translate_target_lang,
@@ -188,28 +274,26 @@ pub(super) fn open_text(app: &AppHandle, captured: Captured) {
             "model_id": settings.translate_model_id,
         })
     });
-    let mut session = json!({ "kind": "text", "text": captured.text });
+    session["can_replace"] = json!(target.as_ref().is_some_and(|t| t.allows("replace")));
+    session["can_insert"] = json!(target.as_ref().is_some_and(|t| t.allows("insert")));
     if let (Some(session), Some(options)) = (session.as_object_mut(), options.as_object()) {
         session.extend(options.clone());
     }
-    open(app, session, captured.area, captured.pid);
-}
-
-/// 缺少「辅助功能」权限：在同一个窗口里说明，并给出系统设置入口。
-pub(super) fn open_permission(app: &AppHandle, area: Area, pid: Option<u32>) {
-    open(app, json!({ "kind": "permission", "permission": "accessibility" }), area, pid);
-}
-
-fn open(app: &AppHandle, mut session: Value, area: Area, origin: Option<u32>) {
-    let Some(window) = ensure(app) else { return };
+    let Some(window) = ensure(app) else { return false };
     let stay = {
         let state = state();
         state.visible && state.pinned
     };
     // 取屏幕信息要等主线程，主线程也会来拿这把锁：一律在锁外算好
     let saved = saved_size(app);
-    let placed = if stay { None } else { place(app, &area, saved) };
-    let previous = if stay { None } else { frontmost_app() };
+    let placed = if stay {
+        None
+    } else {
+        let Some(placed) = place(app, &area, saved) else { return false };
+        Some(placed)
+    };
+    // 建窗期间切换应用时，不把刚切到的窗口当作选区所属窗口。
+    let previous = frontmost_app().filter(|_| target.as_ref().is_none_or(|t| crate::desktop::focus_matches(t.focus)));
     {
         let mut state = state();
         state.sequence += 1;
@@ -218,9 +302,10 @@ fn open(app: &AppHandle, mut session: Value, area: Area, origin: Option<u32>) {
         if !stay {
             state.pinned = false;
             state.moved = false;
-            state.origin = origin;
-            state.previous = previous;
         }
+        state.origin = origin;
+        state.previous = previous;
+        state.target = target;
         if let Some((frame, unit)) = placed {
             state.frame = frame;
             state.size = (frame.width / unit, frame.height / unit);
@@ -239,6 +324,7 @@ fn open(app: &AppHandle, mut session: Value, area: Area, origin: Option<u32>) {
     }
     watch_foreground(app);
     track_pointer(app);
+    true
 }
 
 /// 面板该放的位置与那块屏幕的坐标单位：选区所在的屏幕上，按下、上、右、左找放得下的一侧。
@@ -286,6 +372,7 @@ pub(crate) fn close(app: &AppHandle, give_back: bool) {
         state.visible = false;
         state.pinned = false;
         state.session = None;
+        state.target = None;
         state.area = None;
         state.drag = None;
         state.origin = None;

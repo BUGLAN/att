@@ -13,3 +13,9 @@ pub fn foreground_app() -> Option<AppInfo> {
 pub fn running_apps() -> Vec<AppInfo> {
     Vec::new()
 }
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct EditTarget;
+pub fn edit_target(_: &str) -> Option<EditTarget> {
+    None
+}

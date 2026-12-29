@@ -139,6 +139,9 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::new(app)?;
     let (record_label, record_enabled) = recording_menu(&recording_phase(app));
     menu.append(&MenuItem::with_id(app, "record-toggle", record_label, record_enabled, None::<&str>)?)?;
+    if crate::translate::assistant::enabled(app) {
+        menu.append(&MenuItem::with_id(app, "open-assistant", "打开文字助手", true, None::<&str>)?)?;
+    }
     menu.append(&MenuItem::with_id(app, "open-main", "打开主窗口", true, None::<&str>)?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     let records = app
@@ -167,7 +170,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 /// 「优化预设」子菜单：列表顺序与设置页一致，当前生效的默认预设打勾；没有预设时不显示。
 fn preset_menu(app: &AppHandle) -> tauri::Result<Option<Submenu<tauri::Wry>>> {
     let Some(core) = app.try_state::<crate::AppState>().map(|state| state.core.clone()) else { return Ok(None) };
-    let presets = core.prompt_library().load_all();
+    let presets = core.enabled_presets();
     if presets.is_empty() {
         return Ok(None);
     }
@@ -247,6 +250,14 @@ fn on_menu(app: &AppHandle, id: &str) {
             }
         }
         "open-main" => crate::show_main_window(app),
+        "open-assistant" => {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if let Err(message) = crate::translate::assistant::open(&app, serde_json::json!({})) {
+                    crate::translate::icon::notice(&app, &message);
+                }
+            });
+        }
         "settings" => {
             crate::show_main_window(app);
             let _ = app.emit_to("main", "navigate:settings", ());

@@ -173,3 +173,19 @@ test('划词翻译：默认值、往返与脏数据', () => {
   assert.equal(Object.hasOwn(payload, 'translate_panel_width'), false, '尺寸只由拖动写入，不随表单提交')
   assert.equal(normalizeSettingsForm({ translate_target_lang: 'auto' }).translate_target_lang, 'zh-CN', '目标语言不能是自动')
 })
+
+test('助手快捷键缺省不启用，技能绑定随设置往返', () => {
+  const defaults = normalizeSettingsForm({})
+  assert.equal(defaults.assistant_open_enabled, false)
+  assert.equal(defaults.assistant_voice_enabled, false)
+  assert.deepEqual(defaults.assistant_skill_hotkeys, {})
+  const state = {
+    assistant_open_hotkey: { modifiers: ['ctrl'], key: 'j' },
+    assistant_open_enabled: true,
+    assistant_voice_hotkey: { modifiers: ['ctrl'], key: 'k' },
+    assistant_voice_enabled: true,
+    assistant_skill_hotkeys: { example: { modifiers: ['ctrl'], key: 'l' } }
+  }
+  const saved = buildSettingsPayload(normalizeSettingsForm(state))
+  for (const [key, value] of Object.entries(state)) assert.deepEqual(saved[key], value)
+})

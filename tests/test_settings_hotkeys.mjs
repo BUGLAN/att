@@ -6,6 +6,8 @@ import assert from 'node:assert/strict'
 
 import {
   HOTKEY_TARGETS,
+  hotkeyDisplayFor,
+  skillHotkeyField,
   captureHotkey,
   clearHotkey,
   findHotkeyConflict,
@@ -49,7 +51,7 @@ function form(overrides = {}) {
   }
 }
 
-test('快捷键清单：按住录音 / 点按录音 / 剪贴板悬浮框 / 优化选中文本 / 显示主窗口 / 语音改写 / 切换优化预设 / 翻译选中文本', () => {
+test('快捷键清单：按住录音 / 点按录音 / 剪贴板悬浮框 / 优化选中文本 / 显示主窗口 / 语音改写 / 切换优化预设 / 翻译选中文本 / 唤起助手 / 助手语音指令', () => {
   assert.deepEqual(
     HOTKEY_TARGETS.map((target) => target.field),
     [
@@ -60,7 +62,9 @@ test('快捷键清单：按住录音 / 点按录音 / 剪贴板悬浮框 / 优�
       'show_main_window_hotkey',
       'voice_rewrite_hotkey',
       'cycle_preset_hotkey',
-      'translate_hotkey'
+      'translate_hotkey',
+      'assistant_open_hotkey',
+      'assistant_voice_hotkey'
     ]
   )
 })
@@ -239,4 +243,36 @@ test('录入框标记：按属性认出是哪个快捷键的录入框', () => {
   assert.equal(hotkeyCaptureFieldOf(element({})), null)
   assert.equal(hotkeyCaptureFieldOf(null), null)
   assert.equal(hotkeyCaptureFieldOf({}), null, 'document.activeElement 可能是 body 之外的任意节点')
+})
+
+test('助手专属快捷键默认空，录入后启用，清空不影响旧快捷键', () => {
+  const state = form({ assistant_open_enabled: false, assistant_voice_enabled: false })
+  for (const field of ['assistant_open_hotkey', 'assistant_voice_hotkey']) {
+    assert.equal(hotkeyDisplayFor(state, field), '')
+    assert.match(captureHotkey(state, field, RECORD).error, /按住录音/)
+    Object.assign(state, captureHotkey(state, field, VOICE).patch)
+    assert.equal(hotkeyDisplayFor(state, field), VOICE.display)
+    assert.match(captureHotkey(state, 'hotkey', VOICE).error, /助手/)
+    Object.assign(state, clearHotkey(field, state))
+    assert.equal(hotkeyDisplayFor(state, field), '')
+    assert.deepEqual(state.hotkey, RECORD)
+  }
+})
+
+test('技能绑定使用稳定 ID，双向检查旧快捷键、助手和其他技能', () => {
+  const state = form({ assistant_open_enabled: true, assistant_open_hotkey: SHOW_WINDOW })
+  const first = skillHotkeyField('custom:1.a')
+  const second = skillHotkeyField('custom:2')
+  assert.match(captureHotkey(state, first, SHOW_WINDOW).error, /唤起助手/)
+  assert.match(captureHotkey(state, first, TRANSLATE).error, /翻译选中文本/)
+  Object.assign(state, captureHotkey(state, first, VOICE).patch)
+  assert.equal(hotkeyDisplayFor(state, first), VOICE.display)
+  const skills = [{ id: 'custom:1.a', name: '总结' }]
+  assert.match(captureHotkey(state, second, VOICE, skills).error, /技能「总结」/)
+  assert.match(captureHotkey(state, 'assistant_voice_hotkey', VOICE).error, /助手技能/)
+  assert.match(captureHotkey(state, 'hotkey', VOICE).error, /助手技能/)
+  Object.assign(state, captureHotkey(state, second, CYCLE).patch)
+  Object.assign(state, clearHotkey(first, state))
+  assert.deepEqual(state.assistant_skill_hotkeys, { 'custom:2': CYCLE })
+  assert.equal(findHotkeyConflict(state, 'hotkey', VOICE), null)
 })

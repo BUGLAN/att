@@ -53,6 +53,7 @@
           <p class="ui-mono"><template v-if="isTextRecord">来自优化选中文本</template><template v-else>时长 {{ duration }}<template v-if="record.processing_time"> · 处理 {{ Number(record.processing_time).toFixed(1) }}s</template><template v-if="asrSummary"> · {{ asrSummary }}</template></template></p>
           <p v-if="failureReason" class="record-row-error">{{ failureReason }}</p>
           <div class="record-row-actions">
+            <SendToAssistant v-if="hasText" source="record" :items="[record]" />
             <button class="ui-tbtn is-line" type="button" :disabled="!hasText" @click="$emit('copy')">
               <span class="ui-tbtn-glyph">{{ G.copy }}</span>复制
             </button>
@@ -114,6 +115,7 @@
         >
           {{ isPlaying ? G.pause : G.play }}
         </button>
+        <SendToAssistant v-if="hasText" compact source="record" :items="[record]" />
         <button class="ui-gbtn" type="button" title="复制" aria-label="复制" :disabled="!hasText" @click="$emit('copy')">{{ G.copy }}</button>
         <button
           class="ui-gbtn"
@@ -132,6 +134,7 @@
 </template>
 
 <script setup>
+import SendToAssistant from '@/components/assistant/SendToAssistant.vue'
 import { computed, ref, watch } from 'vue'
 import { useOptimizationStreamStore } from '@/stores/optimizationStream'
 import BaseSelect from '@/components/common/BaseSelect.vue'

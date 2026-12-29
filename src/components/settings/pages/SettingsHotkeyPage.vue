@@ -84,6 +84,49 @@
 
     <section class="settings-section">
       <div class="settings-group">
+        <h3 class="settings-group-title">AI 助手</h3>
+        <div v-for="row in assistantRows" :key="row.field" class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">{{ row.label }}</span>
+            <span v-if="row.desc" class="setting-desc">{{ row.desc }}</span>
+          </div>
+          <div class="hotkey-input-wrapper">
+            <BaseInput
+              :value="hotkeyDisplayFor(form, row.field)"
+              class="hotkey-input"
+              :class="{ listening: captureTarget === row.field }"
+              type="text"
+              readonly
+              :disabled="row.disabled"
+              :aria-label="row.label + '快捷键'"
+              placeholder="未设置 · 点击录入"
+              :data-hotkey-capture="row.field"
+              @click="startHotkeyCapture(row.field)"
+              @blur="stopHotkeyCapture()"
+            />
+            <BaseButton
+              v-if="hotkeyDisplayFor(form, row.field)"
+              variant="ghost"
+              icon
+              title="清空快捷键"
+              :aria-label="'清空' + row.label + '快捷键'"
+              @click="clearHotkey(row.field)"
+            >
+              <template #icon>
+                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M6 6l12 12M18 6L6 18" />
+                </svg>
+              </template>
+            </BaseButton>
+          </div>
+        </div>
+        <div v-if="!assistantEnabled" class="settings-note">启用 AI 助手后，以上快捷键才会生效。</div>
+        <div v-if="skillsError" class="settings-note warn" role="alert">{{ skillsError }}</div>
+      </div>
+    </section>
+
+    <section class="settings-section">
+      <div class="settings-group">
         <h3 class="settings-group-title">窗口</h3>
         <div class="setting-item">
           <div class="setting-info">
@@ -287,7 +330,9 @@
 </template>
 
 <script setup>
-import { inject, onMounted, ref } from 'vue'
+import { computed, inject, onMounted, ref } from 'vue'
+import { api } from '@/api/client'
+import { hotkeyDisplayFor, skillHotkeyField } from '../settingsHotkeys.mjs'
 import BaseButton from '@/components/common/BaseButton.vue'
 import BaseInput from '@/components/common/BaseInput.vue'
 import { useElectron } from '@/composables/useElectron'
@@ -309,6 +354,8 @@ const {
   cyclePresetHotkeyDisplay,
   isCapturingCyclePresetHotkey,
   hotkeyError,
+  hotkeySkills,
+  captureTarget,
   startHotkeyCapture,
   stopHotkeyCapture,
   resetHotkey,
@@ -317,6 +364,34 @@ const {
 } = inject(SETTINGS_CTX)
 const { getHotkeyStatus } = useElectron()
 const status = ref({ enabled: true, error: null })
+
+const assistantEnabled = ref(true)
+const skillsError = ref('')
+const assistantRows = computed(() => {
+  const rows = [
+    { field: 'assistant_open_hotkey', label: '唤起助手', desc: '选中文字后按下，或直接唤起助手。' },
+    { field: 'assistant_voice_hotkey', label: '助手语音指令', desc: '按住说出要求，松开执行。按 Esc 取消。' }
+  ]
+  for (const skill of hotkeySkills.value) {
+    rows.push({
+      field: skillHotkeyField(skill.id),
+      label: '技能 · ' + skill.name,
+      desc: skill.enabled ? '' : '技能已停用',
+      disabled: !skill.enabled
+    })
+  }
+  return rows
+})
+
+onMounted(async () => {
+  try {
+    const config = await api.getAssistantConfig()
+    hotkeySkills.value = config.skills
+    assistantEnabled.value = config.settings.enabled
+  } catch {
+    skillsError.value = '无法读取助手技能，重新进入快捷键页可重试。'
+  }
+})
 
 onMounted(async () => {
   try {

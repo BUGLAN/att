@@ -256,3 +256,93 @@ fn take_rects(array: *mut SAFEARRAY) -> Vec<Rect> {
     }
     rects
 }
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct EditTarget {
+    window: usize,
+    pid: u32,
+    element: Vec<i32>,
+    offset: usize,
+}
+
+/// 不能用鼠标下的文本或父容器推断焦点输入框可写，尤其是浏览器、终端内嵌编辑器。
+pub fn edit_target(expected: &str) -> Option<EditTarget> {
+    use windows::Win32::System::Variant::VT_BOOL;
+    use windows::Win32::UI::Accessibility::{
+        TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_IsReadOnlyAttributeId,
+    };
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_null() || TERMINAL_CLASSES.contains(&class_of(window).as_str()) {
+        return None;
+    }
+    let pid = pid_of(window);
+    let ui = automation().ok()?;
+    unsafe {
+        let element = ui.GetFocusedElement().ok()?;
+        if pid == 0
+            || element.CurrentProcessId().ok()? as u32 != pid
+            || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
+            || !element.CurrentIsEnabled().ok()?.as_bool()
+            || element.CurrentIsPassword().ok()?.as_bool()
+            || element.CurrentClassName().ok()?.to_string().contains("xterm")
+        {
+            return None;
+        }
+        let pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+        let ranges = pattern.GetSelection().ok()?;
+        if ranges.Length().ok()? != 1 {
+            return None;
+        }
+        let range = ranges.GetElement(0).ok()?;
+        let readonly = range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok()?;
+        if readonly.Anonymous.Anonymous.vt != VT_BOOL || bool::try_from(&readonly).ok()? {
+            return None;
+        }
+        let collapsed =
+            range.CompareEndpoints(TextPatternRangeEndpoint_Start, &range, TextPatternRangeEndpoint_End).ok()? == 0;
+        if !crate::selection_matches(expected, &range.GetText(-1).ok()?.to_string(), collapsed) {
+            return None;
+        }
+        // 同一控件内不同位置可能有相同文字。只移动 UIA 的范围对象来量偏移，
+        // 不移动系统光标，也不读取或保存选区外的正文。
+        let document = pattern.DocumentRange().ok()?;
+        const LIMIT: i32 = 1_000_000;
+        let moved = range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -LIMIT).ok()?;
+        if !(-LIMIT..=0).contains(&moved)
+            || range.CompareEndpoints(TextPatternRangeEndpoint_Start, &document, TextPatternRangeEndpoint_Start).ok()?
+                != 0
+        {
+            return None;
+        }
+        let element = take_runtime_id(element.GetRuntimeId().ok()?)?;
+        (GetForegroundWindow() == window).then_some(EditTarget {
+            window: window as usize,
+            pid,
+            element,
+            offset: moved.unsigned_abs() as usize,
+        })
+    }
+}
+
+fn take_runtime_id(array: *mut SAFEARRAY) -> Option<Vec<i32>> {
+    if array.is_null() {
+        return None;
+    }
+    unsafe {
+        let result = (|| {
+            let low = SafeArrayGetLBound(array, 1).ok()?;
+            let high = SafeArrayGetUBound(array, 1).ok()?;
+            let count = high.checked_sub(low)?.checked_add(1)?;
+            if !(1..=128).contains(&count) || (*array).cbElements as usize != std::mem::size_of::<i32>() {
+                return None;
+            }
+            let mut data = std::ptr::null_mut();
+            SafeArrayAccessData(array, &mut data).ok()?;
+            let ids = std::slice::from_raw_parts(data as *const i32, count as usize).to_vec();
+            let _ = SafeArrayUnaccessData(array);
+            Some(ids)
+        })();
+        let _ = SafeArrayDestroy(array);
+        result
+    }
+}

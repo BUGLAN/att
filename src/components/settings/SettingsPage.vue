@@ -100,6 +100,7 @@ import SettingsOutputPage from './pages/SettingsOutputPage.vue'
 import SettingsAsrPage from './pages/SettingsAsrPage.vue'
 import SettingsLlmPage from './pages/SettingsLlmPage.vue'
 import SettingsPresetsPage from './pages/SettingsPresetsPage.vue'
+import SettingsAssistantPage from './pages/SettingsAssistantPage.vue'
 import SettingsTranslatePage from './pages/SettingsTranslatePage.vue'
 import SettingsStartupWindowPage from './pages/SettingsStartupWindowPage.vue'
 import SettingsPermissionsPage from './pages/SettingsPermissionsPage.vue'
@@ -114,6 +115,7 @@ const SECTION_COMPONENTS = {
   asr: SettingsAsrPage,
   llm: SettingsLlmPage,
   presets: SettingsPresetsPage,
+  assistant: SettingsAssistantPage,
   translate: SettingsTranslatePage,
   'startup-window': SettingsStartupWindowPage,
   permissions: SettingsPermissionsPage,
@@ -129,6 +131,7 @@ const SECTION_ICONS = {
   asr: 'M3 12h2M7 8v8M11 5v14M15 9v6M19 7v10',
   llm: 'M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4',
   presets: 'M4 6h16M4 12h10M4 18h7',
+  assistant: 'M4 4h16v13H10l-5 4v-4H4zM8 9h8M8 13h5',
   translate: 'M4 6h9M8.5 4v2M11 6c-.8 3.6-3.2 6.4-6.5 8M6.5 9.5c1 1.9 2.8 3.5 5 4.5M12.5 20l4-9.5 4 9.5M14 16.8h5',
   'startup-window': 'M5 5h14v10H5zM8 19h8M12 15v4M8 9h8M12 7v4',
   permissions: 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z',
@@ -160,12 +163,19 @@ const settingsStore = useSettingsStore()
 const { settings } = useSettings()
 const credential = useAsrCredentialCheck()
 const { presets, defaultPresetId, loadPresets } = usePresets()
-const { syncDesktopSettings, syncInputSettings, platform, isDesktop, listAudioDevices } = useElectron()
+const { syncDesktopSettings, syncInputSettings, platform, isDesktop, listAudioDevices, setHotkeyCapture } = useElectron()
 
 const form = ref({})
 const audioInputDevices = ref([])
 // 正在录入哪个快捷键：HOTKEY_TARGETS 里的字段名（含 voice_rewrite_hotkey）或 null
 const captureTarget = ref(null)
+const hotkeySkills = ref([])
+let pendingModifiers = null
+watch(() => Boolean(captureTarget.value), (active) => {
+  void setHotkeyCapture(active).catch(() => {
+    hotkeyError.value = '无法切换全局快捷键录入状态'
+  })
+})
 const isCapturingHotkey = computed(() => captureTarget.value === 'hotkey')
 const isCapturingToggleHotkey = computed(() => captureTarget.value === 'record_toggle_hotkey')
 const isCapturingPanelHotkey = computed(() => captureTarget.value === 'clipboard_panel_hotkey')
@@ -391,7 +401,9 @@ function normalizeHotkeyField(field, hotkey) {
   if (field === 'clipboard_panel_hotkey') return normalizeHotkeyConfig(hotkey, getDefaultPanelHotkey())
   if (field === 'rewrite_hotkey') return normalizeHotkeyConfig(hotkey, getDefaultRewriteHotkey())
   if (field === 'translate_hotkey') return normalizeHotkeyConfig(hotkey, getDefaultTranslateHotkey())
-  if (field === 'voice_rewrite_hotkey' || field === 'cycle_preset_hotkey') return normalizeHotkeyConfig(hotkey, null)
+  if (['voice_rewrite_hotkey', 'cycle_preset_hotkey', 'assistant_open_hotkey', 'assistant_voice_hotkey'].includes(field)) {
+    return normalizeHotkeyConfig(hotkey, null)
+  }
   return normalizeHotkeyConfig(hotkey)
 }
 
@@ -496,22 +508,25 @@ function startHotkeyCapture(target = 'hotkey') {
   hotkeyError.value = ''
   // 录入只在焦点留在这个录入框时生效（见 hotkeyCaptureKeyAction）：个别 WebView 点只读输入框不给焦点，这里补一下。
   // 先聚焦再进入录入：聚焦会让别的录入框失焦，它的 blur 会把录入状态清掉
-  const input = document.querySelector(`[${HOTKEY_CAPTURE_ATTR}="${target}"]`)
+  const input = document.querySelector(`[${HOTKEY_CAPTURE_ATTR}="${CSS.escape(target)}"]`)
   if (input && document.activeElement !== input) {
     input.focus()
   }
+  pendingModifiers = null
   captureTarget.value = target
 }
 
 function stopHotkeyCapture() {
+  pendingModifiers = null
   captureTarget.value = null
 }
 
 function applyHotkeyCapture(target, next) {
   // 两个全局快捷键撞键时只会触发其中一个（后端同样会拒绝保存）；可清空的快捷键录入即启用
-  const result = captureHotkey(form.value, target, next)
+  const result = captureHotkey(form.value, target, next, hotkeySkills.value)
   if (result.error) {
     hotkeyError.value = result.error
+    appStore.showToast(result.error, { tone: 'error' })
     return
   }
   hotkeyError.value = ''
@@ -532,7 +547,7 @@ function resetHotkey(target = 'hotkey') {
 /** 清空可清空的快捷键（按住 / 点按录音、语音改写）：只关开关，组合保留 */
 function clearHotkey(target) {
   stopHotkeyCapture()
-  const patch = clearHotkeyPatch(target)
+  const patch = clearHotkeyPatch(target, form.value)
   if (patch) {
     hotkeyError.value = ''
     Object.assign(form.value, patch)
@@ -579,19 +594,28 @@ function handleHotkeyKeydown(event) {
   // 按字符录会存成后端不认的组合，被悄悄回落成默认快捷键
   const key = hotkeyKeyFromCode(event.code)
 
-  if (modifiers.length === 0) {
+  if (event.repeat) return
+  if (['Alt', 'Control', 'Meta', 'Shift'].includes(event.key)) {
+    // 等松开时再确认纯修饰键，给 Ctrl+Shift+字母之类的组合留出主键。
+    pendingModifiers = modifiers.length >= 2 ? modifiers : null
     return
   }
-
-  if (!key && modifiers.length < 2) {
+  pendingModifiers = null
+  if (!key || !modifiers.length) {
+    hotkeyError.value = '请使用修饰键加字母或数字，或同时按下至少两个修饰键'
     return
   }
+  applyHotkeyCapture(target, normalizeHotkeyConfig({ modifiers, key }))
+  stopHotkeyCapture()
+}
 
-  const next = normalizeHotkeyConfig({
-    modifiers,
-    key
-  })
-  applyHotkeyCapture(target, next)
+function handleHotkeyKeyup(event) {
+  if (!captureTarget.value || !pendingModifiers || !['Alt', 'Control', 'Meta', 'Shift'].includes(event.key)) return
+  if (hotkeyCaptureFieldOf(document.activeElement) === captureTarget.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    applyHotkeyCapture(captureTarget.value, normalizeHotkeyConfig({ modifiers: pendingModifiers }))
+  }
   stopHotkeyCapture()
 }
 
@@ -788,6 +812,8 @@ provide(SETTINGS_CTX, {
   translateHotkeyDisplay,
   isCapturingTranslateHotkey,
   hotkeyError,
+  captureTarget,
+  hotkeySkills,
   startHotkeyCapture,
   stopHotkeyCapture,
   resetHotkey,
@@ -819,6 +845,8 @@ onMounted(async () => {
 
   isInitialized.value = true
   window.addEventListener('keydown', handleHotkeyKeydown, true)
+  window.addEventListener('keyup', handleHotkeyKeyup, true)
+  window.addEventListener('blur', stopHotkeyCapture)
 
   // 启动时验证一次当前在线引擎的凭据（豆包只握手不推音频），首页的「已就绪」才可信
   const provider = settings.value.asr_provider
@@ -834,6 +862,9 @@ onUnmounted(() => {
   settingsSaveQueue.dispose()
   presetSaveQueue.dispose()
   window.removeEventListener('keydown', handleHotkeyKeydown, true)
+  window.removeEventListener('keyup', handleHotkeyKeyup, true)
+  window.removeEventListener('blur', stopHotkeyCapture)
+  if (captureTarget.value) void setHotkeyCapture(false)
 })
 </script>
 

@@ -175,8 +175,19 @@ export function useElectron() {
     onShow: (callback) => void addChannelListener('clipboard-panel:show', callback)
   }
 
+  // 材料入口只能提供内容，写回目标由 Rust 在用户主动读取选区时记录。
+  const assistant = {
+    open: (payload = {}) => isDesktop
+      ? invoke('assistant_open', { payload: toPlainObject(payload) })
+      : Promise.reject(new Error('请在桌面版中打开文字助手')),
+    readClipboard: () => isDesktop ? invoke('assistant_read_clipboard') : Promise.resolve('')
+  }
+
   // 翻译悬浮窗（translate-panel 窗口用）：位置、焦点、收起都在 Rust 侧，页面只管内容
   const translatePanel = {
+    output: (id, action, text) => isDesktop
+      ? invoke('assistant_output', { id, action, text })
+      : Promise.reject(new Error('请在桌面版中输出结果')),
     // 当前会话：{ id, kind, text, mode, source_lang, target_lang, explain_lang, model_id, pinned } 或 null
     getSession: () => (isDesktop ? invoke('get_translate_session') : Promise.resolve(null)),
     close: () => (isDesktop ? invoke('translate_panel_close') : Promise.resolve()),
@@ -196,10 +207,11 @@ export function useElectron() {
     onClose: (callback) => void addChannelListener('translate-panel:close', callback)
   }
 
-  // 划词图标（translate-icon 窗口用）：view = { kind: 'icon', side } | { kind: 'notice', text } | null
+  // 划词图标（translate-icon 窗口用）：view = { kind: 'icon', side, toolbar, skills } | { kind: 'notice', text } | null
   const translateIcon = {
     getView: () => (isDesktop ? invoke('get_translate_icon_view') : Promise.resolve(null)),
-    click: () => (isDesktop ? invoke('translate_icon_click') : Promise.resolve()),
+    onIndex: (callback) => void addChannelListener('translate-icon:index', callback),
+    click: (skill = 'translate') => (isDesktop ? invoke('translate_icon_click', { skill }) : Promise.resolve()),
     onView: (callback) => void addChannelListener('translate-icon:view', callback),
     onHover: (callback) => void addChannelListener('translate-icon:hover', callback)
   }
@@ -257,6 +269,25 @@ export function useElectron() {
   async function listAudioDevices() {
     if (!isDesktop) return []
     return invoke('list_audio_devices')
+  }
+
+  // 语音指令只在当前助手会话消费一次，监听注销不影响其他页面。
+  function onAssistantVoice(callback) {
+    if (!isDesktop) return () => {}
+    let disposed = false
+    let unlisten
+    void import('@tauri-apps/api/event').then(({ listen }) =>
+      listen('assistant:voice', ({ payload }) => {
+        if (!disposed) callback(payload)
+      })
+    ).then((off) => {
+      if (disposed) off()
+      else unlisten = off
+    })
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
   }
 
   // 全局快捷键状态：{ enabled, error }
@@ -384,12 +415,19 @@ export function useElectron() {
     tray,
     clipboard,
     clipboardPanel,
+    assistant,
     translatePanel,
     translateIcon,
     listRunningApps,
     openMainSettings,
     recording,
     listAudioDevices,
+    startAssistantVoice: () => isDesktop ? invoke('start_assistant_voice') : Promise.reject(new Error('语音指令需要桌面应用')),
+    stopAssistantVoice: () => isDesktop ? invoke('stop_assistant_voice') : Promise.resolve(),
+    cancelAssistantVoice: () => isDesktop ? invoke('cancel_assistant_voice') : Promise.resolve(),
+    getAssistantVoiceState: () => isDesktop ? invoke('get_assistant_voice_state') : Promise.resolve({ phase: 'idle', message: '' }),
+    onAssistantVoice,
+    setHotkeyCapture: (active) => isDesktop ? invoke('set_hotkey_capture', { active }) : Promise.resolve(),
     getHotkeyStatus,
     getPermissionStatus,
     openPermissionSettings,

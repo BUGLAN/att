@@ -19,7 +19,7 @@ export const SETTINGS_SECTIONS = Object.freeze([
     group: '通用',
     label: '快捷键',
     desc: '全局录音、优化、翻译与语音改写选中文本的快捷键，窗口在后台时同样生效。',
-    keywords: ['快捷键', '热键', '按住', '组合键', 'hotkey', '选中文本', '改写', '语音指令', '翻译']
+    keywords: ['快捷键', '热键', '按住', '组合键', 'hotkey', '选中文本', '改写', '语音指令', '翻译', '助手']
   },
   {
     id: 'clipboard',
@@ -50,17 +50,24 @@ export const SETTINGS_SECTIONS = Object.freeze([
     keywords: ['llm', '供应商', '模型', 'deepseek', 'openai', 'api key', '默认模型', '思考强度']
   },
   {
+    id: 'assistant',
+    group: 'AI',
+    label: '落墨助手',
+    desc: '助手模型、自动查询记录和剪贴板历史、工具调用次数。',
+    keywords: ['assistant', 'agent', '权限', '录音历史', '隐私', '自动查询']
+  },
+  {
     id: 'presets',
     group: 'AI',
-    label: '提示词预设',
-    desc: '优化时使用的提示词：内置预设只读，也可以新增、编辑自己的预设。',
-    keywords: ['提示词', '预设', 'prompt', '默认预设', '自定义', '新增预设', '编辑预设']
+    label: '技能管理',
+    desc: '管理助手技能与录音优化预设，编辑提示词并测试效果。',
+    keywords: ['提示词', '预设', 'prompt', '默认预设', '自定义', '新增预设', '编辑预设', '常用', '关键词', '专属模型']
   },
   {
     id: 'translate',
     group: 'AI',
-    label: '划词翻译',
-    desc: '选中文字后用快捷键或「譯」图标就地翻译：两种入口、模型、模式、语言与排除的应用。',
+    label: '划词助手',
+    desc: '选中文字后显示单图标或常用技能工具栏，设置划词翻译与排除的应用。',
     keywords: ['翻译', '划词', '取词', '译文', '解读', '词典', '目标语言', '源语言', '排除应用', '翻译模型', 'translate']
   },
   {

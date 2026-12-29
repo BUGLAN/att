@@ -9,6 +9,7 @@ use crate::Platform;
 use hotkey::binding_from_legacy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 
 pub use hotkey::{HotkeyAction, HotkeyBinding, HotkeySpec, TriggerMode};
@@ -213,6 +214,8 @@ pub struct UserSettings {
     /// 唤出后多少秒不点就自动消失，见 [`MOUSE_SHAKE_HOLD_SECONDS_RANGE`]
     pub mouse_shake_hold_seconds: f64,
     // ---- 提示词 ----
+    /// 只保存用户修改过的技能选项。名称和提示词仍由预设库管理。
+    pub skills: HashMap<String, crate::skills::SkillConfig>,
     pub default_preset_id: Option<String>,
     pub last_used_preset_id: Option<String>,
     /// 「优化选中文本」用的预设；None = 跟随 `default_preset_id`
@@ -220,6 +223,7 @@ pub struct UserSettings {
     // ---- 划词翻译（快捷键与开关存在 `hotkeys` 的 TranslateSelection 绑定里）----
     /// 选中文字后自动显示「譯」图标；旧数据缺字段 = 关闭
     pub translate_icon_enabled: bool,
+    pub assistant: crate::assistant::AssistantSettings,
     /// 翻译用的模型；None = 跟随 LLM 服务的默认模型
     pub translate_model_id: Option<String>,
     /// 默认模式：`learn` 学习解读 | `quick` 快速翻译
@@ -240,6 +244,9 @@ pub struct UserSettings {
     /// 宽容读：认不出的绑定（如更新版本新增的动作）只丢那一条，不能让整份设置回落默认值
     #[serde(default, deserialize_with = "deserialize_hotkeys_lenient")]
     pub hotkeys: Vec<HotkeyBinding>,
+    /// 每个技能独立配置一组按键，改名、排序不影响绑定。
+    #[serde(default)]
+    pub assistant_skill_hotkeys: std::collections::BTreeMap<String, hotkey::SkillHotkey>,
     /// 设置修订号（见 [`SETTINGS_REVISION`]）：不在 PUT 白名单里，只由加载升级维护
     #[serde(default, deserialize_with = "deserialize_i64_lenient")]
     pub settings_revision: i64,
@@ -310,10 +317,12 @@ impl UserSettings {
             mouse_shake_enabled: false,
             mouse_shake_rounds: 1.0,
             mouse_shake_hold_seconds: 3.0,
+            skills: HashMap::new(),
             default_preset_id: None,
             last_used_preset_id: None,
             rewrite_preset_id: None,
             translate_icon_enabled: false,
+            assistant: Default::default(),
             translate_model_id: None,
             translate_mode: "learn".into(),
             translate_source_lang: "auto".into(),
@@ -322,6 +331,7 @@ impl UserSettings {
             translate_excluded_apps: Vec::new(),
             translate_panel_width: TRANSLATE_PANEL_DEFAULT_SIZE.0,
             translate_panel_height: TRANSLATE_PANEL_DEFAULT_SIZE.1,
+            assistant_skill_hotkeys: Default::default(),
             hotkeys: vec![
                 HotkeyBinding::default_binding(platform),
                 HotkeyBinding::default_for(HotkeyAction::RecordToggle, platform),
@@ -331,6 +341,8 @@ impl UserSettings {
                 HotkeyBinding::default_for(HotkeyAction::VoiceRewriteSelection, platform),
                 HotkeyBinding::default_for(HotkeyAction::CyclePreset, platform),
                 HotkeyBinding::default_for(HotkeyAction::TranslateSelection, platform),
+                HotkeyBinding::default_for(HotkeyAction::AssistantOpen, platform),
+                HotkeyBinding::default_for(HotkeyAction::AssistantVoice, platform),
             ],
             settings_revision: SETTINGS_REVISION,
         }
@@ -348,6 +360,7 @@ impl UserSettings {
             upgrade_legacy_defaults(map);
             merge_defaults_into(map, platform);
             let mut settings = deserialize_per_key(object, platform);
+            settings.assistant.set_legacy_icon(settings.translate_icon_enabled);
             settings.ensure_default_bindings(platform);
             for binding in &mut settings.hotkeys {
                 if binding.enabled && !binding.is_valid() {
@@ -361,6 +374,16 @@ impl UserSettings {
                     binding.enabled = false;
                 }
             }
+            // 异常或重复的技能键不能抢已有动作，也不能阻止下次保存。
+            let mut taken: Vec<_> = settings.hotkeys.iter().filter(|b| b.enabled).cloned().collect();
+            settings.assistant_skill_hotkeys.retain(|id, combo| {
+                let binding = combo.binding();
+                if id.trim().is_empty() || !binding.is_valid() || taken.iter().any(|b| b.same_combo(&binding)) {
+                    return false;
+                }
+                taken.push(binding);
+                true
+            });
             settings
         })
     }
@@ -389,6 +412,8 @@ impl UserSettings {
             HotkeyAction::VoiceRewriteSelection,
             HotkeyAction::CyclePreset,
             HotkeyAction::TranslateSelection,
+            HotkeyAction::AssistantOpen,
+            HotkeyAction::AssistantVoice,
         ] {
             if self.binding_of(action).is_none() {
                 let mut binding = HotkeyBinding::default_for(action, platform);
@@ -517,6 +542,12 @@ impl UserSettings {
                 "max": att_qwen::QWEN3_ASR_MAX_AUDIO_SECONDS_RANGE.1,
             },
         });
+        view["assistant_skill_hotkeys"] = Value::Object(
+            self.assistant_skill_hotkeys
+                .iter()
+                .map(|(id, combo)| (id.clone(), combo.binding().to_legacy(platform)))
+                .collect(),
+        );
         for &(action, hotkey_key, enabled_key) in EXTRA_HOTKEY_FIELDS {
             let binding = self.binding_or_default(action, platform);
             view[hotkey_key] = binding.to_legacy(platform);
@@ -537,6 +568,8 @@ const EXTRA_HOTKEY_FIELDS: &[(HotkeyAction, &str, &str)] = &[
     (HotkeyAction::VoiceRewriteSelection, "voice_rewrite_hotkey", "voice_rewrite_enabled"),
     (HotkeyAction::CyclePreset, "cycle_preset_hotkey", "cycle_preset_enabled"),
     (HotkeyAction::TranslateSelection, "translate_hotkey", "translate_enabled"),
+    (HotkeyAction::AssistantOpen, "assistant_open_hotkey", "assistant_open_enabled"),
+    (HotkeyAction::AssistantVoice, "assistant_voice_hotkey", "assistant_voice_enabled"),
 ];
 
 /// 设置更新结果：值真正变化的运行时键、清理相关的键（供上层触发重载模型 / 清理）。
@@ -661,6 +694,24 @@ pub fn apply_settings_update(
             }
             // 已在循环前处理
             "hotkeys" => {}
+            "assistant_skill_hotkeys" => {
+                let entries = value.as_object().ok_or_else(|| type_error("对象"))?;
+                let mut bindings = std::collections::BTreeMap::new();
+                for (id, combo) in entries {
+                    if id.trim().is_empty() {
+                        return Err("助手技能 ID 不能为空".into());
+                    }
+                    if let Some(key) = combo.get("key").filter(|v| !v.is_null()) {
+                        if !key.as_str().is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric()) {
+                            return Err("助手技能快捷键的主键只能是字母或数字".into());
+                        }
+                    }
+                    let (modifiers, hid_key) = hotkey::combo_from_legacy(combo).ok_or("助手技能快捷键组合无效")?;
+                    bindings.insert(id.clone(), hotkey::SkillHotkey { modifiers, hid_key });
+                }
+                settings.assistant_skill_hotkeys = bindings;
+                outcome.restart_hotkey_backend = true;
+            }
             "clipboard_panel_enter_action" => {
                 let action = value.as_str().ok_or_else(|| type_error("字符串"))?;
                 if !matches!(action, "paste" | "copy") {
@@ -747,6 +798,7 @@ pub fn apply_settings_update(
             "audio_input_device" => {
                 settings.audio_input_device = value.as_str().map(str::to_string);
             }
+            "skills" => crate::skills::apply_patch(settings, value)?,
             "default_preset_id" | "last_used_preset_id" => {
                 let v = Some(value.as_str().ok_or_else(|| type_error("字符串"))?.to_string());
                 if key == "default_preset_id" {
@@ -887,7 +939,14 @@ pub fn apply_settings_update(
             "auto_copy_to_clipboard" => set_bool(&mut settings.auto_copy_to_clipboard, value, &type_error)?,
             "auto_download_updates" => set_bool(&mut settings.auto_download_updates, value, &type_error)?,
             "launch_at_login" => set_bool(&mut settings.launch_at_login, value, &type_error)?,
-            "translate_icon_enabled" => set_bool(&mut settings.translate_icon_enabled, value, &type_error)?,
+            "translate_icon_enabled" if !map.contains_key("assistant") => {
+                set_bool(&mut settings.translate_icon_enabled, value, &type_error)?;
+                settings.assistant.set_legacy_icon(settings.translate_icon_enabled);
+            }
+            "assistant" => {
+                settings.assistant = settings.assistant.patched(value)?;
+                settings.translate_icon_enabled = settings.assistant.icon_mode != "off";
+            }
 
             // 未知键：静默丢弃（契约如此）
             _ => {}
@@ -908,9 +967,13 @@ pub fn apply_settings_update(
     }
 
     // 两个全局快捷键撞键时只会触发其中一个：直接拒绝，让用户换一个
-    let enabled: Vec<&HotkeyBinding> = settings.hotkeys.iter().filter(|b| b.enabled).collect();
+    let skills: Vec<_> = settings.assistant_skill_hotkeys.values().map(|combo| combo.binding()).collect();
+    let enabled: Vec<_> = settings.hotkeys.iter().filter(|b| b.enabled).chain(&skills).collect();
     for (index, later) in enabled.iter().enumerate() {
-        if let Some(earlier) = enabled[..index].iter().find(|b| b.action != later.action && b.same_combo(later)) {
+        if let Some(earlier) = enabled[..index].iter().find(|b| {
+            (b.action != later.action || matches!(later.action, HotkeyAction::AssistantSkill(..)))
+                && b.same_combo(later)
+        }) {
             if later.action.is_record() && earlier.action.is_record() {
                 return Err("按住录音与点按录音的快捷键相同：同一个键只能用一种录音方式，请先清空其中一个".into());
             }
@@ -2161,6 +2224,44 @@ mod tests {
             "clipboard_panel_enabled": false
         });
         assert!(apply_settings_update(&mut settings, &disabled, Platform::Macos, &crypto).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 助手快捷键_默认为空_按技能保存_拒绝与旧动作和技能互撞() {
+        let dir = temp_dir("assistant-hotkeys");
+        let crypto = Crypto::load_or_create(&dir).unwrap();
+        let platform = Platform::Windows;
+        let mut settings = UserSettings::with_platform(platform);
+        for action in [HotkeyAction::AssistantOpen, HotkeyAction::AssistantVoice] {
+            assert!(!settings.binding_of(action).unwrap().enabled);
+        }
+        assert_eq!(HotkeyAction::AssistantVoice.trigger(), TriggerMode::Hold);
+        let body = json!({
+            "assistant_open_enabled": true, "assistant_open_hotkey": { "modifiers": ["ctrl", "alt"], "key": "b" },
+            "assistant_voice_enabled": true, "assistant_voice_hotkey": { "modifiers": ["ctrl", "alt"], "key": "q" },
+            "assistant_skill_hotkeys": { "foo": { "modifiers": ["alt"], "key": "z" }, "bar": { "modifiers": ["alt"], "key": "y" } }
+        });
+        apply_settings_update(&mut settings, &body, platform, &crypto).unwrap();
+        let path = dir.join("settings.json");
+        settings.save(&path).unwrap();
+        let reloaded = UserSettings::load(&path, platform);
+        let view = reloaded.public_view(platform);
+        assert_eq!(view["assistant_skill_hotkeys"]["foo"]["display"], "Alt+Z");
+        assert_eq!(view["assistant_voice_hotkey"]["display"], "Ctrl+Alt+Q");
+        let mut invalid = body.clone();
+        for combo in [
+            view["assistant_open_hotkey"].clone(),
+            view["assistant_voice_hotkey"].clone(),
+            view["assistant_skill_hotkeys"]["bar"].clone(),
+            view["hotkey"].clone(),
+            json!({"modifiers":["alt"], "key":"F12"}),
+        ] {
+            invalid["assistant_skill_hotkeys"]["foo"] = combo;
+            assert!(apply_settings_update(&mut settings.clone(), &invalid, platform, &crypto).is_err());
+        }
+        apply_settings_update(&mut settings, &json!({"assistant_skill_hotkeys":{}}), platform, &crypto).unwrap();
+        assert!(settings.assistant_skill_hotkeys.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

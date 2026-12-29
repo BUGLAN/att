@@ -1,11 +1,11 @@
-//! 划词图标（页面 translate-icon.html）：选区末尾旁边的一枚「譯」，点一下翻译这次选区。
+//! 划词图标（页面 translate-icon.html）：在选区末尾显示单个技能或工具栏。
 //! 同一个窗口也用来显示一闪而过的短提示（「请先选中文字」）。
 //!
 //! 窗口不接收焦点，图标以外的透明部分让点击穿透到下面的应用；悬停状态由这里按系统光标判断后告诉页面——
 //! 窗口不在前台时，页面不一定收得到鼠标移动。
 
 use super::screen::{screen_at, set_frame};
-use super::{panel, read_captured, Captured};
+use super::{assistant, read_captured, Captured};
 use att_selection::geometry::place_icon;
 use att_selection::Rect;
 use serde_json::{json, Value};
@@ -19,6 +19,8 @@ pub(crate) const LABEL: &str = "translate-icon";
 const WIDTH: f64 = 320.0;
 const HEIGHT: f64 = 64.0;
 const ICON_SIZE: f64 = 28.0;
+const ITEM_WIDTH: f64 = 58.0;
+const MAX_ITEMS: usize = 4;
 const ICON_MARGIN: f64 = 12.0;
 /// 图标右侧留给提示文字的宽度，放不下时提示改到左侧
 const TOOLTIP_WIDTH: f64 = 120.0;
@@ -37,12 +39,17 @@ const SCROLLED: f64 = 2.0;
 struct State {
     view: Option<Value>,
     selection: Option<Captured>,
+    probe: Option<(f64, f64)>,
     /// 图标本体的位置（全局坐标）
     rect: Rect,
 }
 
-static STATE: Mutex<State> =
-    Mutex::new(State { view: None, selection: None, rect: Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 } });
+static STATE: Mutex<State> = Mutex::new(State {
+    view: None,
+    selection: None,
+    probe: None,
+    rect: Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+});
 /// 每次显示 / 收起加一：旧的监视线程、提示计时据此退出
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -96,6 +103,39 @@ pub(crate) fn view() -> Value {
     state().view.clone().unwrap_or(Value::Null)
 }
 
+/// 设置只存技能 ID。禁用或删除的技能不再显示；关掉助手后保留原翻译图标。
+fn entries(app: &AppHandle) -> (bool, Vec<Value>) {
+    let fallback = || (false, vec![json!({"id":"translate","name":"翻译"})]);
+    let Some(state) = app.try_state::<crate::AppState>() else { return fallback() };
+    let settings = state.core.read_settings(|s| s.assistant.clone());
+    let toolbar = settings.icon_mode == "toolbar";
+    if !settings.enabled || (!toolbar && settings.icon_skill == "translate") {
+        return fallback();
+    }
+    let catalog = att_core::skills::catalog(&state.core);
+    let chosen = if toolbar { settings.toolbar } else { vec![settings.icon_skill] };
+    let mut skills = Vec::new();
+    for id in chosen {
+        if skills.iter().any(|s: &Value| s["id"] == id) {
+            continue;
+        }
+        if let Some(skill) =
+            catalog.iter().find(|s| s.enabled && s.id == id && s.inputs.iter().any(|source| source == "selection"))
+        {
+            skills.push(json!({"id":skill.id,"name":skill.name,"icon":skill.icon}));
+        } else if id == "translate" {
+            skills.push(json!({"id":"translate","name":"翻译"}));
+        }
+        if skills.len() == MAX_ITEMS {
+            break;
+        }
+    }
+    if !toolbar && skills.is_empty() {
+        skills.push(json!({"id":"","name":"文字助手"}));
+    }
+    (toolbar, skills)
+}
+
 /// 在选区末尾显示图标。`probe` 是读选区时的光标位置，复查时用同一个。
 pub(super) fn show(app: &AppHandle, selection: Captured, probe: Option<(f64, f64)>) {
     let Some(window) = ensure(app) else { return };
@@ -104,15 +144,23 @@ pub(super) fn show(app: &AppHandle, selection: Captured, probe: Option<(f64, f64
     let unit = screen.unit;
     let size = ICON_SIZE * unit;
     let (x, y) = place_icon(&selection.area, size, GAP * unit, &screen.work);
-    let flipped = x + size + TOOLTIP_WIDTH * unit > screen.work.right();
+    let (toolbar, skills) = entries(app);
+    let width = if toolbar { (skills.len() + 1) as f64 * ITEM_WIDTH * unit } else { size };
+    let x = x.min(screen.work.right() - width).max(screen.work.x);
+    let flipped = !toolbar && x + size + TOOLTIP_WIDTH * unit > screen.work.right();
     let inset = if flipped { WIDTH - ICON_MARGIN - ICON_SIZE } else { ICON_MARGIN };
     let frame = Rect::new(x - inset * unit, y - (HEIGHT - ICON_SIZE) / 2.0 * unit, WIDTH * unit, HEIGHT * unit);
     let watched = selection.clone();
     let sequence = {
         let mut state = state();
-        state.rect = Rect::new(x, y, size, size);
+        state.rect = Rect::new(x, y, width, size);
         state.selection = Some(selection);
-        publish(app, &mut state, json!({ "kind": "icon", "side": if flipped { "left" } else { "right" } }))
+        state.probe = probe;
+        publish(
+            app,
+            &mut state,
+            json!({ "kind": "icon", "toolbar":toolbar, "skills":skills, "side": if flipped { "left" } else { "right" } }),
+        )
     };
     set_frame(&window, &frame);
     let _ = window.show();
@@ -128,7 +176,7 @@ pub(super) fn show(app: &AppHandle, selection: Captured, probe: Option<(f64, f64
 }
 
 /// 光标附近的短提示，停留片刻自动消失，不接收点击。
-pub(super) fn notice(app: &AppHandle, text: &str) {
+pub(crate) fn notice(app: &AppHandle, text: &str) {
     let Some(window) = ensure(app) else { return };
     let Some(cursor) = att_selection::pointer::position() else { return };
     let Some(screen) = screen_at(app, cursor) else { return };
@@ -182,12 +230,22 @@ fn publish(app: &AppHandle, state: &mut State, view: Value) -> u64 {
     SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-/// 点了图标：收起它，翻译当时的选区。
-pub(crate) fn click(app: &AppHandle) {
-    let selection = state().selection.take();
+/// 点击图标或工具栏：复核原选区，进入翻译或助手。
+pub(crate) fn click(app: &AppHandle, skill: &str) {
+    let (selection, probe) = {
+        let mut state = state();
+        (state.selection.take(), state.probe.take())
+    };
     clear(app);
-    if let Some(selection) = selection {
-        panel::open_text(app, selection);
+    let Some(mut selection) = selection else { return };
+    if !crate::desktop::focus_matches(selection.focus)
+        || read_captured(probe).is_none_or(|(text, _)| text != selection.text)
+    {
+        return notice(app, "选区已改变，请重新选择");
+    }
+    selection.edit = att_selection::edit_target(&selection.text);
+    if let Err(message) = assistant::open_skill(app, selection, skill) {
+        notice(app, &message);
     }
 }
 
@@ -195,8 +253,26 @@ pub(crate) fn click(app: &AppHandle) {
 fn track_hover(app: &AppHandle, sequence: u64) {
     let Some(window) = app.get_webview_window(LABEL) else { return };
     let mut hovered = None;
+    let mut index = None;
     while SEQUENCE.load(Ordering::SeqCst) == sequence {
-        let inside = att_selection::pointer::position().is_some_and(covers);
+        let position = att_selection::pointer::position();
+        let item = position.and_then(|(x, y)| {
+            let state = state();
+            if !state.rect.contains(x, y) {
+                return None;
+            }
+            let view = state.view.as_ref()?;
+            if !view["toolbar"].as_bool().unwrap_or(false) {
+                return Some(0);
+            }
+            let count = view.get("skills")?.as_array()?.len() + 1;
+            Some((((x - state.rect.x) / state.rect.width * count as f64) as i32).min(count as i32 - 1))
+        });
+        let inside = item.is_some();
+        if index != item {
+            let _ = app.emit_to(LABEL, "translate-icon:index", item.unwrap_or(-1));
+            index = item;
+        }
         if hovered != Some(inside) {
             let _ = window.set_ignore_cursor_events(!inside);
             let _ = app.emit_to(LABEL, "translate-icon:hover", inside);
@@ -216,7 +292,8 @@ fn recheck(app: &AppHandle, sequence: u64, selection: &Captured, probe: Option<(
         if SEQUENCE.load(Ordering::SeqCst) != sequence {
             return;
         }
-        let same_app = att_selection::foreground_app().map(|app| app.pid) == selection.pid;
+        let same_app = att_selection::foreground_app().map(|app| app.pid) == selection.pid
+            && crate::desktop::focus_matches(selection.focus);
         let enabled = app
             .try_state::<crate::AppState>()
             .is_some_and(|state| state.core.read_settings(|settings| settings.translate_icon_enabled));

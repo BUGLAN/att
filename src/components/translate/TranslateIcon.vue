@@ -1,16 +1,27 @@
 <template>
   <!-- 划词图标与短提示共用这个窗口：view 由桌面端推送，悬停也由桌面端按系统光标判断 -->
   <div v-if="view?.kind === 'icon'" class="chip-row" :class="`is-${view.side}`">
+    <div v-if="view.toolbar" class="chip-toolbar" role="toolbar" aria-label="处理选中文字">
+      <button
+        v-for="(skill, i) in toolbar"
+        :key="skill.id"
+        type="button"
+        :class="{ 'is-hover': index === i }"
+        :aria-label="skill.name"
+        @click="translateIcon.click(skill.id)"
+      >{{ skill.name }}</button>
+    </div>
     <button
+      v-else
       type="button"
       class="chip-icon"
       :class="{ 'is-hover': hovered }"
-      aria-label="翻译选中文本"
-      @click="translateIcon.click()"
+      :aria-label="label"
+      @click="translateIcon.click(single.id)"
     >
-      <span class="chip-glyph">譯</span>
+      <span class="chip-glyph">{{ glyph }}</span>
     </button>
-    <span class="chip-tip" :class="{ 'is-shown': hovered }" aria-hidden="true">翻译选中文本</span>
+    <span v-if="!view.toolbar" class="chip-tip" :class="{ 'is-shown': hovered }" aria-hidden="true">{{ label }}</span>
   </div>
   <div v-else-if="view?.kind === 'notice'" class="chip-notice" role="status">
     <span>{{ view.text }}</span>
@@ -18,20 +29,31 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useElectron } from '@/composables/useElectron'
 
 const { translateIcon } = useElectron()
 const view = ref(null)
 const hovered = ref(false)
+const index = ref(-1)
+const toolbar = computed(() => [...(view.value.skills || []), { id: '', name: '更多' }])
+const single = computed(() => view.value.skills?.[0] || { id: 'translate', name: '翻译' })
+const label = computed(() => single.value.id === 'translate' ? '翻译选中文本' : single.value.name)
+const glyph = computed(() => {
+  if (!single.value.id) return '墨'
+  if (single.value.icon) return single.value.icon
+  return single.value.id === 'translate' ? '譯' : Array.from(single.value.name)[0] || '墨'
+})
 
 onMounted(async () => {
   let pushed = false
+  translateIcon.onIndex((i) => { index.value = i })
   translateIcon.onHover((inside) => {
     hovered.value = Boolean(inside)
   })
   translateIcon.onView((next) => {
     pushed = true
+    index.value = -1
     hovered.value = false
     view.value = next
   })
@@ -53,6 +75,7 @@ onMounted(async () => {
 .chip-row.is-left { flex-direction: row-reverse; }
 
 .chip-icon,
+.chip-toolbar,
 .chip-tip,
 .chip-notice span {
   border: 1px solid var(--chip-line);
@@ -74,6 +97,32 @@ onMounted(async () => {
   transition: background-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
 }
 
+/* 命中区与桌面端一致，每项 58×28，边框不占宽度。 */
+.chip-toolbar {
+  display: flex;
+  flex: none;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--r-sm);
+}
+
+.chip-toolbar button {
+  width: 58px;
+  height: 28px;
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: var(--chip-text);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.chip-toolbar button + button { box-shadow: inset 1px 0 var(--chip-line); }
+.chip-toolbar button:last-child { color: var(--chip-ink); }
+.chip-toolbar button.is-hover,
 .chip-icon.is-hover {
   background: var(--chip-hover-bg);
   color: var(--chip-hover-ink);
@@ -88,6 +137,8 @@ onMounted(async () => {
 }
 
 .chip-tip {
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 4px 8px;
   border-radius: var(--r-sm);
   color: var(--chip-text);

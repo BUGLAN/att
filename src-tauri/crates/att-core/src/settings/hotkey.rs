@@ -33,16 +33,23 @@ pub enum HotkeyAction {
     CyclePreset,
     /// 翻译选中文本：读取前台应用的选区，在旁边的悬浮窗里翻译（点按触发，再按一次收起）
     TranslateSelection,
+    /// 点按唤起助手、按住说出指令，默认都留空。
+    AssistantOpen,
+    AssistantVoice,
+    /// 运行时按组合键区分匹配器。技能 ID 单独持久化，不依赖目录顺序。
+    #[serde(skip)]
+    AssistantSkill(ModSet, Option<u16>),
     /// 翻译悬浮窗显示期间的内部收起键（Esc）。与 [`HotkeyAction::CancelRecording`] 一样不是设置项。
     DismissTranslation,
 }
 
 impl HotkeyAction {
-    /// 动作对应的触发方式：按住录音、语音改写选中文本是按住，其余（点按录音、剪贴板悬浮框、
-    /// 优化选中文本）都是点按。
+    /// 录音按住键、语音改写和助手语音指令松开时结束，其余动作点按触发。
     pub fn trigger(self) -> TriggerMode {
         match self {
-            HotkeyAction::Record | HotkeyAction::VoiceRewriteSelection => TriggerMode::Hold,
+            HotkeyAction::Record | HotkeyAction::VoiceRewriteSelection | HotkeyAction::AssistantVoice => {
+                TriggerMode::Hold
+            }
             _ => TriggerMode::Toggle,
         }
     }
@@ -69,6 +76,9 @@ impl HotkeyAction {
             HotkeyAction::VoiceRewriteSelection => "语音改写选中文本",
             HotkeyAction::CyclePreset => "切换优化预设",
             HotkeyAction::TranslateSelection => "翻译选中文本",
+            HotkeyAction::AssistantOpen => "唤起助手",
+            HotkeyAction::AssistantVoice => "助手语音指令",
+            HotkeyAction::AssistantSkill(..) => "助手技能",
             HotkeyAction::DismissTranslation => "收起翻译悬浮窗",
         }
     }
@@ -85,7 +95,7 @@ pub enum TriggerMode {
 }
 
 /// 修饰键集合（旧版的 win/cmd 统一归一到 meta；mac 上显示为 ⌘）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ModSet {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ctrl: bool,
@@ -131,6 +141,25 @@ impl ModSet {
             }
         }
         set
+    }
+}
+
+/// 技能只需存储组合键，动作由运行时构造，清空时直接移除条目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillHotkey {
+    pub modifiers: ModSet,
+    pub hid_key: Option<u16>,
+}
+
+impl SkillHotkey {
+    pub fn binding(self) -> HotkeyBinding {
+        HotkeyBinding {
+            action: HotkeyAction::AssistantSkill(self.modifiers, self.hid_key),
+            trigger: TriggerMode::Toggle,
+            modifiers: self.modifiers,
+            hid_key: self.hid_key,
+            enabled: true,
+        }
     }
 }
 
@@ -209,11 +238,11 @@ impl HotkeyBinding {
                 Self { action, trigger: TriggerMode::Toggle, enabled: false, ..Self::default_binding(platform) }
             }
             // 语音改写需要用户先选定一个顺手的键：默认留空，录入后才启用
-            HotkeyAction::VoiceRewriteSelection => {
+            HotkeyAction::VoiceRewriteSelection | HotkeyAction::AssistantVoice => {
                 Self { action, trigger: TriggerMode::Hold, modifiers: ModSet::default(), hid_key: None, enabled: false }
             }
             // 切换优化预设同样默认留空：录入后才启用
-            HotkeyAction::CyclePreset => Self {
+            HotkeyAction::CyclePreset | HotkeyAction::AssistantOpen => Self {
                 action,
                 trigger: TriggerMode::Toggle,
                 modifiers: ModSet::default(),

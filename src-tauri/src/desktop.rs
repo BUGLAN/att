@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 /// 给目标窗口留出处理剪贴板变更的时间。
 const PASTE_DELAY: Duration = Duration::from_millis(120);
-/// 模拟复制前最多等这么久让用户松开快捷键的修饰键：Windows 上仍按着的 Alt 会和模拟的 Ctrl+C 组成 Ctrl+Alt+C。
-const MODIFIER_RELEASE_TIMEOUT: Duration = Duration::from_millis(1200);
+/// 读选区、写入和粘贴共用一把锁，避免另一个助手任务在模拟按键前换掉剪贴板。
+static CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 模拟复制后等前台应用写剪贴板的上限；到点剪贴板没换代 = 没有选中内容（或该应用不支持复制）。
 const COPY_TIMEOUT: Duration = Duration::from_millis(600);
 const COPY_POLL: Duration = Duration::from_millis(20);
@@ -17,6 +17,18 @@ const COPY_POLL: Duration = Duration::from_millis(20);
 /// 正在读写时 `set_text` 会失败；arboard 自己用 NULL owner 打开剪贴板，偶发 1418
 /// 「线程没有打开的剪贴板」——失败发生在 `EmptyClipboard` 之后，等于把剪贴板清空了，重试能把内容放回去。
 pub(crate) fn write_clipboard(text: &str) -> Result<(), String> {
+    write_clipboard_checked(text, || true)
+}
+
+pub(crate) fn write_clipboard_checked(text: &str, current: impl FnOnce() -> bool) -> Result<(), String> {
+    let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    if !current() {
+        return Err("助手会话已失效，未复制".into());
+    }
+    write_text(text)
+}
+
+fn write_text(text: &str) -> Result<(), String> {
     /// 与 `clipboard_image` 一致：覆盖别的程序短暂占用的窗口
     const ATTEMPTS: usize = 5;
     const INTERVAL: Duration = Duration::from_millis(40);
@@ -39,6 +51,12 @@ pub(crate) fn write_clipboard(text: &str) -> Result<(), String> {
     Err(last)
 }
 
+/// 由用户明确要求添加当前剪贴板材料时调用，避免读到保管期间的临时选区。
+pub(crate) fn current_clipboard_text() -> String {
+    let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    read_clipboard_text().unwrap_or_default()
+}
+
 /// 读剪贴板文本（重试理由同 [`write_clipboard`]）；不是文本或读不到时返回 None。
 fn read_clipboard_text() -> Option<String> {
     for attempt in 0..5 {
@@ -55,70 +73,21 @@ fn read_clipboard_text() -> Option<String> {
     None
 }
 
-/// 取前台应用的选中文本（阻塞约 0.1~2s，调用方放到阻塞线程）。
-///
-/// 等快捷键的修饰键松开 → 模拟 Cmd/Ctrl+C → 等剪贴板换代 → 读文本。不比较剪贴板内容而比较换代计数：
-/// 选中的正好是剪贴板里已有的文字时，内容比较会误判成「没复制」。
-/// 返回 `Ok(None)`：没有选中文本（剪贴板没换代，或换代后不是文字）。剪贴板里会留下这段选中文字，
-/// 和用户自己按复制一样；它不进剪贴板历史（标记为内部写入）。
-pub(crate) fn copy_selection() -> Result<Option<String>, String> {
-    copy_selection_inner(false)
-}
-
-/// 取前台选区，但允许快捷键的修饰键仍被按住（「按住说改写要求」用）。
-///
-/// macOS 的模拟 ⌘C 只带 Command flag，可直接发；Windows 的 SendInput 会被用户仍按着的
-/// Alt / Shift / Win 污染，因此平台层会短暂送修饰键抬起、复制后再恢复按下。所有模拟事件都带
-/// [`att_hotkey::SYNTHETIC_EVENT_TAG`]；抬起到恢复期间还会暂停键态校正，并跳过用户在这段时间
-/// 真实松开的修饰键，避免打断本应用的热键状态机或留下粘滞按键。
-pub(crate) fn copy_selection_while_shortcut_held() -> Result<Option<String>, String> {
-    copy_selection_inner(true)
-}
-
-fn copy_selection_inner(while_shortcut_held: bool) -> Result<Option<String>, String> {
-    platform::ensure_typing_ready().map_err(|e| e.replace("自动输入", "读取选中文本"))?;
-    if !while_shortcut_held {
-        let released_by = Instant::now() + MODIFIER_RELEASE_TIMEOUT;
-        while att_hotkey::listener::physical_modifiers().is_some_and(|mods| !mods.is_empty())
-            && Instant::now() < released_by
-        {
-            std::thread::sleep(COPY_POLL);
-        }
-    }
-    let before = platform::clipboard_change_count().ok_or("当前平台暂不支持读取选中文本")?;
-    if while_shortcut_held {
-        platform::copy_while_shortcut_held()?;
-    } else {
-        platform::copy()?;
-    }
-    let deadline = Instant::now() + COPY_TIMEOUT;
-    while platform::clipboard_change_count() == Some(before) {
-        if Instant::now() >= deadline {
-            return Ok(None);
-        }
-        std::thread::sleep(COPY_POLL);
-    }
-    // 有的应用分两步写（先清空再放内容）：稍等再读，免得读到清空后的那一瞬
-    std::thread::sleep(COPY_POLL);
-    let text = read_clipboard_text().filter(|text| !text.trim().is_empty());
-    if let Some(text) = &text {
-        crate::clipboard::mark_internal_write(text);
-    }
-    Ok(text)
-}
-
-/// 翻译用的取选区：模拟复制，读完把用户剪贴板原样放回（阻塞约 0.1~1s，允许快捷键仍被按住）。
-///
-/// 与 [`copy_selection`] 的区别是不留痕迹：先完整保管原内容，保管不全就报错、不去复制；读完只在剪贴板
+/// 主动取选区：模拟复制，读完把用户剪贴板原样放回（允许快捷键仍被按住）。
+/// 先完整保管原内容，保管不全就报错、不去复制；读完只在剪贴板
 /// 仍是这次复制的内容时才放回，期间用户自己复制了别的东西就不动它。整个过程剪贴板监控暂停，不进历史。
 /// 返回 `Ok(None)`：没有选中文字。
-pub(crate) fn copy_selection_preserving(owner: isize) -> Result<Option<String>, String> {
+pub(crate) fn copy_selection_preserving(owner: isize, target: FocusTarget) -> Result<Option<String>, String> {
     use att_selection::snapshot::{is_whole_line_copy, Snapshot};
+    let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
     platform::ensure_typing_ready().map_err(|e| e.replace("自动输入", "读取选中文本"))?;
     let _paused = crate::clipboard::pause_capture();
     let snapshot =
         Snapshot::capture().map_err(|reason| format!("无法保留剪贴板里原有的内容，已放弃读取选区：{reason}"))?;
     let before = platform::clipboard_change_count().ok_or("当前平台暂不支持读取选中文本")?;
+    if !focus_matches(Some(target)) {
+        return Err("读取时目标窗口已切换".into());
+    }
     platform::copy_while_shortcut_held()?;
     let deadline = Instant::now() + COPY_TIMEOUT;
     // 有的应用分两步写（先清空再放内容）：内容还空着就继续等。读到文字马上结束，把占用剪贴板的时间压到最短——
@@ -150,14 +119,51 @@ pub(crate) fn clipboard_change_count() -> Option<i64> {
     platform::clipboard_change_count()
 }
 
+/// 完整生成后只发一次粘贴。延迟期间用户切到别处、改变选区或复制了别的内容就不粘贴。
+pub(crate) fn paste_checked(text: &str, owner: isize, validate: impl Fn() -> bool) -> Result<(), String> {
+    const CHANGED: &str = "原窗口、选区或输入位置已变，未写入。请复制结果";
+    let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    platform::ensure_typing_ready()?;
+    if text.trim().is_empty() || text.contains('\0') || !validate() {
+        return Err(CHANGED.into());
+    }
+    let _paused = crate::clipboard::pause_capture();
+    let before = clipboard_change_count().ok_or(CHANGED)?;
+    let snapshot = att_selection::snapshot::Snapshot::capture().map_err(|_| "无法保管剪贴板，未写入")?;
+    if clipboard_change_count() != Some(before) {
+        return Err("剪贴板内容有变化，未写入".into());
+    }
+    write_text(text)?;
+    let copied = clipboard_change_count().ok_or(CHANGED)?;
+    std::thread::sleep(PASTE_DELAY);
+    // 快捷键组合尚未松开时不能发送 Ctrl+V，以免触发其他组合键。
+    let result = if validate()
+        && clipboard_change_count() == Some(copied)
+        && att_hotkey::listener::physical_modifiers().is_none_or(|mods| mods.is_empty())
+    {
+        platform::paste()
+    } else {
+        Err(CHANGED.into())
+    };
+    if result.is_ok() {
+        // 应用处理粘贴是异步的，防止下一次写入抢先。
+        std::thread::sleep(PASTE_DELAY);
+        return Ok(());
+    }
+    if snapshot.restore(copied, owner).map_err(|_| "未写入，剪贴板恢复失败")? {
+        crate::clipboard::skip_restored(before);
+    }
+    result
+}
+
 /// 模拟系统粘贴快捷键（阻塞约 200ms，调用方放到阻塞线程）。
 pub(crate) fn paste_active() -> Result<(), String> {
-    std::thread::sleep(PASTE_DELAY);
-    platform::paste()
+    paste_active_to(None)
 }
 
 /// 同 [`paste_active`]，但粘贴前确认目标窗口仍是前台。`None` 表示不限制。
 pub(crate) fn paste_active_to(target: Option<FocusTarget>) -> Result<(), String> {
+    let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
     std::thread::sleep(PASTE_DELAY);
     if !focus_matches(target) {
         return Err("目标窗口已切换".into());
@@ -411,11 +417,6 @@ mod platform {
     pub fn paste() -> Result<(), String> {
         const VK_V: u16 = 0x56;
         control_shortcut(VK_V).map_err(|_| "模拟粘贴失败（SendInput 被拦截）".into())
-    }
-
-    pub fn copy() -> Result<(), String> {
-        const VK_C: u16 = 0x43;
-        control_shortcut(VK_C).map_err(|_| "模拟复制失败（SendInput 被拦截）".into())
     }
 
     pub fn copy_while_shortcut_held() -> Result<(), String> {

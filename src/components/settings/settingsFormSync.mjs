@@ -271,6 +271,11 @@ export function normalizeSettingsForm(value = {}, { previous = {}, normalizeHotk
     // 切换优化预设同样默认没有组合键
     cycle_preset_enabled: value.cycle_preset_enabled ?? false,
     cycle_preset_hotkey: normalizeHotkey('cycle_preset_hotkey', value.cycle_preset_hotkey),
+    assistant_open_enabled: value.assistant_open_enabled === true,
+    assistant_open_hotkey: normalizeHotkey('assistant_open_hotkey', value.assistant_open_hotkey),
+    assistant_voice_enabled: value.assistant_voice_enabled === true,
+    assistant_voice_hotkey: normalizeHotkey('assistant_voice_hotkey', value.assistant_voice_hotkey),
+    assistant_skill_hotkeys: { ...value.assistant_skill_hotkeys },
     // 空串 = 跟随默认优化预设
     rewrite_preset_id: value.rewrite_preset_id || '',
     // 划词翻译：快捷键默认开启，自动图标默认关闭；模型空串 = 跟随默认模型
@@ -360,6 +365,11 @@ export function buildSettingsPayload(form = {}, { saved = {}, normalizeHotkey = 
     voice_rewrite_hotkey: normalizeHotkey('voice_rewrite_hotkey', form.voice_rewrite_hotkey),
     cycle_preset_enabled: Boolean(form.cycle_preset_enabled),
     cycle_preset_hotkey: normalizeHotkey('cycle_preset_hotkey', form.cycle_preset_hotkey),
+    assistant_open_enabled: form.assistant_open_enabled === true,
+    assistant_open_hotkey: normalizeHotkey('assistant_open_hotkey', form.assistant_open_hotkey),
+    assistant_voice_enabled: form.assistant_voice_enabled === true,
+    assistant_voice_hotkey: normalizeHotkey('assistant_voice_hotkey', form.assistant_voice_hotkey),
+    assistant_skill_hotkeys: { ...form.assistant_skill_hotkeys },
     rewrite_preset_id: form.rewrite_preset_id || '',
     translate_enabled: Boolean(form.translate_enabled),
     translate_hotkey: normalizeHotkey('translate_hotkey', form.translate_hotkey),

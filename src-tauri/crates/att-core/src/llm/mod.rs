@@ -9,4 +9,6 @@ pub mod registry;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
+pub(crate) mod text;
 pub mod timeouts;
+pub mod tools;

@@ -280,15 +280,17 @@ async fn run(
     check_input_len(text, "原文", "请分段优化")?;
     let settings = core.settings();
     // 查找链：本次指定 → 设置里的默认预设 → 内置默认；指定的预设被删了也落到用户自己选的默认，而不是直接跳内置
-    let template = core
-        .prompt_library()
-        .resolve_template(&[preset_id, settings.default_preset_id.as_deref()])
-        .unwrap_or_else(|| prompt::DEFAULT_PROMPT.to_string());
-    let preset_id = preset_id.or(settings.default_preset_id.as_deref());
-    let messages = prompt::build_messages(text, &template, &settings.asr_hotwords);
+    let presets = core.enabled_presets();
+    let default = crate::prompts::effective_default_id(&presets, settings.default_preset_id.as_deref());
+    let preset =
+        [preset_id, default.as_deref()].into_iter().flatten().find_map(|id| presets.iter().find(|p| p.id == id));
+    let template = preset.map_or(prompt::DEFAULT_PROMPT, |p| p.template.as_str());
+    let preset_id = preset.map(|p| p.id.as_str());
+    let model_id = preset_id.and_then(|id| settings.skills.get(id)).and_then(|s| s.model_id.as_deref());
+    let messages = prompt::build_messages(text, template, &settings.asr_hotwords);
     let prompt = format!("预设：{preset_id:?}");
     let glossary = settings.asr_hotwords.len();
-    run_chat(core, messages, text.chars().count(), &prompt, glossary, on_event).await
+    run_chat(core, messages, text.chars().count(), &prompt, glossary, model_id, on_event).await
 }
 
 /// 用固定的语音改写模板组装消息；不读取用户预设，避免临时要求被某个「整理口述」预设干扰。
@@ -305,7 +307,7 @@ async fn run_voice_rewrite(
     check_input_len(instruction, "改写要求", "请说得简短一些")?;
     let messages = prompt::build_voice_rewrite_messages(instruction, selection);
     let input_chars = instruction.chars().count() + selection.chars().count();
-    run_chat(core, messages, input_chars, "语音改写选中文本", 0, on_event).await
+    run_chat(core, messages, input_chars, "语音改写选中文本", 0, None, on_event).await
 }
 
 /// 输入超过单次上限时直接报错（不截断、不调用上游）：截断后的结果会被当成完整稿落盘、替换选区。
@@ -337,10 +339,11 @@ async fn run_chat(
     input_chars: usize,
     prompt_label: &str,
     glossary: usize,
+    model_id: Option<&str>,
     on_event: &mut impl FnMut(OptimizeEvent),
 ) -> Result<OptimizeSuccess, LlmError> {
     let started = Instant::now();
-    let target = core.llm.resolve_runtime(None)?;
+    let target = core.llm.resolve_runtime(model_id)?;
     let spec = registry::get(&target.profile.provider).ok_or_else(|| {
         LlmError::plain(CODE_UNSUPPORTED_PROVIDER, format!("未知服务商：{}", target.profile.provider))
     })?;
@@ -509,6 +512,34 @@ mod tests {
         assert!(request.contains("<transcript>"), "正文进信封");
         assert!(request.contains(r#""model":"m""#));
         assert!(!core.optimizer.is_active("rec-1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn 旧预设使用指定的专属模型() {
+        let (base, mut requests) = stub_routes(vec![StubRoute::sse(
+            "POST /v1/chat/completions",
+            &[r#"{"choices":[{"delta":{"content":"明天开会。"},"finish_reason":"stop"}]}"#],
+        )])
+        .await;
+        let (core, root) = setup(&base, "skill-model");
+        let (created, _) = core
+            .llm
+            .create_models(vec![ModelItemCreate {
+                profile_id: core.llm.resolve_runtime(None).unwrap().profile.id,
+                model: "special".into(),
+                display_name: String::new(),
+                params: None,
+                set_default: false,
+            }])
+            .unwrap();
+        core.apply_settings_update(&serde_json::json!({
+            "skills":{"preset-程序员模式":{"model_id":created[0].id}}
+        }))
+        .unwrap();
+        let outcome = optimize_record(&core, "rec-1", "嗯那个明天开会", |_| {}).await;
+        assert!(matches!(outcome, OptimizeOutcome::Completed(_)));
+        assert!(requests.recv().await.unwrap().contains(r#""model":"special""#));
         let _ = std::fs::remove_dir_all(&root);
     }
 

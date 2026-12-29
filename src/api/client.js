@@ -570,6 +570,14 @@ export const api = {
   deleteLLMModel: (id) => request('DELETE', `/llm/models/${id}`),
   verifyLLMModel: (id) => request('POST', `/llm/models/${id}/verify`, { timeout: SLOW_TIMEOUT_MS }),
   activateLLMModel: (id) => request('POST', `/llm/models/${id}/activate`),
+  // 助手会话只在悬浮窗内存中。停止或关闭时用 signal 同时终止后端请求。
+  getAssistantConfig: () => request('GET', '/assistant/config'),
+  updateAssistantSettings: (body) => request('PUT', '/assistant/config', { body }),
+  streamAssistant: (body, options = {}) => streamNdjson('/assistant/stream', {
+    ...options,
+    body,
+    timeout: TRANSLATE_TIMEOUT_MS
+  }),
   // 划词翻译：译文 / 解读 / 追问的流式请求；signal 中止即放弃，后端随之停掉上游请求
   translateStream: (body, options = {}) => streamNdjson('/translate/stream', {
     ...options,

@@ -1,6 +1,8 @@
 //! LLM 请求使用系统代理，按服务商协议显式设置超时。豆包语音直连，不经过此网关。
 //! 上游可能回显密钥，错误归类为 [`LlmError`] 前先脱敏。
 
+pub(super) mod tool;
+
 use super::errors::{
     classify_http, classify_transport, redact_secrets, LlmError, CODE_MODEL_NOT_FOUND, CODE_NETWORK, CODE_PROVIDER,
     CODE_TIMEOUT,
@@ -206,8 +208,8 @@ async fn chat_once(
     messages: &[ChatMessage],
     options: &ChatOptions,
 ) -> Result<ChatResult, LlmError> {
-    let (url, body) = request_body(endpoint, model_string, messages, options, false);
-    let response = open(endpoint, &url, body, options.timeout).await?;
+    let (url, mut body) = request_body(endpoint, model_string, messages, options, false);
+    let response = open(endpoint, &url, &mut body, options.timeout).await?;
     let text = response.text().await.map_err(|e| classify_transport(&e, &endpoint.secrets()))?;
     let value: Value = serde_json::from_str(&redact_secrets(&text, &endpoint.secrets()))
         .map_err(|_| LlmError::new(CODE_PROVIDER, "上游返回了无法解析的响应结构"))?;
@@ -344,13 +346,13 @@ fn rejects_param(message: &str, param: &str) -> bool {
 async fn open(
     endpoint: &Endpoint,
     url: &str,
-    mut body: Value,
+    body: &mut Value,
     timeout: Duration,
 ) -> Result<reqwest::Response, LlmError> {
     for _ in 0..3 {
         let response = endpoint
             .request(reqwest::Method::POST, url.to_string(), timeout)
-            .json(&body)
+            .json(body)
             .send()
             .await
             .map_err(|e| classify_transport(&e, &endpoint.secrets()))?;
@@ -397,8 +399,8 @@ pub async fn chat_stream(
     mut on_delta: impl FnMut(&str),
 ) -> Result<ChatResult, LlmError> {
     let started = Instant::now();
-    let (url, body) = request_body(endpoint, model_string, messages, options, true);
-    let mut response = open(endpoint, &url, body, options.timeout).await?;
+    let (url, mut body) = request_body(endpoint, model_string, messages, options, true);
+    let mut response = open(endpoint, &url, &mut body, options.timeout).await?;
     let mut result = ChatResult::default();
     let mut buffer: Vec<u8> = Vec::new();
     let mut deadline = Instant::now() + budget.first_token;

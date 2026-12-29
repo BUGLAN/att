@@ -66,9 +66,16 @@ export function moveIndex(index, delta, length) {
  * 键盘事件 → 意图。输入法组字中（isComposing）一律不处理，免得回车确认候选词时把条目贴出去。
  * - ←→ 在卡片带里选择；Tab / ⇧Tab 切筛选；↵ 提交，⌘↵ / Ctrl↵ 走另一种回车行为；⌘1–9 直接提交第几条；Esc 先清搜索再收起
  */
-export function panelKeyIntent(event, { hasQuery = false } = {}) {
+export function panelKeyIntent(event, { hasQuery = false, choosing = false } = {}) {
   if (!event || event.isComposing) return null
   const mod = Boolean(event.metaKey || event.ctrlKey)
+  // 勾选材料期间不能粘贴或复制。Tab 留给表头的技能和发送控件。
+  if (choosing) {
+    if (event.key === 'Tab') return null
+    if (event.key === 'Escape') return { type: 'exit-selection' }
+    if (event.key === 'Enter') return { type: mod ? 'send' : 'select' }
+    if (mod && /^[1-9]$/.test(event.key)) return { type: 'select', index: Number(event.key) - 1 }
+  }
   switch (event.key) {
     case 'ArrowLeft': return { type: 'move', delta: -1 }
     case 'ArrowRight': return { type: 'move', delta: 1 }

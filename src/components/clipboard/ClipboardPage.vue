@@ -67,6 +67,11 @@
       <button class="ui-tbtn" type="button" :disabled="!items.length" @click="toggleSelectAll">
         {{ isAllSelected ? '取消全选' : '全选本页' }}
       </button>
+      <SendToAssistant
+        source="clipboard"
+        :items="items.filter(item => selectedIds.has(item.id))"
+        @sent="toggleSelectMode"
+      />
       <button class="ui-tbtn is-danger" type="button" :disabled="!selectedIds.size" @click="isBulkConfirmVisible = true">
         <span class="ui-tbtn-glyph">{{ G.delete }}</span>删除选中（{{ selectedIds.size }}）
       </button>
@@ -108,6 +113,7 @@
 </template>
 
 <script setup>
+import SendToAssistant from '@/components/assistant/SendToAssistant.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useAppStore } from '@/stores/app'
 import { useClipboard } from '@/composables/useClipboard'
@@ -378,6 +384,7 @@ onUnmounted(() => {
   bottom: 0;
   z-index: 2;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: var(--s-2);

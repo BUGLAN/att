@@ -95,6 +95,11 @@
     <div v-if="selectMode" class="records-select-bar">
       <span class="ui-meta">已选 {{ selectedIds.size }} 条</span>
       <button class="ui-tbtn" type="button" @click="toggleSelectAll">{{ isAllSelected ? '取消全选' : '全选本页' }}</button>
+      <SendToAssistant
+        source="record"
+        :items="records.filter(item => selectedIds.has(item.id))"
+        @sent="toggleSelectMode"
+      />
       <ExportFormatMenu
         :label="`导出选中（${selectedIds.size}）`"
         placement="up"
@@ -133,6 +138,7 @@
 </template>
 
 <script setup>
+import SendToAssistant from '@/components/assistant/SendToAssistant.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useAppStore } from '@/stores/app'
 import { useRecordsStore } from '@/stores/records'
@@ -458,6 +464,7 @@ onMounted(async () => {
   bottom: 0;
   z-index: 2;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: var(--s-2);

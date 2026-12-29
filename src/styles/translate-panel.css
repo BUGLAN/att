@@ -21,3 +21,143 @@ body {
   height: 100vh;
   padding: 16px;
 }
+
+/* 翻译与助手共用阅读区、Markdown 和输入栏。 */
+/* ---------- 正文 ---------- */
+.panel-body {
+  flex: 1;
+  min-height: 0;
+  padding: 4px 8px 8px 14px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+
+.panel-body p { margin: 0; }
+
+.panel-body .note-translation,
+.panel-body .note-explanation,
+.panel-body .note-question { border-top: 1px solid var(--line-soft); }
+.panel-body .note-question { padding-bottom: 2px; }
+
+.source {
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 单词、短语、术语：像词典里的词头 */
+.source.is-term {
+  color: var(--text-1);
+  font-family: 'Iowan Old Style', Georgia, 'Songti SC', 'Noto Serif SC', serif;
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.source.is-folded {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.fold {
+  margin-top: 2px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  font: inherit;
+  font-size: var(--fs-cap);
+  cursor: pointer;
+}
+
+.fold[data-hover] { color: var(--accent); }
+.fold:focus-visible { outline: none; color: var(--accent); }
+
+.translation {
+  color: var(--text-1);
+  font-size: var(--fs-md);
+  line-height: 1.75;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.waiting { padding-top: 2px; color: var(--text-3); font-size: var(--fs-sm); line-height: 1.6; }
+.question { color: var(--text-1); font-size: var(--fs-base); line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.panel-body .entry { display: grid; gap: 4px; color: var(--text-1); font-size: var(--fs-md); line-height: 1.6; overflow-wrap: anywhere; }
+.entry-phonetic { color: var(--text-2); font-size: var(--fs-sm); }
+.entry-entry i { margin-right: 8px; color: var(--accent); font-family: Georgia, serif; font-size: var(--fs-base); }
+
+/* ---------- Markdown（解读与回答） ---------- */
+.panel-body .md { color: var(--text-1); font-size: var(--fs-base); line-height: 1.72; overflow-wrap: anywhere; }
+.panel-body .md > * + * { margin-top: 8px; }
+.panel-body .md-heading { margin: 0; color: var(--accent-hi); font-size: var(--fs-sm); font-weight: 600; line-height: 1.7; }
+.panel-body .md > * + .md-heading { margin-top: 14px; }
+.panel-body .md-heading + * { margin-top: 2px; }
+.panel-body .md ul,
+.panel-body .md ol { padding-left: 18px; }
+.panel-body .md ul, .panel-body .md ol, .panel-body .md blockquote { margin-bottom: 0; }
+.panel-body .md li + li { margin-top: 4px; }
+.panel-body .md li::marker { color: var(--text-3); }
+.panel-body .md li > ul, .panel-body .md li > ol { margin: 4px 0 0; }
+.panel-body .md blockquote { margin-left: 0; margin-right: 0; padding-left: 10px; border-left: 2px solid var(--line-strong); color: var(--text-2); }
+.panel-body .md hr { height: 1px; border: 0; background: var(--line-soft); }
+.panel-body code { padding: 1px 4px; border-radius: 4px; background: var(--white-tint); font-family: var(--font-mono); font-size: 0.9em; }
+.panel-body .md-code { margin-bottom: 0; padding: 8px 10px; overflow-x: auto; border: 1px solid var(--line-soft); border-radius: var(--r-sm); background: var(--scrim-veil); line-height: 1.55; }
+.panel-body .md-code code { padding: 0; background: none; font-size: var(--fs-cap); overflow-wrap: normal; }
+.panel-body .md-link { color: var(--info); }
+.panel-body .md-table { overflow-x: auto; }
+.panel-body table { border-collapse: collapse; font-size: var(--fs-sm); }
+.panel-body th, .panel-body td { padding: 4px 8px; border: 1px solid var(--line-soft-strong); text-align: left; vertical-align: top; }
+
+/* ---------- 底栏 ---------- */
+.panel-foot { position: relative; z-index: 2; flex: none; padding: 8px 12px 6px; border-top: 1px solid var(--line-soft); }
+
+.panel-error { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 8px; color: var(--err); font-size: var(--fs-cap); line-height: 18px; }
+.panel-error .ui-dot { margin-top: 6px; }
+.panel-error p { flex: 1; min-width: 0; max-height: 72px; margin: 0; overflow-y: auto; overflow-wrap: anywhere; user-select: text; cursor: text; }
+.panel-error .ui-tbtn { flex: none; height: 24px; margin-top: -3px; padding: 0 8px; font-size: var(--fs-cap); }
+
+.ask {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  padding: 3px 4px 3px 10px;
+  border: 1px solid var(--line-soft-strong);
+  border-radius: var(--r-sm);
+  background: var(--white-veil);
+  transition: border-color var(--t-fast) var(--ease);
+}
+
+.ask.is-focused { border-color: var(--accent-line-strong); }
+
+.ask textarea {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 4px 0;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: none;
+  color: var(--text-1);
+  font: inherit;
+  font-size: var(--fs-sm);
+  line-height: 20px;
+  user-select: text;
+  scrollbar-width: thin;
+}
+
+.ask textarea::placeholder { color: var(--text-3); }
+.ask-button { width: 28px; height: 28px; }
+
+.panel-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; }
+.panel-model { margin-left: -6px; }
+.panel-model-name { min-height: 16px; overflow: hidden; text-overflow: ellipsis; }
+.panel-redo { flex: none; height: 26px; margin-right: -6px; padding: 0 6px; font-size: var(--fs-cap); }

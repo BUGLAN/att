@@ -114,6 +114,9 @@ pub fn run() {
                 return;
             }
             // 进出全屏：全屏贴满屏幕不留圆角，退出后恢复
+            if matches!(event, tauri::WindowEvent::Focused(false) | tauri::WindowEvent::CloseRequested { .. }) {
+                HOTKEY_CAPTURE.store(false, std::sync::atomic::Ordering::Release);
+            }
             if let tauri::WindowEvent::Resized(_) = event {
                 window_shape::apply(window);
             }
@@ -166,6 +169,8 @@ pub fn run() {
             let resource_dir = app.path().resource_dir().ok();
             core.prompts_dir = att_core::prompts::resolve_dir(&data_dir, resource_dir.as_deref());
             core.resource_dir = resource_dir;
+            // 安装包中内置预设目录此时才确定。
+            core.refresh_hotkey_specs();
             tracing::info!("提示词目录: {}", core.prompts_dir.display());
             // 检查更新用打包版本号（与「关于」页显示的版本一致）
             core.app_version = app.package_info().version.to_string();
@@ -351,6 +356,14 @@ pub fn run() {
             commands::clipboard_panel_move,
             commands::clipboard_panel_reset_size,
             commands::clipboard_panel_reset_position,
+            set_hotkey_capture,
+            commands::start_assistant_voice,
+            commands::stop_assistant_voice,
+            commands::cancel_assistant_voice,
+            commands::get_assistant_voice_state,
+            commands::assistant_open,
+            commands::assistant_read_clipboard,
+            commands::assistant_output,
             commands::get_translate_session,
             commands::translate_panel_close,
             commands::translate_panel_focus,
@@ -528,6 +541,16 @@ fn resolve_data_dir(app: &tauri::App) -> PathBuf {
     app.path().app_data_dir().expect("无法解析应用数据目录").join("data")
 }
 
+/// 录入时把组合键交给设置页，避免系统钩子先吞键、执行已绑定的动作。
+static HOTKEY_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+fn set_hotkey_capture(window: tauri::WebviewWindow, active: bool) {
+    if window.label() == "main" {
+        HOTKEY_CAPTURE.store(active && window.is_focused().unwrap_or(false), std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// 启动全局键盘监听：按键匹配当前启用的绑定 → 录音与优化选中文本交给录音 Actor，剪贴板悬浮框直接切换显示。
 /// 返回不可用原因（如 macOS 未授予「输入监控」权限），由设置页/首页提示用户。
 fn start_hotkey_listener(
@@ -540,6 +563,9 @@ fn start_hotkey_listener(
     let binding_core = core.clone();
     let binding_cancel = cancel_binding.clone();
     let bindings: att_hotkey::listener::BindingSource = Arc::new(move || {
+        if HOTKEY_CAPTURE.load(std::sync::atomic::Ordering::Acquire) {
+            return Arc::new(Vec::new());
+        }
         let specs = binding_core.hotkey_specs();
         // 录音会话期间的内部绑定，不来自设置项：非 Idle 时 Esc 取消并吞键
         if let Some(spec) = binding_cancel.spec() {
@@ -557,10 +583,37 @@ fn start_hotkey_listener(
         }
         specs
     });
+    let assistant_core = core.clone();
     let sink: att_hotkey::listener::EventSink = Arc::new(move |action, phase| match action {
         HotkeyAction::CancelRecording => {
             if phase == att_hotkey::KeyPhase::Pressed {
                 recorder.cancel();
+            }
+        }
+        HotkeyAction::AssistantOpen | HotkeyAction::AssistantSkill(..) => {
+            if phase == att_hotkey::KeyPhase::Pressed {
+                let app = app.clone();
+                let core = assistant_core.clone();
+                std::thread::spawn(move || {
+                    let settings = core.settings();
+                    if !settings.assistant.enabled || core.backup_maintenance_active() || core.is_recording_active() {
+                        return;
+                    }
+                    let id = if action == HotkeyAction::AssistantOpen {
+                        ""
+                    } else {
+                        let Some((id, _)) =
+                            settings.assistant_skill_hotkeys.iter().find(|(_, combo)| combo.binding().action == action)
+                        else {
+                            return;
+                        };
+                        if !att_core::skills::catalog(&core).iter().any(|skill| skill.enabled && &skill.id == id) {
+                            return;
+                        }
+                        id.as_str()
+                    };
+                    translate::assistant::on_hotkey(&app, id);
+                });
             }
         }
         HotkeyAction::ClipboardPanel => {

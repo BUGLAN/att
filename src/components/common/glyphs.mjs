@@ -16,6 +16,7 @@ export const NAV_GLYPHS = Object.freeze({
   transcribe: '文',
   records: '集',
   clipboard: '貼',
+  assistant: '墨',
   settings: '設'
 })
 

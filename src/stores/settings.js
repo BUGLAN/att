@@ -270,6 +270,11 @@ export const useSettingsStore = defineStore('settings', () => {
         ...settings.value,
         ...newSettings
       }
+      // 技能和助手设置分别按需保存，普通表单不能把旧快照写回。
+      if (!Object.hasOwn(newSettings, 'skills')) delete payload.skills
+      if (!Object.hasOwn(newSettings, 'assistant')) delete payload.assistant
+      // 划词模式由助手设置独立保存，旧表单快照不能覆盖服务端同步的开关。
+      delete payload.translate_icon_enabled
       const result = await api.saveSettings(payload)
       let desktopSettings = null
       try {

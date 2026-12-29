@@ -22,6 +22,11 @@ test('导航分组：四组按固定顺序，每页都归属某组且 id 唯一'
 
 test('页面解析：未知 id 回落默认页', () => {
   assert.equal(resolveSectionId('hotkey'), 'hotkey')
+  assert.equal(findSection('assistant').label, '落墨助手')
+  assert.equal(findSection('translate').label, '划词助手')
+  assert.equal(findSection('presets').label, '技能管理')
+  assert.ok(sectionMatches(findSection('translate'), '划词翻译'))
+  assert.ok(sectionMatches(findSection('assistant'), '自动查询'))
   assert.equal(resolveSectionId('nope'), DEFAULT_SECTION_ID)
   assert.equal(resolveSectionId(undefined), DEFAULT_SECTION_ID)
   assert.equal(findSection('nope'), null)

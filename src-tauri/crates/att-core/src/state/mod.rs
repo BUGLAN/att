@@ -117,16 +117,15 @@ impl CoreState {
         let llm = LlmStore::load(data_dir, crypto.clone());
         let settings_path = data_dir.join("settings.json");
         let settings = UserSettings::load(&settings_path, platform);
-        let hotkey_specs = Arc::new(enabled_hotkey_specs(&settings));
         let models_dir = choose_models_dir(data_dir, settings.models_dir.as_deref(), models_env);
-        Ok(Self {
+        let core = Self {
             data_dir: data_dir.to_path_buf(),
             models_dir: models_dir.clone(),
             resource_dir: None,
             settings_path,
             platform,
             settings: Mutex::new(settings),
-            hotkey_specs: RwLock::new(hotkey_specs),
+            hotkey_specs: Default::default(),
             crypto,
             records,
             llm,
@@ -146,7 +145,9 @@ impl CoreState {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             updater: Arc::new(crate::update::Updater::new(data_dir)),
             events: EventBus::default(),
-        })
+        };
+        core.refresh_hotkey_specs();
+        Ok(core)
     }
 
     /// 开始备份维护窗口。一次只允许一个导出 / 导入占用。
@@ -178,6 +179,24 @@ impl CoreState {
         self.hotkey_specs.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// 只在确有技能快捷键时读取预设目录，磁盘访问不占用设置锁，也不在键盘钩子线程进行。
+    pub fn refresh_hotkey_specs(&self) {
+        let presets = self
+            .read_settings(|s| s.assistant.enabled && !s.assistant_skill_hotkeys.is_empty())
+            .then(|| self.prompt_library().load_all());
+        self.read_settings(|settings| {
+            let mut specs = enabled_hotkey_specs(settings);
+            if let Some(presets) = presets.filter(|_| settings.assistant.enabled) {
+                for skill in crate::skills::with_settings(presets, settings).into_iter().filter(|s| s.enabled) {
+                    if let Some(combo) = settings.assistant_skill_hotkeys.get(&skill.id) {
+                        specs.push(HotkeySpec::from_binding(&combo.binding()));
+                    }
+                }
+            }
+            *self.hotkey_specs.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(specs);
+        });
+    }
+
     /// 录音 Actor 维护的「正在录音」标记；删除模型时用它拒绝危险操作。
     pub fn set_recording_active(&self, active: bool) {
         self.recording_active.store(active, Ordering::Relaxed);
@@ -198,9 +217,8 @@ impl CoreState {
         let outcome = mutate(&mut next);
         next.save(&self.settings_path)?;
         *current = next;
-        let hotkey_specs = Arc::new(enabled_hotkey_specs(&current));
         drop(current);
-        *self.hotkey_specs.write().unwrap_or_else(|e| e.into_inner()) = hotkey_specs;
+        self.refresh_hotkey_specs();
         Ok(outcome)
     }
 
@@ -209,15 +227,35 @@ impl CoreState {
         if self.backup_maintenance_active() {
             return Err("备份或恢复期间数据暂时不可修改".into());
         }
+        // 只在更新技能时读取预设，兼顾未显式设置的录音默认项。
+        let presets = body.get("skills").map(|_| self.prompt_library().load_all());
         let mut current = self.settings.lock().unwrap_or_else(|e| e.into_inner());
         // 校验返回 Err 时不能进入保存流程：先在副本上应用，成功落盘后才替换内存。
         let mut next = current.clone();
         let outcome = settings::apply_settings_update(&mut next, body, self.platform, &self.crypto)?;
+        if let Some(mut presets) = presets {
+            let catalog = crate::skills::with_settings(presets.clone(), &next);
+            crate::skills::validate_keywords(&catalog)?;
+            for skill in &catalog {
+                if !crate::skills::accepts(&next, &skill.id, "selection") {
+                    next.assistant.remove_skill(&skill.id);
+                }
+            }
+            presets.retain(|p| crate::skills::accepts(&current, &p.id, "recording"));
+            let default = crate::prompts::effective_default_id(&presets, next.default_preset_id.as_deref());
+            if default.is_some_and(|id| !crate::skills::accepts(&next, &id, "recording")) {
+                return Err("这是录音默认预设，请先更换默认预设".into());
+            }
+        }
+        for id in [&next.default_preset_id, &next.rewrite_preset_id].into_iter().flatten() {
+            if !crate::skills::enabled(&next, id) {
+                return Err("录音或选区优化正在使用该预设，请先在「输出与优化」更换预设".into());
+            }
+        }
         next.save(&self.settings_path).map_err(|e| e.to_string())?;
         *current = next;
-        let hotkey_specs = Arc::new(enabled_hotkey_specs(&current));
         drop(current);
-        *self.hotkey_specs.write().unwrap_or_else(|e| e.into_inner()) = hotkey_specs;
+        self.refresh_hotkey_specs();
         Ok(outcome)
     }
 
@@ -332,9 +370,16 @@ impl CoreState {
         crate::prompts::PromptLibrary::new(&self.prompts_dir, &self.data_dir)
     }
 
+    /// 录音、托盘与预设轮换沿用原列表顺序，忽略已停用项。
+    pub fn enabled_presets(&self) -> Vec<crate::prompts::Preset> {
+        let mut presets = self.prompt_library().load_all();
+        self.read_settings(|s| presets.retain(|p| crate::skills::accepts(s, &p.id, "recording")));
+        presets
+    }
+
     /// 当前生效的默认优化预设（录音后自动优化用；设置里的已不存在时回退内置默认）。
     pub fn default_preset(&self) -> Option<crate::prompts::Preset> {
-        let presets = self.prompt_library().load_all();
+        let presets = self.enabled_presets();
         let id = crate::prompts::effective_default_id(&presets, self.settings().default_preset_id.as_deref())?;
         presets.into_iter().find(|p| p.id == id)
     }
@@ -343,15 +388,18 @@ impl CoreState {
     pub fn select_default_preset(&self, id: &str) -> Result<Option<crate::prompts::Preset>, CoreError> {
         let Some(preset) = self.prompt_library().find(id) else { return Ok(None) };
         self.update_settings(|s| {
+            if !crate::skills::accepts(s, id, "recording") {
+                return None;
+            }
             s.default_preset_id = Some(preset.id.clone());
             s.last_used_preset_id = Some(preset.id.clone());
-        })?;
-        Ok(Some(preset))
+            Some(preset)
+        })
     }
 
     /// 「切换优化预设」快捷键：按预设列表顺序把默认优化预设换成下一个；没有任何预设时返回 None。
     pub fn cycle_default_preset(&self) -> Result<Option<crate::prompts::Preset>, CoreError> {
-        let presets = self.prompt_library().load_all();
+        let presets = self.enabled_presets();
         let Some(next) = crate::prompts::next_preset(&presets, self.settings().default_preset_id.as_deref()) else {
             return Ok(None);
         };
@@ -365,9 +413,11 @@ impl CoreState {
     pub fn delete_custom_preset(&self, id: &str) -> Result<PresetFallback, crate::prompts::PresetError> {
         let library = self.prompt_library();
         library.delete(id)?;
-        let fallback_id = crate::prompts::default_id(&library.load_all());
+        let fallback_id = crate::prompts::default_id(&self.enabled_presets());
         let fallback = self
             .update_settings(|s| {
+                s.skills.remove(id);
+                s.assistant.remove_skill(id);
                 if s.default_preset_id.as_deref() == Some(id) {
                     s.default_preset_id = fallback_id.clone();
                 }
@@ -377,6 +427,7 @@ impl CoreState {
                 if s.rewrite_preset_id.as_deref() == Some(id) {
                     s.rewrite_preset_id = None;
                 }
+                s.assistant_skill_hotkeys.remove(id);
                 PresetFallback {
                     default_preset_id: s.default_preset_id.clone(),
                     rewrite_preset_id: s.rewrite_preset_id.clone(),
@@ -391,7 +442,11 @@ fn enabled_hotkey_specs(settings: &UserSettings) -> Vec<HotkeySpec> {
     settings
         .hotkeys
         .iter()
-        .filter(|binding| binding.enabled && binding.action != HotkeyAction::CancelRecording)
+        .filter(|binding| binding.enabled && !binding.action.is_internal())
+        .filter(|binding| {
+            settings.assistant.enabled
+                || !matches!(binding.action, HotkeyAction::AssistantOpen | HotkeyAction::AssistantVoice)
+        })
         .map(HotkeySpec::from_binding)
         .collect()
 }
@@ -467,6 +522,37 @@ mod tests {
         assert!(!core.settings().binding_of(HotkeyAction::VoiceRewriteSelection).unwrap().enabled);
         let reloaded = CoreState::init(&dir, Platform::Windows).unwrap();
         assert!(!reloaded.settings().binding_of(HotkeyAction::VoiceRewriteSelection).unwrap().enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 助手开关同步控制独立快捷键与技能热键() {
+        let dir = std::env::temp_dir().join(format!("att-assistant-keys-{}", uuid::Uuid::new_v4()));
+        let core = CoreState::init(&dir, Platform::Windows).unwrap();
+        core.update_settings(|s| s.assistant.enabled = true).unwrap();
+        let id = crate::skills::catalog(&core).into_iter().find(|s| s.enabled).unwrap().id;
+        core.apply_settings_update(&json!({
+            "assistant_open_enabled": true, "assistant_open_hotkey": { "modifiers": ["ctrl", "alt"], "key": "b" },
+            "assistant_voice_enabled": true, "assistant_voice_hotkey": { "modifiers": ["ctrl", "alt"], "key": "q" },
+            "assistant_skill_hotkeys": { (id): { "modifiers": ["alt"], "key": "z" } }
+        }))
+        .unwrap();
+        let count = || {
+            core.hotkey_specs()
+                .iter()
+                .filter(|spec| {
+                    matches!(
+                        spec.action,
+                        HotkeyAction::AssistantOpen | HotkeyAction::AssistantVoice | HotkeyAction::AssistantSkill(..)
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count(), 3);
+        core.update_settings(|s| s.assistant.enabled = false).unwrap();
+        assert_eq!(count(), 0);
+        core.update_settings(|s| s.assistant.enabled = true).unwrap();
+        assert_eq!(count(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

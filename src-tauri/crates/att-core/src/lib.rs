@@ -1,5 +1,6 @@
 //! 落墨领域内核，不依赖 Tauri 或平台 GUI，可独立运行测试。
 
+pub mod assistant;
 pub mod audio;
 pub mod backup;
 pub mod clipboard;
@@ -9,6 +10,7 @@ pub mod migration;
 pub mod prompts;
 pub mod records;
 pub mod settings;
+pub mod skills;
 pub mod state;
 pub mod storage;
 pub mod stt;

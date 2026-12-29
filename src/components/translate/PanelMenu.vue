@@ -1,6 +1,6 @@
 <template>
   <!-- 悬浮窗里的下拉菜单：窗口平时不接收焦点，系统的 <select> 在这种窗口里弹不稳，所以自己画 -->
-  <div ref="root" class="menu" :class="[`is-${placement}`, { 'is-open': open }]">
+  <div ref="root" class="menu" :class="[`is-${placement}`, { 'is-open': open, 'is-end': end }]">
     <button
       type="button"
       class="menu-trigger"
@@ -14,7 +14,7 @@
       <slot />
       <svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.8 6 7.8l3-3" /></svg>
     </button>
-    <div v-if="open" class="menu-list" role="menu" :aria-label="title">
+    <div v-if="open" class="menu-list" role="menu" :aria-label="title" :style="{ maxHeight }">
       <button
         v-for="item in items"
         :key="item.value"
@@ -39,14 +39,21 @@ defineProps({
   value: { type: String, default: '' },
   title: { type: String, default: '' },
   placement: { type: String, default: 'bottom' },
+  end: { type: Boolean, default: false },
   disabled: { type: Boolean, default: false }
 })
 const emit = defineEmits(['select'])
 
 const root = ref(null)
 const open = ref(false)
+const maxHeight = ref('')
 
 function toggle() {
+  if (!open.value) {
+    const box = root.value.getBoundingClientRect()
+    const space = root.value.classList.contains('is-top') ? box.top : window.innerHeight - box.bottom
+    maxHeight.value = `${Math.min(324, space - 28)}px`
+  }
   open.value = !open.value
 }
 
@@ -119,6 +126,7 @@ defineExpose({ close })
 
 .is-bottom .menu-list { top: calc(100% + 4px); }
 .is-top .menu-list { bottom: calc(100% + 4px); }
+.is-end .menu-list { left: auto; right: 0; }
 
 .menu-list button {
   display: flex;
@@ -141,5 +149,5 @@ defineExpose({ close })
 .menu-list button[data-hover] { background: var(--bg-hover); }
 .menu-list button:focus-visible { outline: none; background: var(--bg-hover); }
 .menu-list button.is-on { color: var(--accent-hi); }
-.menu-list small { margin-left: auto; color: var(--text-3); font-size: 11px; }
+.menu-list small { max-width: 55%; margin-left: auto; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); font-size: 11px; }
 </style>

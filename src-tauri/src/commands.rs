@@ -273,6 +273,59 @@ pub(crate) fn recording_cancel(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+pub(crate) async fn start_assistant_voice(state: State<'_, AppState>) -> Result<(), String> {
+    state.recorder.start_assistant_voice().await
+}
+
+#[tauri::command]
+pub(crate) async fn stop_assistant_voice(state: State<'_, AppState>) -> Result<(), String> {
+    state.recorder.stop_assistant_voice().await
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_assistant_voice(state: State<'_, AppState>) -> Result<(), String> {
+    state.recorder.cancel_assistant_voice().await
+}
+
+#[tauri::command]
+pub(crate) fn get_assistant_voice_state(state: State<'_, AppState>) -> Value {
+    state.recorder.assistant_voice_state()
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_open(app: AppHandle, payload: Value) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::translate::assistant::open(&app, payload)
+            .inspect_err(|message| crate::translate::icon::notice(&app, message))
+    })
+    .await
+    .map_err(|_| "文字助手启动失败")?
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_read_clipboard() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(crate::desktop::current_clipboard_text)
+        .await
+        .map_err(|_| "无法读取剪贴板".into())
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_output(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: u64,
+    action: String,
+    text: String,
+) -> Result<(), String> {
+    if window.label() != crate::translate::panel::LABEL {
+        return Err("只能从文字助手窗口输出结果".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || crate::translate::assistant::output(&app, id, &action, &text))
+        .await
+        .map_err(|_| "文字助手输出失败")?
+}
+
+#[tauri::command]
 pub(crate) fn recording_get_state(state: State<'_, AppState>) -> Value {
     state.recorder.state()
 }
@@ -394,8 +447,11 @@ pub(crate) fn get_translate_icon_view() -> Value {
 
 /// 点了「譯」图标：翻译当时的选区。放到别的线程：首次会创建悬浮窗。
 #[tauri::command]
-pub(crate) async fn translate_icon_click(app: AppHandle) {
-    let _ = tauri::async_runtime::spawn_blocking(move || crate::translate::icon::click(&app)).await;
+pub(crate) async fn translate_icon_click(app: AppHandle, skill: Option<String>) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        crate::translate::icon::click(&app, skill.as_deref().unwrap_or("translate"))
+    })
+    .await;
 }
 
 /// 正在运行、有界面的应用（设置页「排除的应用」）：`[{ id, name }]`。

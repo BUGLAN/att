@@ -71,3 +71,42 @@ pub fn running_apps() -> Vec<AppInfo> {
     apps.dedup_by(|a, b| a.id == b.id);
     apps
 }
+
+/// 能证明编辑位置未变的系统标识。仅在内存中比较，不跨进程传递。
+#[derive(Clone, PartialEq, Eq)]
+pub struct EditTarget(platform::EditTarget);
+
+/// 必须是焦点控件自身的单个、可编辑选区，且其文字精确相符。空串只匹配插入点。
+/// 不能确认可编辑性或选区位置时返回 None，调用方仍可展示结果。
+pub fn edit_target(expected: &str) -> Option<EditTarget> {
+    platform::edit_target(expected).map(EditTarget)
+}
+
+/// 不能把仅有空格或不可见字符的实际选区当成插入点，改写也不能忽略换行或缩进。
+#[cfg(any(test, target_os = "macos", windows))]
+fn selection_matches(expected: &str, actual: &str, collapsed: bool) -> bool {
+    expected == actual && collapsed == expected.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selection_matches;
+
+    #[test]
+    fn 原地替换要求原文逐字相符() {
+        let original = "  alpha\r\n  beta\n";
+        assert!(selection_matches(original, original, false));
+        assert!(!selection_matches(original, original.trim(), false));
+        assert!(!selection_matches(original, "  alpha\n  beta\n", false));
+        assert!(!selection_matches(original, "  alpha\r\n  beta\n ", false));
+        assert!(!selection_matches(original, original, true));
+    }
+
+    #[test]
+    fn 空选区要求光标确实折叠() {
+        assert!(selection_matches("", "", true));
+        assert!(!selection_matches("", "", false));
+        assert!(!selection_matches("", " ", false));
+        assert!(!selection_matches("", " ", true));
+    }
+}

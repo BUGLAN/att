@@ -48,6 +48,7 @@
 
     <span v-if="item.is_favorite" class="clipboard-row-fav" title="已收藏" aria-hidden="true">{{ G.favorite }}</span>
     <div v-if="!selectMode" class="ui-hover-actions">
+      <SendToAssistant v-if="isTextClip(item)" compact source="clipboard" :items="[item]" />
       <button class="ui-gbtn" type="button" title="复制" aria-label="复制" @click.stop="emit('copy', item)">{{ G.copy }}</button>
       <button
         class="ui-gbtn"
@@ -77,7 +78,9 @@
 </template>
 
 <script setup>
+import SendToAssistant from '@/components/assistant/SendToAssistant.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { isTextClip } from '@/components/assistant/materials.mjs'
 import { api } from '@/api/client'
 import { ACTION_GLYPHS as G, clipTypeGlyph } from '@/components/common/glyphs.mjs'
 import {

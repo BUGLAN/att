@@ -35,8 +35,21 @@ export const HOTKEY_TARGETS = Object.freeze([
     defaultEmpty: true
   },
   // 翻译选中文本有单独的开关（快捷键页与划词翻译页共用同一份配置）
-  { field: 'translate_hotkey', label: '翻译选中文本', enabledField: 'translate_enabled' }
+  { field: 'translate_hotkey', label: '翻译选中文本', enabledField: 'translate_enabled' },
+  { field: 'assistant_open_hotkey', label: '唤起助手', enabledField: 'assistant_open_enabled', clearable: true, defaultEmpty: true },
+  { field: 'assistant_voice_hotkey', label: '助手语音指令', enabledField: 'assistant_voice_enabled', clearable: true, defaultEmpty: true }
 ])
+
+// 动作名不拼入表单键，技能 ID 可以包含冒号、点号等字符。
+const skillPrefix = 'skill:'
+export const skillHotkeyField = (id) => skillPrefix + id
+const skillId = (field) => field?.startsWith(skillPrefix) ? field.slice(skillPrefix.length) : ''
+
+export function hotkeyDisplayFor(form, field) {
+  const id = skillId(field)
+  if (id) return form.assistant_skill_hotkeys?.[id]?.display || ''
+  return isHotkeyEnabled(form, field) ? form[field]?.display || '' : ''
+}
 
 function sortedModifiers(modifiers = []) {
   return [...modifiers].map((modifier) => String(modifier)).sort().join()
@@ -58,15 +71,22 @@ function isEnabled(form, target) {
  * 两边都启用才算撞（关掉的快捷键不注册，允许同键）。
  * @returns {{ field: string, label: string } | null}
  */
-export function findHotkeyConflict(form, field, next) {
+export function findHotkeyConflict(form, field, next, skills = []) {
   const self = HOTKEY_TARGETS.find((target) => target.field === field)
-  if (!self || !isEnabled(form, self)) {
+  if (!skillId(field) && (!self || !isEnabled(form, self))) {
     return null
   }
   const other = HOTKEY_TARGETS.find((target) =>
     target.field !== field && isEnabled(form, target) && sameHotkey(next, form?.[target.field])
   )
-  return other ? { field: other.field, label: other.label } : null
+  if (other) return { field: other.field, label: other.label }
+  for (const [id, existing] of Object.entries(form?.assistant_skill_hotkeys || {})) {
+    if (field !== skillHotkeyField(id) && sameHotkey(next, existing)) {
+      const name = skills.find((skill) => skill.id === id)?.name
+      return { field: skillHotkeyField(id), label: name ? `技能「${name}」` : '助手技能' }
+    }
+  }
+  return null
 }
 
 const RECORD_FIELDS = new Set(['hotkey', 'record_toggle_hotkey'])
@@ -82,10 +102,10 @@ export function isHotkeyEnabled(form, field) {
  * 撞上已启用的快捷键时返回 `{ error }`（不改表单），否则返回要合并进表单的 `{ patch }`。
  * 两种录音方式撞键时提示先清空另一个：同一个键只能用一种录音方式。
  */
-export function captureHotkey(form, field, next) {
+export function captureHotkey(form, field, next, skills = []) {
   const self = HOTKEY_TARGETS.find((target) => target.field === field)
   const enabling = self?.clearable ? { [self.enabledField]: true } : {}
-  const conflict = findHotkeyConflict({ ...form, ...enabling }, field, next)
+  const conflict = findHotkeyConflict({ ...form, ...enabling }, field, next, skills)
   if (conflict) {
     const display = next?.display || '这个组合'
     if (RECORD_FIELDS.has(field) && RECORD_FIELDS.has(conflict.field)) {
@@ -93,11 +113,19 @@ export function captureHotkey(form, field, next) {
     }
     return { error: `${display} 已用作${conflict.label}快捷键，请换一个` }
   }
+  const id = skillId(field)
+  if (id) return { patch: { assistant_skill_hotkeys: { ...form.assistant_skill_hotkeys, [id]: next } } }
   return { patch: { [field]: next, ...enabling } }
 }
 
 /** 清空可清空的快捷键（关掉开关，组合保留，便于之后恢复）；不可清空的返回 null。 */
-export function clearHotkey(field) {
+export function clearHotkey(field, form = {}) {
+  const id = skillId(field)
+  if (id) {
+    const bindings = { ...form.assistant_skill_hotkeys }
+    delete bindings[id]
+    return { assistant_skill_hotkeys: bindings }
+  }
   const target = HOTKEY_TARGETS.find((item) => item.field === field)
   return target?.clearable ? { [target.enabledField]: false } : null
 }

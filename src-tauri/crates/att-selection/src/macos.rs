@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXUIElementIsAttributeSettable(element: CFTypeRef, attribute: CFStringRef, settable: *mut bool) -> i32;
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
     fn AXUIElementGetTypeID() -> CFTypeID;
     fn AXUIElementCopyAttributeValue(element: CFTypeRef, attribute: CFStringRef, value: *mut CFTypeRef) -> i32;
@@ -380,6 +381,55 @@ pub fn running_apps() -> Vec<AppInfo> {
         .filter(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular)
         .filter_map(|app| info(&app))
         .collect()
+}
+
+/// 只持有 AX 元素的不可变引用做 CFEqual 比较，不跨线程操作 UI。
+#[derive(PartialEq)]
+struct Identity(CFType);
+impl Eq for Identity {}
+// 安全性：仅封装 AXUIElement（不对外暴露 CFType）；跨线程只做 CFEqual、引用计数。
+unsafe impl Send for Identity {}
+unsafe impl Sync for Identity {}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct EditTarget {
+    pid: i32,
+    window: std::sync::Arc<Identity>,
+    field: std::sync::Arc<Identity>,
+    offset: isize,
+    length: isize,
+}
+
+pub fn edit_target(expected: &str) -> Option<EditTarget> {
+    if !unsafe { AXIsProcessTrusted() } || unsafe { IsSecureEventInputEnabled() } {
+        return None;
+    }
+    let pid = foreground()?.processIdentifier();
+    let root = Element::application(pid)?;
+    let window = root.element("AXFocusedWindow")?;
+    let field = root.element("AXFocusedUIElement")?;
+    if field.is_password() || field.element("AXWindow")?.0 != window.0 {
+        return None;
+    }
+    let mut writable = false;
+    let name = CFString::new("AXSelectedText");
+    let status = unsafe { AXUIElementIsAttributeSettable(field.raw(), name.as_concrete_TypeRef(), &mut writable) };
+    if status != 0 || !writable {
+        return None;
+    }
+    let range = field.attribute("AXSelectedTextRange").ok()?;
+    let RawRange { location, length } = ax_value(&range, AX_VALUE_CF_RANGE)?;
+    let text = field.attribute("AXSelectedText").ok()?.downcast::<CFString>()?.to_string();
+    if location < 0 || length < 0 || !crate::selection_matches(expected, &text, length == 0) {
+        return None;
+    }
+    Some(EditTarget {
+        pid,
+        window: std::sync::Arc::new(Identity(window.0)),
+        field: std::sync::Arc::new(Identity(field.0)),
+        offset: location,
+        length,
+    })
 }
 
 #[cfg(test)]

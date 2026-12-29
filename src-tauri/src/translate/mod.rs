@@ -1,9 +1,10 @@
-//! 划词翻译的桌面侧：快捷键与「譯」图标两个入口，共用一扇悬浮窗。
+//! 划词翻译和文字助手共用选区读取、划词图标与悬浮窗。
 //!
 //! 单纯选中文字只在本机读取，不发任何请求；点图标或按快捷键之后，悬浮窗页面才去请求翻译。
 //! 自动检测只用系统的辅助功能接口；快捷键在接口读不到时可以模拟复制，读完把剪贴板原样放回。
 //! 日志只记字数与应用标识，不记选中的内容。
 
+pub(crate) mod assistant;
 pub(crate) mod icon;
 pub(crate) mod panel;
 mod screen;
@@ -25,9 +26,11 @@ const NEAR_GESTURE: f64 = 40.0;
 const SAME_GESTURE: f64 = 24.0;
 
 /// 读到的一次选区。
-#[derive(Debug, Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Captured {
-    text: String,
+    pub(crate) text: String,
+    focus: Option<crate::desktop::FocusTarget>,
+    edit: Option<att_selection::EditTarget>,
     /// 选区位置：应用给的，或按鼠标手势估计的
     area: Area,
     /// 应用给的坐标（估计的不算），图标据此判断页面滚动过
@@ -136,10 +139,18 @@ fn offer_icon(app: &AppHandle, gesture: Gesture, unit: f64, check: u64) {
     if !current() || is_excluded(app) {
         return;
     }
+    let focus = crate::desktop::foreground_target();
     let Reading::Selected { text, area: native, block } = att_selection::read(Some(gesture.to)) else { return };
-    let text = clean(&text);
-    // 纯数字、标点、表情没什么可翻译的
-    if !current() || !text.chars().any(char::is_alphabetic) {
+    // 单独的翻译图标过滤纯数字、符号；其他技能可能需要数字或代码片段。
+    let translation_only = app.try_state::<crate::AppState>().is_none_or(|state| {
+        state.core.read_settings(|s| {
+            !s.assistant.enabled || (s.assistant.icon_mode == "single" && s.assistant.icon_skill == "translate")
+        })
+    });
+    if !current()
+        || (translation_only && !text.chars().any(char::is_alphabetic))
+        || focus != crate::desktop::foreground_target()
+    {
         return;
     }
     if !is_fresh(&text, &gesture, native.as_ref(), unit) {
@@ -148,7 +159,9 @@ fn offer_icon(app: &AppHandle, gesture: Gesture, unit: f64, check: u64) {
     let area = native.unwrap_or_else(|| cover_block(gesture.area(unit), block));
     *LAST_SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.clone(), gesture));
     let pid = att_selection::foreground_app().map(|app| app.pid);
-    icon::show(app, Captured { text, area, native, pid }, Some(gesture.to));
+    if current() {
+        icon::show(app, Captured { text, area, native, pid, focus, edit: None }, Some(gesture.to));
+    }
 }
 
 /// 估计的选区位置补上「整块被选中」的元素：三击选段时光标只落在其中一行，按整段避让才不会盖住文字。
@@ -191,20 +204,25 @@ fn is_excluded(app: &AppHandle) -> bool {
 
 /// 快捷键：没显示就翻译选区；显示着时选了别的内容就原地更新，否则收起。
 pub(crate) fn on_hotkey(app: &AppHandle) {
-    /// 结束时放开标记；中途 panic 也要放开，否则快捷键从此失效
-    struct Release;
-    impl Drop for Release {
-        fn drop(&mut self) {
-            BUSY.store(false, Ordering::SeqCst);
-        }
+    let Some(_guard) = acquire(app) else { return };
+    handle_hotkey(app);
+}
+
+struct Release;
+impl Drop for Release {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::SeqCst);
     }
+}
+
+fn acquire(app: &AppHandle) -> Option<Release> {
     if BUSY.swap(true, Ordering::SeqCst) {
-        return;
+        return None;
     }
-    let _release = Release;
+    let guard = Release;
     icon::hide(app);
     CHECK.fetch_add(1, Ordering::SeqCst);
-    handle_hotkey(app);
+    Some(guard)
 }
 
 fn handle_hotkey(app: &AppHandle) {
@@ -213,14 +231,16 @@ fn handle_hotkey(app: &AppHandle) {
         return panel::close(app, true);
     }
     let cursor = pointer::position();
-    let captured = capture(app, cursor);
+    let captured = capture(app, cursor).and_then(|captured| {
+        captured.text.chars().any(char::is_alphanumeric).then_some(captured).ok_or(Refusal::NothingSelected)
+    });
     if let Err(refusal) = &captured {
         let front = att_selection::foreground_app().map(|app| app.id).unwrap_or_default();
         tracing::info!("翻译选中文本：没有读到选区（{refusal:?}，前台 {front}）");
     }
     if panel::is_visible() {
         return match captured {
-            Ok(captured) if panel::current_text().as_deref() != Some(captured.text.as_str()) => {
+            Ok(captured) if panel::current_text().as_deref() != Some(clean(&captured.text).as_str()) => {
                 panel::open_text(app, captured)
             }
             _ => panel::close(app, true),
@@ -249,27 +269,31 @@ fn capture(app: &AppHandle, cursor: Option<(f64, f64)>) -> Result<Captured, Refu
         return Err(Refusal::NoPermission);
     }
     let pid = att_selection::foreground_app().map(|app| app.pid);
+    let focus = crate::desktop::foreground_target();
     let (text, native, block) = match att_selection::read(cursor) {
         Reading::Selected { text, area, block } => (text, area, block),
         Reading::Protected => return Err(Refusal::Protected),
         Reading::NoPermission => return Err(Refusal::NoPermission),
         Reading::Empty { try_copy: false } => return Err(Refusal::NothingSelected),
         Reading::Unsupported { try_copy: false } => return Err(Refusal::Unsupported),
-        Reading::Empty { try_copy: true } => (copy(app)?.ok_or(Refusal::NothingSelected)?, None, None),
+        Reading::Empty { try_copy: true } => (copy(app, focus)?.ok_or(Refusal::NothingSelected)?, None, None),
         // 接口都没有的应用：复制也拿不到时，说不清是没选中还是不支持
-        Reading::Unsupported { try_copy: true } => (copy(app)?.ok_or(Refusal::Unsupported)?, None, None),
+        Reading::Unsupported { try_copy: true } => (copy(app, focus)?.ok_or(Refusal::Unsupported)?, None, None),
     };
-    let text = clean(&text);
-    // 只选中了符号：没有可翻译的内容
-    if !text.chars().any(char::is_alphanumeric) {
+    if text.trim().is_empty() {
         return Err(Refusal::NothingSelected);
     }
     let area = native.unwrap_or_else(|| cover_block(estimate(app, cursor.unwrap_or_default()), block));
-    Ok(Captured { text, area, native, pid })
+    let edit = att_selection::edit_target(&text);
+    if focus != crate::desktop::foreground_target() {
+        return Err(Refusal::Failed("读取时目标窗口已切换".into()));
+    }
+    Ok(Captured { text, area, native, pid, focus, edit })
 }
 
-fn copy(app: &AppHandle) -> Result<Option<String>, Refusal> {
-    crate::desktop::copy_selection_preserving(clipboard_owner(app)).map_err(Refusal::Failed)
+fn copy(app: &AppHandle, focus: Option<crate::desktop::FocusTarget>) -> Result<Option<String>, Refusal> {
+    let focus = focus.ok_or_else(|| Refusal::Failed("无法确认目标窗口，未复制".into()))?;
+    crate::desktop::copy_selection_preserving(clipboard_owner(app), focus).map_err(Refusal::Failed)
 }
 
 /// Windows 上放回剪贴板要用一个长期存在的窗口做所有者。
@@ -298,7 +322,7 @@ fn estimate(app: &AppHandle, cursor: (f64, f64)) -> Area {
 /// 复查用：系统接口此刻读到的文字与坐标。
 fn read_captured(probe: Option<(f64, f64)>) -> Option<(String, Option<Area>)> {
     match att_selection::read(probe) {
-        Reading::Selected { text, area, .. } => Some((clean(&text), area)),
+        Reading::Selected { text, area, .. } => Some((text, area)),
         _ => None,
     }
 }

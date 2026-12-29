@@ -5,6 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 mod asr;
+mod assistant;
 mod backup;
 mod clipboard;
 mod llm;
@@ -94,6 +95,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .merge(llm::routes())
         // 划词翻译（译文 / 解读 / 追问的流式请求）
         .merge(translate::routes())
+        .merge(assistant::routes())
         // 剪贴板历史
         .merge(clipboard::routes())
         // 本地文件转写
@@ -1106,7 +1108,7 @@ async fn model_service_stop(State(state): State<Arc<ServerState>>) -> Json<Value
 // ---- 提示词（内置只读：prompts/*.txt；自定义：data/custom_prompts.json） ----
 
 async fn prompts_list(State(state): State<Arc<ServerState>>) -> Json<Value> {
-    let presets = state.core.prompt_library().load_all();
+    let presets = state.core.enabled_presets();
     let settings = state.core.settings();
     // 设置里的默认预设已不存在（文件被删/改名）时回退内置默认，与 Python normalize 行为一致
     let default_id = settings
@@ -1174,16 +1176,9 @@ async fn prompts_set_default(
     let Some(preset_id) = body.get("preset_id").and_then(|v| v.as_str()).map(str::to_string) else {
         return Err(err(StatusCode::BAD_REQUEST, "preset_id 不能为空".into()));
     };
-    // 校验预设存在（内置或自定义）
-    if state.core.prompt_library().find(&preset_id).is_none() {
-        return Err(err(StatusCode::NOT_FOUND, "预设不存在".into()));
-    }
-    let result = state.core.update_settings(|settings| {
-        settings.default_preset_id = Some(preset_id.clone());
-        settings.last_used_preset_id = Some(preset_id.clone());
-    });
-    match result {
-        Ok(()) => Ok(Json(json!({ "status": "updated", "default_preset_id": preset_id }))),
+    match state.core.select_default_preset(&preset_id) {
+        Ok(Some(_)) => Ok(Json(json!({ "status": "updated", "default_preset_id": preset_id }))),
+        Ok(None) => Err(err(StatusCode::NOT_FOUND, "预设不存在或未启用".into())),
         Err(e) => {
             tracing::error!("保存默认预设失败: {e}");
             Err(err(StatusCode::INTERNAL_SERVER_ERROR, "无法保存默认预设".into()))

@@ -7,6 +7,7 @@
 
 use crate::captured_audio::{capture_channel, CapturedAudio, Pcm};
 use crate::desktop::FocusTarget;
+use crate::translate::assistant::{self, capture_rewrite, Target as RewriteTarget};
 use crate::typing::StreamTyping;
 use att_core::llm::cleaning;
 use att_core::llm::optimizer::{self, OptimizeEvent, OptimizeOutcome};
@@ -194,7 +195,20 @@ struct SessionOutcome {
     cancelled: bool,
 }
 
+/// 面板上的麦克风沿用当前会话，快捷键则并行保存按下时的目标和选区。
+enum AssistantVoice {
+    Panel,
+    Shortcut(tokio::task::JoinHandle<Result<assistant::Target, String>>),
+}
+
+enum VoiceControl {
+    Start,
+    Stop,
+    Cancel,
+}
+
 enum Cmd {
+    Voice(VoiceControl, oneshot::Sender<Result<(), String>>),
     Start,
     Stop,
     Cancel,
@@ -306,28 +320,32 @@ async fn keep_warm(config: doubao::DoubaoConfig, mut claim: oneshot::Receiver<Wa
 }
 
 /// 一次优化从哪来：决定提示词、结果要不要强制输出、收尾文案。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq)]
 enum OptimizeSource {
     /// 录音转写后的自动优化（默认预设，输出跟随「自动复制并粘贴」）
     Recording,
     /// 快捷键优化选中文本（「选中文本优化」预设，总是输回原处替换选区）
-    Selection,
+    Selection(RewriteTarget),
     /// 语音指令改写选中文本（固定模板，总是输回原处替换选区）
-    VoiceRewriteSelection { instruction: String, selection: String },
+    VoiceRewriteSelection { instruction: String, selection: RewriteTarget },
 }
 
 impl OptimizeSource {
     fn as_str(&self) -> &'static str {
         match self {
             OptimizeSource::Recording => "recording",
-            OptimizeSource::Selection => "selection",
+            OptimizeSource::Selection(_) => "selection",
             OptimizeSource::VoiceRewriteSelection { .. } => "voice_selection",
         }
     }
 
     /// 结果是否总是替换原选区（不看自动粘贴开关）。
     fn replaces_selection(&self) -> bool {
-        matches!(self, OptimizeSource::Selection | OptimizeSource::VoiceRewriteSelection { .. })
+        matches!(self, OptimizeSource::Selection(_) | OptimizeSource::VoiceRewriteSelection { .. })
+    }
+
+    fn stream_input(&self, auto_copy: bool) -> bool {
+        auto_copy && !self.replaces_selection()
     }
 }
 
@@ -373,7 +391,7 @@ struct Active {
     /// 由「按住录音」键开始：只有这种会话在松开时收尾；点按录音 / 界面按钮开始的会话不理会松开
     held: bool,
     /// 本次录音是「语音改写选中文本」且已复制到的选中文字；转写完成后走固定模板
-    voice_rewrite_selection: Option<String>,
+    voice_rewrite_selection: Option<RewriteTarget>,
     started: Instant,
     /// 停止录音的时刻（按住模式取真实松开那一刻）：记录里的「处理耗时」从这里算起，不含录音本身
     stopped_at: Option<Instant>,
@@ -554,6 +572,30 @@ fn record_hotkey_step(action: HotkeyAction, key_phase: KeyPhase, phase: Phase, h
     }
 }
 
+/// 语音操作必须有明确结束信号且识别完整。中间稿即使有字也不能据此执行。
+fn assistant_instruction<'a>(active: &Active, outcome: &'a SessionOutcome) -> Result<Option<&'a str>, &'static str> {
+    if active.user_cancelled {
+        return Ok(None);
+    }
+    if let Some(reason) = active.quiet_end {
+        return Err(reason);
+    }
+    if active.timed_out {
+        return Err("语音识别超时，未执行指令");
+    }
+    if outcome.cancelled || outcome.error.is_some() || active.stopped_at.is_none() {
+        return Err("语音识别未完成，未执行指令");
+    }
+    let text = outcome.text.trim();
+    if text.is_empty() || outcome.samples.len() as f64 / SAMPLE_RATE < MIN_DURATION_SECONDS {
+        return Err("没有识别到语音指令");
+    }
+    if missing_voice(&outcome.samples.chunks_from(0)).is_some() {
+        return Err(NO_VOICE_MESSAGE);
+    }
+    Ok(Some(text))
+}
+
 fn recording_state_uses_asr(state: &Value) -> bool {
     matches!(state.get("phase").and_then(Value::as_str), Some("connecting" | "recording" | "finalizing"))
 }
@@ -562,6 +604,7 @@ fn recording_state_uses_asr(state: &Value) -> bool {
 pub(crate) struct RecordingController {
     tx: mpsc::UnboundedSender<Cmd>,
     snapshot: Arc<Mutex<Value>>,
+    voice_snapshot: Arc<Mutex<Value>>,
     cancel_binding: CancelBinding,
     core: Arc<CoreState>,
 }
@@ -570,6 +613,7 @@ impl RecordingController {
     pub fn spawn(app: AppHandle, core: Arc<CoreState>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let snapshot = Arc::new(Mutex::new(json!({ "phase": "idle" })));
+        let voice_snapshot = Arc::new(Mutex::new(json!({ "phase": "idle", "message": "" })));
         let cancel_binding = CancelBinding::default();
         let controller_core = core.clone();
         let actor = Actor {
@@ -589,6 +633,8 @@ impl RecordingController {
             warm_failures: 0,
             warm_retry_at: None,
             snapshot: snapshot.clone(),
+            voice_snapshot: voice_snapshot.clone(),
+            voice: None,
         };
         tauri::async_runtime::spawn(actor.run(rx));
         let tick_tx = tx.clone();
@@ -598,7 +644,29 @@ impl RecordingController {
                 tokio::time::sleep(WARM_TICK).await;
             }
         });
-        Self { tx, snapshot, cancel_binding, core: controller_core }
+        Self { tx, snapshot, voice_snapshot, cancel_binding, core: controller_core }
+    }
+
+    async fn assistant_voice(&self, control: VoiceControl) -> Result<(), String> {
+        let (reply, result) = oneshot::channel();
+        self.tx.send(Cmd::Voice(control, reply)).map_err(|_| "录音服务不可用")?;
+        result.await.map_err(|_| "录音服务不可用")?
+    }
+
+    pub async fn start_assistant_voice(&self) -> Result<(), String> {
+        self.assistant_voice(VoiceControl::Start).await
+    }
+
+    pub async fn stop_assistant_voice(&self) -> Result<(), String> {
+        self.assistant_voice(VoiceControl::Stop).await
+    }
+
+    pub async fn cancel_assistant_voice(&self) -> Result<(), String> {
+        self.assistant_voice(VoiceControl::Cancel).await
+    }
+
+    pub fn assistant_voice_state(&self) -> Value {
+        self.voice_snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn start(&self) {
@@ -637,7 +705,7 @@ impl RecordingController {
     ///
     /// LLM 自动优化阶段已经拿到转写正文，不再占用本地 ASR 模型，因此允许空闲回收。
     pub fn is_using_asr(&self) -> bool {
-        recording_state_uses_asr(&self.state())
+        self.core.is_recording_active()
     }
 }
 
@@ -663,14 +731,22 @@ struct Actor {
     warm_failures: u32,
     warm_retry_at: Option<Instant>,
     snapshot: Arc<Mutex<Value>>,
+    voice_snapshot: Arc<Mutex<Value>>,
+    voice: Option<AssistantVoice>,
 }
 
 impl Actor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         while let Some(cmd) = rx.recv().await {
             match cmd {
+                Cmd::Voice(control, reply) => {
+                    let result = self.control_voice(control).await;
+                    let _ = reply.send(result);
+                }
                 Cmd::Start => {
-                    if !self.core.backup_maintenance_active() {
+                    if self.voice.is_some() {
+                        crate::floating::nudge(&self.app);
+                    } else if !self.core.backup_maintenance_active() {
                         self.start(false).await;
                     }
                 }
@@ -822,7 +898,76 @@ impl Actor {
         self.cancel_binding.set_modifiers(cancel_binding_modifiers(phase, self.cancel_modifiers));
     }
 
+    /// 助手指令不进入听写页面、剪贴板或历史。快照不保存指令正文，重挂载不会重放。
+    fn emit_voice(&self, panel: bool, phase: &str, message: &str, instruction: Option<&str>) {
+        let mut payload = json!({ "phase": phase, "mode": "single", "message": message });
+        self.core.set_recording_active(recording_state_uses_asr(&payload));
+        match crate::floating::from_recording_state(&payload) {
+            Some((state, show)) => crate::floating::update(&self.app, state, show),
+            None => crate::floating::hide(&self.app),
+        }
+        if !panel {
+            return;
+        }
+        *self.voice_snapshot.lock().unwrap_or_else(|e| e.into_inner()) =
+            if phase == "done" { json!({ "phase": "idle", "message": "" }) } else { payload.clone() };
+        if let Some(text) = instruction {
+            payload["text"] = json!(text);
+        }
+        let _ = self.app.emit_to(crate::translate::panel::LABEL, "assistant:voice", payload);
+    }
+
+    async fn control_voice(&mut self, control: VoiceControl) -> Result<(), String> {
+        match control {
+            VoiceControl::Start => self.begin_assistant_voice(false).await,
+            VoiceControl::Stop if matches!(self.voice, Some(AssistantVoice::Panel)) => {
+                self.stop("正在识别指令");
+                Ok(())
+            }
+            VoiceControl::Stop => Err("当前没有面板语音指令".into()),
+            VoiceControl::Cancel => {
+                if matches!(self.voice, Some(AssistantVoice::Panel)) {
+                    self.cancel();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn begin_assistant_voice(&mut self, held: bool) -> Result<(), String> {
+        if self.phase != Phase::Idle {
+            crate::floating::nudge(&self.app);
+            return Err("正在录音或处理中，请稍后再试".into());
+        }
+        if self.core.backup_maintenance_active() {
+            return Err("备份或恢复期间无法录音".into());
+        }
+        if !self.core.read_settings(|s| s.assistant.enabled) {
+            return Err("请先启用助手".into());
+        }
+        self.voice = Some(if held {
+            let app = self.app.clone();
+            AssistantVoice::Shortcut(tokio::task::spawn_blocking(move || assistant::capture_voice(&app)))
+        } else {
+            AssistantVoice::Panel
+        });
+        self.start(held).await;
+        if !held && self.voice.is_none() {
+            let state = self.voice_snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            return Err(state["message"].as_str().unwrap_or("录音无法开始").to_owned());
+        }
+        Ok(())
+    }
+
     fn emit_state(&self, phase: &str, extra: Value) {
+        if let Some(voice) = self.voice.as_ref() {
+            return self.emit_voice(
+                matches!(voice, AssistantVoice::Panel),
+                phase,
+                extra["message"].as_str().unwrap_or_default(),
+                None,
+            );
+        }
         // 删除模型要拒绝正在录音的场景（建连、录音、收尾都算），由数据面读取
         self.core.set_recording_active(matches!(phase, "connecting" | "recording" | "finalizing"));
         let mode = self.active.as_ref().map(|a| a.mode.as_str()).unwrap_or("streaming");
@@ -867,6 +1012,25 @@ impl Actor {
     }
 
     async fn on_hotkey(&mut self, action: HotkeyAction, key_phase: KeyPhase) {
+        if action == HotkeyAction::AssistantVoice {
+            match key_phase {
+                KeyPhase::Pressed if matches!(self.voice, Some(AssistantVoice::Shortcut(_))) => {
+                    self.resume_released();
+                }
+                KeyPhase::Pressed => {
+                    let _ = self.begin_assistant_voice(true).await;
+                }
+                KeyPhase::Released if matches!(self.voice, Some(AssistantVoice::Shortcut(_))) => {
+                    self.release_after_grace()
+                }
+                KeyPhase::Released => {}
+            }
+            return;
+        }
+        if self.voice.is_some() {
+            // 只有本次语音指令自己的松开事件能收尾，禁用跨动作接着录。
+            return;
+        }
         if action == HotkeyAction::RewriteSelection {
             if key_phase == KeyPhase::Pressed {
                 self.rewrite_selection().await;
@@ -971,8 +1135,6 @@ impl Actor {
             tracing::info!("{:?} 中按下优化选中文本，忽略", self.phase);
             return crate::floating::nudge(&self.app);
         }
-        // 选区所在的原始应用：优化流式输出时若焦点已经切走，不能再把改写结果打进新窗口。
-        let focus_target = crate::desktop::foreground_target();
         if !att_hotkey::listener::suppresses_keys() {
             // 只读监听（启动时没有「辅助功能」权限）：快捷键的主键已经送进前台应用、替换掉了选区，再复制只会拿到错的内容
             return self.emit_state(
@@ -984,11 +1146,12 @@ impl Actor {
             return self
                 .emit_state("error", json!({ "message": "优化选中文本需要 LLM 模型：请先在 设置 → LLM 服务 中添加" }));
         }
-        let selection = tokio::task::spawn_blocking(crate::desktop::copy_selection)
+        let app = self.app.clone();
+        let selection = tokio::task::spawn_blocking(move || capture_rewrite(&app))
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
-        let text = match selection {
-            Ok(Some(text)) => text,
+        let target = match selection {
+            Ok(Some(target)) => target,
             Ok(None) => {
                 return self
                     .emit_state("error", json!({ "message": "没有读到选中的文字：先选中要优化的文本再按快捷键" }))
@@ -998,6 +1161,7 @@ impl Actor {
                 return self.emit_state("error", json!({ "message": message }));
             }
         };
+        let text = target.text.clone();
         tracing::info!("优化选中文本（{} 字）", text.chars().count());
         let record = self
             .save_record(&Pcm::default(), 0.0, None, Record { raw_text: Some(text.clone()), ..Default::default() })
@@ -1005,7 +1169,7 @@ impl Actor {
         let Some(record_id) = record.get("id").and_then(Value::as_str).map(str::to_string) else {
             return self.emit_state("error", json!({ "message": "保存记录失败，未开始优化" }));
         };
-        self.begin_optimization(Mode::Batch, record_id, text, record, OptimizeSource::Selection, focus_target);
+        self.begin_optimization(Mode::Batch, record_id, text, record, OptimizeSource::Selection(target), None);
     }
 
     /// 语音改写选中文本：先复制选区（不等待用户松开按键），再开始按住录音。
@@ -1027,11 +1191,12 @@ impl Actor {
                 json!({ "message": "语音改写选中文本需要 LLM 模型：请先在 设置 → LLM 服务 中添加" }),
             );
         }
-        let selection = tokio::task::spawn_blocking(crate::desktop::copy_selection_while_shortcut_held)
+        let app = self.app.clone();
+        let selection = tokio::task::spawn_blocking(move || capture_rewrite(&app))
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
-        let text = match selection {
-            Ok(Some(text)) => text,
+        let target = match selection {
+            Ok(Some(target)) => target,
             Ok(None) => {
                 return self.emit_state("error", json!({ "message": "请先选中要改写的文字，再按住快捷键说出改写要求" }))
             }
@@ -1040,11 +1205,15 @@ impl Actor {
                 return self.emit_state("error", json!({ "message": message }));
             }
         };
-        tracing::info!("语音改写选中文本（{} 字），开始收音", text.chars().count());
-        self.start_with(true, Some(text)).await;
+        tracing::info!("语音改写选中文本（{} 字），开始收音", target.text.chars().count());
+        self.start_with(true, Some(target)).await;
     }
 
     fn fail_start(&mut self, message: String) {
+        if let Some(voice) = self.voice.take() {
+            self.set_phase(Phase::Idle);
+            return self.emit_voice(matches!(voice, AssistantVoice::Panel), "error", &message, None);
+        }
         tracing::warn!("录音无法开始: {message}");
         if let Some(active) = self.active.as_ref().filter(|_| self.phase == Phase::Finalizing) {
             if !continued_from_nothing(active) {
@@ -1071,7 +1240,7 @@ impl Actor {
     }
 
     /// 录音统一入口；`voice_rewrite_selection` 有值时强制单段识别，并在转写后走语音改写模板。
-    async fn start_with(&mut self, held: bool, voice_rewrite_selection: Option<String>) {
+    async fn start_with(&mut self, held: bool, voice_rewrite_selection: Option<RewriteTarget>) {
         if self.phase == Phase::Optimizing {
             // 流式：允许开始新录音；单段：优化期间保持「处理中」，吞掉。
             // 此时先不接管上一段优化，等新录音确认打开麦克风后再切到 Idle。
@@ -1110,13 +1279,20 @@ impl Actor {
         } else {
             None
         };
-        self.cancel_modifiers = if held { start_cancel_modifiers(&settings, voice_rewrite) } else { ModSet::default() };
+        let assistant_voice = self.voice.is_some();
+        self.cancel_modifiers = if !held {
+            ModSet::default()
+        } else if assistant_voice {
+            settings.binding_of(HotkeyAction::AssistantVoice).map(|b| b.modifiers).unwrap_or_default()
+        } else {
+            start_cancel_modifiers(&settings, voice_rewrite)
+        };
         // 本地引擎不在这里等模型加载（只校验文件并在后台预加载），录音按下即开始，推理时再等加载完成
         let engine = match stt::Engine::resolve(&self.core) {
             Ok(engine) => engine,
             Err(message) => return self.fail_start(message),
         };
-        let mode = if voice_rewrite {
+        let mode = if voice_rewrite || assistant_voice {
             // 改写要求是一句短话，等松开后一次性识别最稳，也避免流式中间结果影响提示词
             Mode::Batch
         } else {
@@ -1256,7 +1432,17 @@ impl Actor {
             }
             Mode::Batch => {
                 self.set_phase(Phase::Recording);
-                let message = if voice_rewrite { "请说出改写要求，松开结束" } else { "正在录音" };
+                let message = if assistant_voice {
+                    if held {
+                        "请说出助手指令，松开结束"
+                    } else {
+                        "请说出助手指令"
+                    }
+                } else if voice_rewrite {
+                    "请说出改写要求，松开结束"
+                } else {
+                    "正在录音"
+                };
                 self.emit_state("recording", json!({ "message": message }));
                 tauri::async_runtime::spawn(batch_task(id, engine, language, captured, cancel_rx, tx));
             }
@@ -1464,6 +1650,37 @@ impl Actor {
         self.arm_watchdog(id, None);
     }
 
+    async fn finish_assistant_voice(&self, voice: AssistantVoice, active: &Active, outcome: SessionOutcome) {
+        let panel = matches!(voice, AssistantVoice::Panel);
+        let text = match assistant_instruction(active, &outcome) {
+            Ok(None) => return self.emit_voice(panel, "idle", "已取消语音指令", None),
+            Err(message) => return self.emit_voice(panel, "error", message, None),
+            Ok(Some(text)) => text.to_owned(),
+        };
+        if !self.core.read_settings(|s| s.assistant.enabled) {
+            return self.emit_voice(panel, "error", "助手已关闭，未执行指令", None);
+        }
+        match voice {
+            AssistantVoice::Panel => self.emit_voice(panel, "done", "已识别指令", Some(&text)),
+            AssistantVoice::Shortcut(capture) => {
+                let result = match capture.await {
+                    Ok(Ok(target)) => {
+                        let app = self.app.clone();
+                        tokio::task::spawn_blocking(move || assistant::open_voice(&app, target, text))
+                            .await
+                            .unwrap_or_else(|_| Err("无法打开助手".into()))
+                    }
+                    Ok(Err(message)) => Err(message),
+                    Err(_) => Err("无法读取指令目标".into()),
+                };
+                match result {
+                    Ok(()) => self.emit_voice(panel, "idle", "", None),
+                    Err(message) => self.emit_voice(panel, "error", &message, None),
+                }
+            }
+        }
+    }
+
     async fn finish(&mut self, mut outcome: SessionOutcome) {
         let Some(mut active) = self.active.take() else { return };
         if let Some(capture) = active.capture.take() {
@@ -1479,6 +1696,10 @@ impl Actor {
             restore_output().await;
         }
         self.set_phase(Phase::Idle);
+        if let Some(voice) = self.voice.take() {
+            // 在任何保存、优化、自动输出逻辑之前分流，包括取消、超时和识别失败。
+            return self.finish_assistant_voice(voice, &active, outcome).await;
+        }
         // 让 emit_state 仍能带上本次模式
         let mode = active.mode;
         let (mut quiet_end, timed_out) = (active.quiet_end, active.timed_out);
@@ -1495,7 +1716,7 @@ impl Actor {
         self.active = Some(Active { capture: None, cancel: None, ..active });
         let duration = outcome.samples.len() as f64 / SAMPLE_RATE;
         let record_text = || match &voice_rewrite_selection {
-            Some(selection) => compose_voice_rewrite_raw_text(&outcome.text, selection),
+            Some(selection) => compose_voice_rewrite_raw_text(&outcome.text, &selection.text),
             None => outcome.text.clone(),
         };
         if let (true, Some(reason)) = (outcome.cancelled, quiet_end) {
@@ -1627,7 +1848,7 @@ impl Actor {
                 self.active = None;
                 return;
             }
-            let (copied, pasted, copy_error) = self.auto_copy(&outcome.text, false, focus_target).await;
+            let (copied, pasted, copy_error) = self.auto_copy(&outcome.text, focus_target).await;
             self.emit_state(
                 "completed",
                 json!({
@@ -1645,7 +1866,7 @@ impl Actor {
     }
 
     /// 进入 Optimizing：优化在独立任务里跑（不阻塞 Actor 处理新命令），增量直接推给前端与悬浮窗，
-    /// 开启自动输出时（优化选中文本则总是）同时流式打进录音开始时的目标输入框。
+    /// 普通听写可流式输入；选区改写只能在完整生成、重新校验后一次性替换。
     fn begin_optimization(
         &mut self,
         mode: Mode,
@@ -1659,21 +1880,21 @@ impl Actor {
         let detached = Arc::new(AtomicBool::new(false));
         let typing_halt = Arc::new(AtomicBool::new(false));
         let settings = self.core.settings();
-        let output = source.replaces_selection() || settings.auto_copy_to_clipboard;
+        let output = source.stream_input(settings.auto_copy_to_clipboard);
         let mut typing = output.then(|| StreamTyping::spawn(typing_halt.clone(), focus_target));
         let preset_id = match &source {
             OptimizeSource::Recording => None,
-            OptimizeSource::Selection => settings.rewrite_preset_id.clone(),
+            OptimizeSource::Selection(_) => settings.rewrite_preset_id.clone(),
             OptimizeSource::VoiceRewriteSelection { .. } => None,
         };
         let message = match &source {
             OptimizeSource::Recording => "转写完成，正在优化",
-            OptimizeSource::Selection => "正在优化选中文本",
+            OptimizeSource::Selection(_) => "正在优化选中文本",
             OptimizeSource::VoiceRewriteSelection { .. } => "正在按语音要求改写选中文本",
         };
         let voice_rewrite = match &source {
             OptimizeSource::VoiceRewriteSelection { instruction, selection } => {
-                Some((instruction.clone(), selection.clone()))
+                Some((instruction.clone(), selection.text.clone()))
             }
             _ => None,
         };
@@ -1744,9 +1965,15 @@ impl Actor {
         };
         crate::tray::refresh(&self.app);
         let replace_selection = pending.source.replaces_selection();
+        // 用户取消与上游成功可能同时到达，已收到取消时不再替换选区。
+        let outcome = if replace_selection && pending.typing_halt.load(Ordering::SeqCst) {
+            OptimizeOutcome::Cancelled
+        } else {
+            outcome
+        };
         let voice_rewrite = matches!(pending.source, OptimizeSource::VoiceRewriteSelection { .. });
         let original_text = match &pending.source {
-            OptimizeSource::VoiceRewriteSelection { selection, .. } => selection.clone(),
+            OptimizeSource::VoiceRewriteSelection { selection, .. } => selection.text.clone(),
             _ => pending.raw_text.clone(),
         };
         let (final_text, optimized, optimize_error, base_message) = match (&outcome, replace_selection) {
@@ -1780,22 +2007,36 @@ impl Actor {
         }
 
         self.set_phase(Phase::Idle);
-        // 取消优化后不粘贴，已打出的字保留。
-        // 优化选中文本时已打出的字替换掉了选区：把原文放进剪贴板，用户能贴回去
         let (copied, pasted, copy_error) = if cancelled {
-            let typed_any = typing.as_ref().is_some_and(|t| !t.typed().is_empty());
             abort_typing(typing).await;
-            let copied = replace_selection && typed_any && copy_to_clipboard(&original_text).await;
-            (copied, false, None)
+            (false, false, None)
         } else {
             self.deliver(&final_text, optimized, typing, &pending.source, pending.focus_target).await
+        };
+        let preview = replace_selection && optimized && !pasted;
+        let message = if preview {
+            let shown = match &pending.source {
+                OptimizeSource::Selection(target) => target.preview_result(&self.app, "优化选中文本", &final_text),
+                OptimizeSource::VoiceRewriteSelection { selection, instruction } => {
+                    selection.preview_result(&self.app, instruction, &final_text)
+                }
+                OptimizeSource::Recording => false,
+            };
+            if shown {
+                "未替换原文，已在助手窗口预览".to_string()
+            } else {
+                "无法确认原选区可写，未替换。请到记录集查看结果".to_string()
+            }
+        } else {
+            base_message
         };
         self.emit_state(
             "completed",
             json!({
                 "mode": pending.mode.as_str(),
                 "source": pending.source.as_str(),
-                "message": base_message,
+                "message": message,
+                "degraded": preview,
                 "text": final_text,
                 "raw_text": pending.raw_text,
                 "record": record,
@@ -1863,7 +2104,7 @@ impl Actor {
 
     /// 输出优化收尾的文本。流式输入打出过内容：成功则补齐到最终文本，失败则停在已打出的部分；
     /// 两种情况都把最终文本（失败时为原文）放进剪贴板。一个字都没打出（未授权 / 失败在首字前）：退回整段粘贴。
-    /// 优化选中文本不看自动粘贴开关（输回原处就是这个功能本身）；失败且一个字没打出时什么都不做，选区原样留着。
+    /// 选区改写不看自动粘贴开关，失败或位置不可验证时不输出。
     async fn deliver(
         &self,
         final_text: &str,
@@ -1872,15 +2113,26 @@ impl Actor {
         source: &OptimizeSource,
         focus_target: Option<FocusTarget>,
     ) -> (bool, bool, Option<String>) {
-        let force = source.replaces_selection();
-        let Some(typing) = typing else { return self.auto_copy(final_text, force, focus_target).await };
+        if let OptimizeSource::Selection(target) | OptimizeSource::VoiceRewriteSelection { selection: target, .. } =
+            source
+        {
+            if !optimized || final_text.trim().is_empty() {
+                return (false, false, None);
+            }
+            let app = self.app.clone();
+            let target = target.clone();
+            let text = final_text.to_string();
+            return match tokio::task::spawn_blocking(move || target.replace(&app, &text)).await {
+                Ok(Ok(())) => (true, true, None),
+                Ok(Err(message)) => (false, false, Some(message)),
+                Err(_) => (false, false, Some("未能写入，请在记录集中查看结果".into())),
+            };
+        }
+        let Some(typing) = typing else { return self.auto_copy(final_text, focus_target).await };
         let typed_any = !typing.typed().is_empty();
         if !typed_any && !optimized {
             abort_typing(Some(typing)).await;
-            if force {
-                return (false, false, None);
-            }
-            return self.auto_copy(final_text, force, focus_target).await;
+            return self.auto_copy(final_text, focus_target).await;
         }
         let text = final_text.to_string();
         let result = tokio::task::spawn_blocking(move || {
@@ -1895,7 +2147,7 @@ impl Actor {
             }
             Ok((Err(error), _)) if !typed_any => {
                 tracing::warn!("流式输入不可用，改为整段粘贴: {error}");
-                self.auto_copy(final_text, force, focus_target).await
+                self.auto_copy(final_text, focus_target).await
             }
             Ok((Err(error), copied)) => {
                 tracing::warn!("流式输入中断: {error}");
@@ -1910,15 +2162,10 @@ impl Actor {
         }
     }
 
-    /// 自动复制并粘贴到录音开始时的目标窗口（设置 auto_copy_to_clipboard；`force` 时不看开关）。
+    /// 自动复制并粘贴到录音开始时的目标窗口（设置 auto_copy_to_clipboard）。
     /// 目标窗口已不是前台时只写剪贴板，不发送粘贴，避免把文本打进用户后来切到的输入框。
-    async fn auto_copy(
-        &self,
-        text: &str,
-        force: bool,
-        focus_target: Option<FocusTarget>,
-    ) -> (bool, bool, Option<String>) {
-        if !force && !self.core.settings().auto_copy_to_clipboard {
+    async fn auto_copy(&self, text: &str, focus_target: Option<FocusTarget>) -> (bool, bool, Option<String>) {
+        if !self.core.settings().auto_copy_to_clipboard {
             return (false, false, None);
         }
         let text = text.to_string();
@@ -2077,12 +2324,6 @@ fn finalize_budget_for_provider(
         },
     };
     engine + WATCHDOG_SLACK
-}
-
-/// 只写剪贴板（不粘贴）；返回是否写入成功。
-async fn copy_to_clipboard(text: &str) -> bool {
-    let text = text.to_string();
-    matches!(tokio::task::spawn_blocking(move || crate::desktop::write_clipboard(&text)).await, Ok(Ok(())))
 }
 
 /// 流式输入立即停手（丢弃未发出的按键）。
@@ -3178,6 +3419,7 @@ async fn multi_task(
 
 #[cfg(test)]
 mod tests {
+    use super::assistant_instruction;
     use super::recording_state_uses_asr;
     use super::voice_rewrite_can_resume;
     use super::OutputMute;
@@ -4326,6 +4568,30 @@ mod tests {
     }
 
     #[test]
+    fn 助手只接受明确结束且完整的语音指令() {
+        let mut active = finalizing(7, "");
+        let mut outcome = SessionOutcome {
+            samples: pcm(&voiced_second()),
+            text: " 帮我总结  ".into(),
+            error: None,
+            cancelled: false,
+        };
+        assert!(assistant_instruction(&active, &outcome).is_err(), "设备自行中断");
+        active.stopped_at = Some(Instant::now());
+        assert_eq!(assistant_instruction(&active, &outcome), Ok(Some("帮我总结")));
+        outcome.error = Some("转写不完整".into());
+        assert!(assistant_instruction(&active, &outcome).is_err());
+        outcome.error = None;
+        active.timed_out = true;
+        assert!(assistant_instruction(&active, &outcome).is_err());
+        active.timed_out = false;
+        outcome.samples = pcm(&vec![0; 16000]);
+        assert!(assistant_instruction(&active, &outcome).is_err());
+        active.user_cancelled = true;
+        assert_eq!(assistant_instruction(&active, &outcome), Ok(None));
+    }
+
+    #[test]
     fn 接着录_几截按先后拼成一段_误触的那截不计入() {
         let merged = merge_outcomes([
             part(3, "看看这两个需求。", None, false),
@@ -4378,8 +4644,21 @@ mod tests {
         wetype.asr.provider = "wetype_asr";
         assert!(!can_continue(&wetype), "输入法里同时只能有一场流式会话");
         let mut rewrite = finalizing(1, "你好");
-        rewrite.voice_rewrite_selection = Some("原文".into());
+        rewrite.voice_rewrite_selection = Some(super::RewriteTarget::preview("原文"));
         assert!(!can_continue(&rewrite));
+    }
+
+    #[test]
+    fn 只有普通听写能流式写入输入框() {
+        use super::{OptimizeSource, RewriteTarget};
+        let target = RewriteTarget::preview("  x\r\n");
+        let selection = OptimizeSource::Selection(target.clone());
+        let voice = OptimizeSource::VoiceRewriteSelection { instruction: "改写".into(), selection: target };
+        for auto in [false, true] {
+            assert_eq!(OptimizeSource::Recording.stream_input(auto), auto);
+            assert!(!selection.stream_input(auto));
+            assert!(!voice.stream_input(auto));
+        }
     }
 
     #[test]
