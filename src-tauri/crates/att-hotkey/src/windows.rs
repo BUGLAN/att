@@ -125,14 +125,24 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         }
                     });
                     if let Some(modifiers) = modifiers {
-                        shared.on_modifiers(modifiers, Source::Modifiers);
+                        if down {
+                            shared.on_physical_modifiers(modifiers, Source::Modifiers, is_down);
+                        } else {
+                            shared.on_modifiers(modifiers, Source::Modifiers);
+                        }
                     }
                 } else {
                     // 非修饰键事件也顺带校正一次修饰键（与 macOS 每个事件带完整 flags 对齐）
                     let sampled_modifiers =
                         crate::with_synthetic_window(|synthetic, _| (!synthetic).then(|| modifiers_with(None)));
                     if let Some(modifiers) = sampled_modifiers {
-                        shared.on_modifiers(modifiers, Source::Key);
+                        if down && !modifiers.is_empty() {
+                            // 修饰键按住期间也可能漏收普通键松开。当前事件尚未反映在系统键态中，
+                            // 它由下面的 on_key 处理，校正时只检查之前按下的其他键。
+                            shared.on_physical_modifiers(modifiers, Source::Key, |raw| raw == vk || is_down(raw));
+                        } else {
+                            shared.on_modifiers(modifiers, Source::Key);
+                        }
                     }
                     let hid = hid_from_key(vk);
                     if shared.on_key(vk, hid, down) {

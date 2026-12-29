@@ -11,16 +11,14 @@
 
 use crate::{HotkeyAction, HotkeySpec, KeyPhase};
 use att_core::settings::hotkey::ModSet;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Default)]
 pub struct Matcher {
     spec: Option<HotkeySpec>,
     mods: ModSet,
-    /// 当前按下的非修饰键（平台原始键码）
-    keys: BTreeSet<u32>,
-    /// 当前按下且能映射到 HID 的非修饰键
-    hid_keys: BTreeSet<u16>,
+    /// 按下的非修饰键：原始键码 → 可选 HID。校正时两者一起删除。
+    keys: BTreeMap<u32, Option<u16>>,
     latched: bool,
 }
 
@@ -65,20 +63,26 @@ impl Matcher {
 
     pub fn on_key(&mut self, raw: u32, hid: Option<u16>, down: bool) -> Option<KeyPhase> {
         if down {
-            self.keys.insert(raw);
-            if let Some(hid) = hid {
-                self.hid_keys.insert(hid);
-            }
+            self.keys.insert(raw, hid);
         } else {
             self.keys.remove(&raw);
-            if let Some(hid) = hid {
-                self.hid_keys.remove(&hid);
-            }
         }
         self.refresh()
     }
 
-    /// 物理键态重同步（防粘滞）：修饰键以系统真实状态为准，非修饰键全部视为已松开。
+    /// Windows 漏收松键时，下一次匹配前剔除残留键。吞掉的主键不一定出现在系统键态里，
+    /// 所以锁存中的动作仍由正常松键或修饰键校正解除。清理本身不单独触发动作。
+    #[cfg(any(windows, test))]
+    pub(crate) fn prune_released_keys(&mut self, is_down: impl Fn(u32) -> bool) -> usize {
+        if self.latched {
+            return 0;
+        }
+        let before = self.keys.len();
+        self.keys.retain(|&raw, _| is_down(raw));
+        before - self.keys.len()
+    }
+
+    /// 锁存期间校正修饰键；带主键的组合失配时一并清空普通键。
     pub fn resync(&mut self, physical_mods: ModSet) -> Option<KeyPhase> {
         if !self.latched {
             return None;
@@ -89,7 +93,6 @@ impl Matcher {
         };
         if spec.hid_key.is_some() && physical_mods != spec.modifiers {
             self.keys.clear();
-            self.hid_keys.clear();
         }
         self.refresh()
     }
@@ -107,8 +110,10 @@ impl Matcher {
         match spec.hid_key {
             None => self.keys.is_empty(),
             // 内部取消键要在按住录音主键（如 ⌘⇧R）时也能按 Esc：只要求 Esc 按着，其他非修饰键不参与判断。
-            Some(key) if spec.action == HotkeyAction::CancelRecording => self.hid_keys.contains(&key),
-            Some(key) => self.keys.len() == 1 && self.hid_keys.len() == 1 && self.hid_keys.contains(&key),
+            Some(key) if spec.action == HotkeyAction::CancelRecording => {
+                self.keys.values().any(|&hid| hid == Some(key))
+            }
+            Some(key) => self.keys.len() == 1 && self.keys.values().next() == Some(&Some(key)),
         }
     }
 
@@ -256,6 +261,21 @@ mod tests {
         assert_eq!(with_f7.on_key(VK_V, v, true), None);
         assert_eq!(with_f7.other_keys(), 2);
         assert!(!with_f7.is_latched(), "按着的额外 F7 仍计作普通键");
+    }
+
+    #[test]
+    fn 校正只移除已松开的键_仍按着第三个键时不触发() {
+        let alt = ModSet::new(false, true, false, false);
+        let mut m = Matcher::default();
+        m.set_spec(spec(alt, Some('v')));
+        m.on_key(0x56, hid_from_char('v'), true);
+        m.on_key(0x76, None, true);
+        assert_eq!(m.prune_released_keys(|vk| vk == 0x76), 1);
+        assert_eq!(m.on_modifiers(alt), None, "残留的 V 不能让单按 Alt 触发");
+        assert_eq!(m.on_key(0x56, hid_from_char('v'), true), None, "F7 仍然按着");
+        assert_eq!(m.on_key(0x56, hid_from_char('v'), false), None);
+        assert_eq!(m.prune_released_keys(|_| false), 1);
+        assert_eq!(m.on_key(0x56, hid_from_char('v'), true), Some(KeyPhase::Pressed));
     }
 
     #[test]

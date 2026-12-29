@@ -105,7 +105,7 @@ impl Shared {
         &self,
         source: Source,
         owns_hid: Option<u16>,
-        step: impl Fn(&mut Matcher) -> Option<KeyPhase>,
+        mut step: impl FnMut(&mut Matcher) -> Option<KeyPhase>,
     ) -> bool {
         let specs = (self.bindings)();
         let mut fired = Vec::new();
@@ -146,6 +146,18 @@ impl Shared {
 
     pub fn on_modifiers(&self, mods: ModSet, source: Source) {
         self.with_matchers(source, None, |m| m.on_modifiers(mods));
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn on_physical_modifiers(&self, mods: ModSet, source: Source, is_down: impl Fn(u32) -> bool) {
+        let mut removed = 0;
+        self.with_matchers(source, None, |m| {
+            removed = removed.max(m.prune_released_keys(&is_down));
+            m.on_modifiers(mods)
+        });
+        if removed > 0 {
+            tracing::debug!(removed, "热键校正：清理已松开的普通键");
+        }
     }
 
     /// 返回 true 表示这次按键属于某个快捷键，平台钩子应当吞掉它（不再送给前台应用）。
@@ -249,6 +261,45 @@ mod tests {
         assert_eq!(
             *fired.lock().unwrap(),
             vec![(HotkeyAction::Record, KeyPhase::Pressed), (HotkeyAction::Record, KeyPhase::Released)]
+        );
+    }
+
+    #[test]
+    fn 漏收普通键松开后_下次按_alt_v_和纯修饰键都能恢复() {
+        let alt = ModSet::new(false, true, false, false);
+        let win_alt = ModSet::new(false, true, false, true);
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        let sink_log = fired.clone();
+        let shared = Shared {
+            matchers: Mutex::new(BTreeMap::new()),
+            bindings: Arc::new(move || {
+                Arc::new(vec![
+                    spec(HotkeyAction::ClipboardPanel, alt, Some('v')),
+                    spec(HotkeyAction::Record, win_alt, None),
+                ])
+            }),
+            sink: Arc::new(move |action, phase| sink_log.lock().unwrap().push((action, phase))),
+        };
+        let v = hid_from_char('v');
+        // 普通字母和未映射的功能键均漏收松开。旧逻辑一直认为有第三个键按着。
+        shared.on_key(0x4c, hid_from_char('l'), true);
+        shared.on_key(0x76, None, true);
+        shared.on_physical_modifiers(alt, Source::Modifiers, |_| false);
+        assert!(shared.on_key(0x56, v, true));
+        // 主键被钩子吞掉后系统可能查不到它，自动重复仍须吞键且不重复触发。
+        shared.on_physical_modifiers(alt, Source::Key, |_| false);
+        assert!(shared.on_key(0x56, v, true));
+        assert!(shared.on_key(0x56, v, false));
+        shared.on_modifiers(ModSet::default(), Source::Modifiers);
+        shared.on_key(0x76, None, true);
+        shared.on_physical_modifiers(win_alt, Source::Modifiers, |_| false);
+        assert_eq!(
+            *fired.lock().unwrap(),
+            vec![
+                (HotkeyAction::ClipboardPanel, KeyPhase::Pressed),
+                (HotkeyAction::ClipboardPanel, KeyPhase::Released),
+                (HotkeyAction::Record, KeyPhase::Pressed),
+            ]
         );
     }
 
