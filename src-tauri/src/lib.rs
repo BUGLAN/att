@@ -376,6 +376,7 @@ pub fn run() {
             commands::translate_panel_reset_position,
             commands::get_translate_icon_view,
             commands::translate_icon_click,
+            commands::translate_icon_rendered,
             commands::list_running_apps,
             commands::set_tray_icon,
             commands::update_tray_menu,

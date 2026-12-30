@@ -1,6 +1,6 @@
 <template>
   <!-- 划词图标与短提示共用这个窗口：view 由桌面端推送，悬停也由桌面端按系统光标判断 -->
-  <div v-if="view?.kind === 'icon'" class="chip-row" :class="`is-${view.side}`">
+  <div v-if="view?.kind === 'icon'" ref="row" class="chip-row" :class="`is-${view.side}`">
     <div v-if="view.toolbar" class="chip-toolbar" role="toolbar" aria-label="处理选中文字">
       <button
         v-for="(skill, i) in toolbar"
@@ -29,11 +29,23 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useElectron } from '@/composables/useElectron'
 
 const { translateIcon } = useElectron()
 const view = ref(null)
+const row = ref(null)
+
+// 只回报本次视图是否完成布局，不发送文本、坐标或模型信息。
+watch(view, (next, _, cleanup) => {
+  if (next?.kind !== 'icon') return
+  const frame = requestAnimationFrame(() => {
+    const box = row.value?.querySelector('button')?.getBoundingClientRect()
+    translateIcon.rendered(next.sequence, !document.hidden, Boolean(box?.width && box?.height))
+      .catch(() => console.warn('[划词] 图标布局回执失败'))
+  })
+  cleanup(() => cancelAnimationFrame(frame))
+}, { flush: 'post' })
 const hovered = ref(false)
 const index = ref(-1)
 const toolbar = computed(() => [...(view.value.skills || []), { id: '', name: '更多' }])

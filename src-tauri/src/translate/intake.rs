@@ -67,19 +67,31 @@ pub(super) struct Offer {
 }
 
 impl Offer {
-    pub fn valid(&self, app: &AppHandle) -> bool {
-        self.check == CHECK.load(Ordering::SeqCst)
-            && self.keys == key_generation()
-            && self.policy == Policy::load(app)
-            && self.target.focus.is_some()
-            && desktop::foreground_target() == self.target.focus
-            && att_selection::foreground_app().map(|a| a.pid) == self.target.pid
-            && !is_excluded(app)
-            && match self.source {
-                Source::Native => true,
-                Source::Linked(ticket) => self.report.started.elapsed() < WAIT && observed::valid(ticket),
-                Source::Candidate(_) => self.report.started.elapsed() < WAIT,
-            }
+    pub fn invalid_reason(&self, app: &AppHandle) -> Option<&'static str> {
+        if self.check != CHECK.load(Ordering::SeqCst) {
+            return Some("新手势或快捷键取代");
+        }
+        if self.keys != key_generation() {
+            return Some("键盘活动");
+        }
+        if self.policy != Policy::load(app) {
+            return Some("设置变化");
+        }
+        if self.target.focus.is_none() || desktop::foreground_target() != self.target.focus {
+            return Some("焦点或窗口变化");
+        }
+        if att_selection::foreground_app().map(|a| a.pid) != self.target.pid {
+            return Some("前台应用变化");
+        }
+        if is_excluded(app) {
+            return Some("已排除应用");
+        }
+        match self.source {
+            Source::Native => None,
+            _ if self.report.started.elapsed() >= WAIT => Some("候选或复制凭据过期"),
+            Source::Linked(ticket) if !observed::valid(ticket) => Some("剪贴板凭据失效"),
+            _ => None,
+        }
     }
 }
 
@@ -165,6 +177,7 @@ impl Request<'_> {
 
     fn resolve(&mut self, offer: Option<&Offer>, wait: bool) -> Result<Captured, Refusal> {
         self.verify()?;
+        self.report.trace.note("主动复核开始");
         let p = att_selection::probe(self.point);
         self.report.probed(&p, self.policy);
         self.verify()?;
@@ -219,6 +232,7 @@ impl Request<'_> {
             }
         }
         let route = self.policy.route(&p);
+        self.report.trace.event("兼容取词", format_args!("允许等待={wait} 复制途径={route:?}"));
         let manual_first = wait && policy::preference(self.focus, p.hint) == Some(Success::Manual);
         if route != CopyRoute::None && !manual_first {
             self.verify()?;
@@ -271,7 +285,10 @@ impl Request<'_> {
             let ticket = match wait_step(self.keys, key, mark.map(|v| v.0), started.elapsed()) {
                 WaitStep::Listening => None,
                 WaitStep::Read => mark.and_then(|(_, m)| observed::manual(m, self.pid)),
-                WaitStep::Expired => break Err(Refusal::Failed("等待复制超时，可在助手中手动添加文字".into())),
+                WaitStep::Expired => {
+                    self.report.trace.note("等待用户复制超时");
+                    break Err(Refusal::Failed("等待复制超时，可在助手中手动添加文字".into()));
+                }
                 WaitStep::Cancel => {
                     // 按键代次先更新，钩子返回前稍后才有已确认的复制意图。
                     std::thread::sleep(Duration::from_millis(20));
@@ -332,7 +349,8 @@ impl Drop for Waiting {
 }
 
 pub(super) fn click(app: &AppHandle, offer: Offer, skill: &str) {
-    if !offer.valid(app) {
+    if let Some(reason) = offer.invalid_reason(app) {
+        offer.report.trace.event("点击取消", format_args!("原因={reason}"));
         return icon::notice(app, "选区已变化，请重新选择");
     }
     let (Some(focus), Some(pid)) = (offer.target.focus, offer.target.pid) else { return };
@@ -350,7 +368,10 @@ pub(super) fn click(app: &AppHandle, offer: Offer, skill: &str) {
     match request.resolve(Some(&offer), true) {
         Ok(target) => {
             if let Err(reason) = assistant::open_skill(app, target, skill) {
+                request.report.trace.note("启动技能失败");
                 icon::notice(app, &reason);
+            } else {
+                request.report.trace.note("已转交面板");
             }
         }
         Err(e) => {
@@ -367,13 +388,18 @@ pub(super) fn capture(
     point: Option<(f64, f64)>,
     trigger: Option<&'static str>,
 ) -> Result<Captured, Refusal> {
+    let trace = super::log::Trace::begin();
     if !listener::suppresses_keys() {
+        trace.note("主动取词失败 缺少快捷键权限");
         return Err(Refusal::NoPermission);
     }
     let keys = key_generation();
     let check = CHECK.load(Ordering::SeqCst);
-    let focus = desktop::foreground_target().ok_or(Refusal::Unsupported)?;
-    let pid = att_selection::foreground_app().ok_or(Refusal::Unsupported)?.pid;
+    let (Some(focus), Some(front)) = (desktop::foreground_target(), att_selection::foreground_app()) else {
+        trace.note("主动取词失败 未取得窗口");
+        return Err(Refusal::Unsupported);
+    };
+    let pid = front.pid;
     let policy = Policy::load(app);
     let mut request = Request {
         app,
@@ -384,7 +410,7 @@ pub(super) fn capture(
         check,
         keys,
         from_icon: false,
-        report: Report::new(trigger.unwrap_or("主动取词"), policy),
+        report: Report::new(trigger.unwrap_or("主动取词"), policy, trace),
     };
     let result = request.resolve(None, trigger.is_some());
     if let Err(e) = &result {

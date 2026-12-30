@@ -165,6 +165,15 @@
             <BaseButton variant="outline" size="sm" @click="reveal('log')">在文件管理器中显示</BaseButton>
           </div>
         </div>
+        <div v-if="appInfo.selection_log" class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">划词日志</span>
+            <span class="setting-desc mono">{{ appInfo.selection_log }}</span>
+          </div>
+          <div class="setting-actions-inline diag-actions">
+            <BaseButton variant="outline" size="sm" @click="reveal('selection_log')">在文件管理器中显示</BaseButton>
+          </div>
+        </div>
         <div class="setting-item">
           <div class="setting-info">
             <span class="setting-label">提示词目录</span>

@@ -125,6 +125,7 @@ pub(super) fn diagnostics() -> Value {
 
 #[derive(Clone)]
 pub(super) struct Report {
+    pub trace: super::log::Trace,
     pub started: Instant,
     pub app: String,
     pub gesture: &'static str,
@@ -135,8 +136,9 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub fn new(gesture: &'static str, policy: Policy) -> Self {
-        Self {
+    pub fn new(gesture: &'static str, policy: Policy, trace: super::log::Trace) -> Self {
+        let report = Self {
+            trace,
             started: Instant::now(),
             app: att_selection::foreground_app().map(|a| a.name).unwrap_or_default(),
             gesture,
@@ -144,7 +146,15 @@ impl Report {
             clipboard: if policy.detect { "未确认关联" } else { "未开启" },
             copy: "未尝试",
             chars: None,
-        }
+        };
+        trace.event(
+            "开始取词",
+            format_args!(
+                "应用={:?} 入口={gesture} 智能={} 识别复制={} 自动图标={} 仅翻译={}",
+                report.app, policy.smart, policy.detect, policy.icons, policy.translate_only
+            ),
+        );
+        report
     }
     pub fn probed(&mut self, p: &Probe, policy: Policy) {
         self.native = match &p.reading {
@@ -170,11 +180,33 @@ impl Report {
             CopyRoute::StandardEdit => "可用编辑控件复制",
             CopyRoute::Shortcut => "可用受控快捷键",
             CopyRoute::Menu => "可用系统菜单",
-        }
+        };
+        self.trace.event(
+            "系统探测",
+            format_args!(
+                "结果={} 控件={:?} 字符数={:?} 复制策略={} 提供坐标={}",
+                self.native,
+                p.hint,
+                self.chars,
+                self.copy,
+                matches!(p.reading, Reading::Selected { area: Some(_), .. })
+            ),
+        );
     }
-    pub fn record(&self, strategy: &str, reason: &str) {
+    pub fn record(&self, strategy: &'static str, reason: &'static str) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.trace.event(
+            "取词判定",
+            format_args!(
+                "诊断编号={sequence} 路径={strategy} 原因={reason:?} 关联={} 复制={} 字符数={:?} 耗时={}ms",
+                self.clipboard,
+                self.copy,
+                self.chars,
+                self.started.elapsed().as_millis()
+            ),
+        );
         let mut report = REPORT.lock().unwrap_or_else(|e| e.into_inner());
         if report.as_ref().is_some_and(|(time, _)| *time > self.started) {
             return;
@@ -185,7 +217,7 @@ impl Report {
             json!({
                 "app":self.app,"gesture":self.gesture,"native":self.native,"clipboard":self.clipboard,
                 "copy":self.copy,"strategy":strategy,"reason":reason,"elapsed_ms":self.started.elapsed().as_millis() as u64,
-                "chars":self.chars,"sequence":NEXT.fetch_add(1,Ordering::Relaxed)
+                "chars":self.chars,"sequence":sequence
             }),
         ));
     }

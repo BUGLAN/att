@@ -2,11 +2,12 @@
 //!
 //! 单纯选中文字只在本机读取，不发任何请求；点图标或按快捷键之后，悬浮窗页面才去请求翻译。
 //! 自动检测不模拟按键、不读取剪贴板正文。兼容取词只在用户明确点击或按快捷键时执行。
-//! 日志只记字数与应用标识，不记选中的内容。
+//! 日志记录应用短名、相对手势、取词与图标状态，不记录选中文字或屏幕坐标。
 
 pub(crate) mod assistant;
 pub(crate) mod icon;
 mod intake;
+pub(crate) mod log;
 mod observed;
 pub(crate) mod panel;
 mod policy;
@@ -88,10 +89,12 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// 启动时调用：登记监听，按设置预创建窗口。
 pub(crate) fn start(app: &AppHandle, core: Arc<CoreState>) {
+    log::start(&core.data_dir.join("logs"));
     let (hotkey, auto) = core.read_settings(|settings| {
         let binding = settings.binding_of(att_core::settings::HotkeyAction::TranslateSelection);
         (binding.is_some_and(|binding| binding.enabled), settings.translate_icon_enabled)
     });
+    log::Trace::begin().event("监听设置", format_args!("翻译快捷键={hotkey} 自动图标={auto} {:?}", Policy::load(app)));
     if hotkey || auto {
         panel::ensure(app);
     }
@@ -103,7 +106,7 @@ pub(crate) fn start(app: &AppHandle, core: Arc<CoreState>) {
     // 有按键就说明用户在改动或取消选区（含 Esc）；回调在键盘钩子线程上，窗口操作放到别的线程
     att_hotkey::listener::set_key_observer(move || {
         let app = key_app.clone();
-        std::thread::spawn(move || icon::hide(&app));
+        std::thread::spawn(move || icon::hide(&app, "键盘活动"));
     });
     let auto_enabled = move || core.read_settings(|settings| settings.translate_icon_enabled);
     let watching = auto_enabled.clone();
@@ -119,6 +122,7 @@ pub(crate) fn start(app: &AppHandle, core: Arc<CoreState>) {
         move |event| on_pointer(&pointer_app, event, &auto_enabled),
     );
     if let Err(error) = started {
+        log::Trace::begin().note("鼠标监听线程启动失败");
         tracing::error!("鼠标监听线程启动失败，划词图标不可用: {error}");
     }
 }
@@ -146,7 +150,7 @@ fn on_pointer(app: &AppHandle, event: PointerEvent, auto_enabled: &impl Fn() -> 
             if outside || icon::is_visible() {
                 let app = app.clone();
                 std::thread::spawn(move || {
-                    icon::hide(&app);
+                    icon::hide(&app, "再次按下鼠标");
                     if outside {
                         panel::close(&app, false);
                     }
@@ -159,15 +163,20 @@ fn on_pointer(app: &AppHandle, event: PointerEvent, auto_enabled: &impl Fn() -> 
             PRESS.lock().unwrap_or_else(|e| e.into_inner()).take();
             if icon::is_visible() && !panel::covers((x, y)) {
                 let app = app.clone();
-                std::thread::spawn(move || icon::hide(&app));
+                std::thread::spawn(move || icon::hide(&app, "滚动"));
             }
         }
         PointerEvent::Up(gesture) => {
             let press = PRESS.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if press.is_none() {
+            let Some(press) = press else {
                 return;
-            }
+            };
+            let held = press.at.elapsed();
+            let trace = log::Trace::begin();
             if icon::covers(gesture.to) || panel::covers(gesture.to) || panel::covers(gesture.from) {
+                if gesture.may_select(1.0) {
+                    trace.note("跳过 起止点命中落墨浮窗");
+                }
                 return;
             }
             let app = app.clone();
@@ -175,12 +184,28 @@ fn on_pointer(app: &AppHandle, event: PointerEvent, auto_enabled: &impl Fn() -> 
             let check = CHECK.fetch_add(1, Ordering::SeqCst) + 1;
             std::thread::spawn(move || {
                 let unit = unit_at(&app, gesture.to);
-                if !gesture.may_select(unit) {
+                // 普通点击不逐条留痕。短拖动也记录，便于判断是否没达到初筛阈值。
+                let possible = gesture.may_select(unit);
+                if possible || (gesture.to.0 - gesture.from.0).hypot(gesture.to.1 - gesture.from.1) >= unit {
+                    let dx = (gesture.to.0 - gesture.from.0).abs() / unit;
+                    let dy = (gesture.to.1 - gesture.from.1).abs() / unit;
+                    trace.event(
+                        "手势",
+                        format_args!(
+                            "按住={}ms 连击={} 横向={dx:.1}px 纵向={dy:.1}px 缩放={unit:.2} 初筛={possible}",
+                            held.as_millis(),
+                            gesture.clicks
+                        ),
+                    );
+                }
+                if !possible {
                     return;
                 }
                 *LAST_GESTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some(gesture);
-                if let Some(press) = press.filter(|_| auto || policy::inspecting()) {
-                    offer_icon(&app, gesture, unit, check, press);
+                if auto || policy::inspecting() {
+                    offer_icon(&app, gesture, unit, check, press, trace);
+                } else {
+                    trace.note("跳过 自动图标已关闭");
                 }
             });
         }
@@ -188,15 +213,27 @@ fn on_pointer(app: &AppHandle, event: PointerEvent, auto_enabled: &impl Fn() -> 
 }
 
 /// 一次手势只有一个有效候选。异步读到结果时还要核对代次和前台。
-fn offer_icon(app: &AppHandle, gesture: Gesture, unit: f64, check: u64, press: Press) {
-    let current = || CHECK.load(Ordering::SeqCst) == check && key_generation() == press.keys;
+fn offer_icon(app: &AppHandle, gesture: Gesture, unit: f64, check: u64, press: Press, trace: log::Trace) {
+    let current = || {
+        if CHECK.load(Ordering::SeqCst) != check {
+            trace.note("取消 被新手势或快捷键取代");
+            false
+        } else if key_generation() != press.keys {
+            trace.note("取消 键盘活动");
+            false
+        } else {
+            true
+        }
+    };
     std::thread::sleep(SETTLE);
     if !current() {
         return;
     }
-    let Some(front) = att_selection::foreground_app() else { return };
+    let Some(front) = att_selection::foreground_app() else {
+        return trace.note("跳过 无法确认前台应用");
+    };
     if front.pid == std::process::id() {
-        return;
+        return trace.note("跳过 落墨自身窗口");
     }
     let policy = Policy::load(app);
     let label = match gesture.clicks {
@@ -205,23 +242,40 @@ fn offer_icon(app: &AppHandle, gesture: Gesture, unit: f64, check: u64, press: P
         _ if gesture.shift => "扩选",
         _ => "拖选",
     };
-    let mut report = Report::new(label, policy);
+    let mut report = Report::new(label, policy, trace);
     if is_excluded(app) {
         return report.record("跳过", "此应用已排除");
     }
     if !policy.icons && !policy::inspecting() {
-        return;
+        return trace.note("跳过 自动图标和诊断均已关闭");
     }
-    let Some(focus) = crate::desktop::foreground_target() else { return };
-    let same = || current() && crate::desktop::foreground_target() == Some(focus);
+    let Some(focus) = crate::desktop::foreground_target() else { return trace.note("跳过 无法确定焦点窗口") };
+    let same = || {
+        if !current() {
+            return false;
+        }
+        if crate::desktop::foreground_target() != Some(focus) {
+            trace.note("取消 前台或焦点控件变化");
+            return false;
+        }
+        true
+    };
+    trace.note("原生探测开始");
     let probe = att_selection::probe(Some(gesture.to));
     report.probed(&probe, policy);
     if !same() {
         return;
     }
     let consistent = press.focus == Some(focus);
-    let likely =
-        consistent && policy.smart && press.start.assess(&gesture, unit, probe.hint == att_selection::Hint::Text);
+    let assessment = if !consistent {
+        Err("按下与松开时焦点不同")
+    } else if !policy.smart {
+        Err("标准模式")
+    } else {
+        press.start.assessment(&gesture, unit, probe.hint == att_selection::Hint::Text)
+    };
+    let likely = assessment.is_ok();
+    trace.event("候选判断", format_args!("{} 原窗口一致={consistent}", assessment.err().unwrap_or("手势通过")));
     let mark = press.mark.filter(|_| consistent && policy.detect && press.at.elapsed() < Duration::from_secs(7));
     let mut ticket = None;
     if let Some(mark) = mark.filter(|_| intake::can_retry(&probe)) {
@@ -240,9 +294,13 @@ fn offer_icon(app: &AppHandle, gesture: Gesture, unit: f64, check: u64, press: P
             }
         }
     }
-    if !same() || Policy::load(app) != policy {
+    if !same() {
         return;
     }
+    if Policy::load(app) != policy {
+        return trace.note("取消 取词设置变化");
+    }
+    trace.event("关联检查", format_args!("基线={} 新复制匹配={}", mark.is_some(), ticket.is_some()));
     let hint = probe.hint;
     let mut target = Captured {
         text: String::new(),
@@ -257,6 +315,11 @@ fn offer_icon(app: &AppHandle, gesture: Gesture, unit: f64, check: u64, press: P
         Decision::Native => {
             let Reading::Selected { text, area, block } = probe.reading else { return };
             if !is_fresh(&text, &gesture, area.as_ref(), unit) {
+                trace.note(if area.is_some() {
+                    "选区位置与手势不符"
+                } else {
+                    "无坐标且与上次文字相同但手势位置不同"
+                });
                 return report.record("跳过", "坐标与本次手势不符");
             }
             *LAST_SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((fingerprint(&text), gesture, Instant::now()));
@@ -281,7 +344,10 @@ fn offer_icon(app: &AppHandle, gesture: Gesture, unit: f64, check: u64, press: P
             intake::Source::Candidate(mark)
         }
     };
-    if policy.icons && same() {
+    if !policy.icons {
+        return trace.note("不展示 仅诊断");
+    }
+    if same() {
         icon::show(app, intake::Offer { target, point: gesture.to, source, check, keys: press.keys, policy, report });
     }
 }
@@ -342,10 +408,11 @@ impl Drop for Release {
 
 fn acquire(app: &AppHandle) -> Option<Release> {
     if BUSY.swap(true, Ordering::SeqCst) {
+        log::Trace::begin().note("取词忙 忽略重复快捷键");
         return None;
     }
     let guard = Release;
-    icon::hide(app);
+    icon::hide(app, "快捷键接管");
     CHECK.fetch_add(1, Ordering::SeqCst);
     Some(guard)
 }
@@ -426,10 +493,13 @@ fn estimate(app: &AppHandle, cursor: (f64, f64)) -> Area {
 }
 
 /// 复查用：系统接口此刻读到的文字与坐标。
-fn read_captured(probe: Option<(f64, f64)>) -> Option<(String, Option<Area>)> {
+fn read_captured(probe: Option<(f64, f64)>) -> Result<(String, Option<Area>), &'static str> {
     match att_selection::read(probe) {
-        Reading::Selected { text, area, .. } => Some((text, area)),
-        _ => None,
+        Reading::Selected { text, area, .. } => Ok((text, area)),
+        Reading::Empty { .. } => Err("复查选区为空"),
+        Reading::Unsupported { .. } => Err("复查无法读取选区"),
+        Reading::Protected => Err("复查遇到受保护区域"),
+        Reading::NoPermission => Err("复查权限不足"),
     }
 }
 

@@ -29,18 +29,20 @@ pub(super) fn screen_at(app: &AppHandle, point: (f64, f64)) -> Option<Screen> {
 }
 
 /// 把窗口放到 `frame`（全局坐标）。
-pub(super) fn set_frame(window: &tauri::WebviewWindow, frame: &Rect) {
+pub(super) fn set_frame(window: &tauri::WebviewWindow, frame: &Rect) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let _ = window.set_size(tauri::LogicalSize::new(frame.width, frame.height));
-        let _ = window.set_position(tauri::LogicalPosition::new(frame.x, frame.y));
+        let size = window.set_size(tauri::LogicalSize::new(frame.width, frame.height));
+        let position = window.set_position(tauri::LogicalPosition::new(frame.x, frame.y));
+        size.is_ok() && position.is_ok()
     }
     #[cfg(not(target_os = "macos"))]
     {
         let position = tauri::PhysicalPosition::new(frame.x.round() as i32, frame.y.round() as i32);
         // 先挪过去：跨到不同缩放的屏幕时系统会按新缩放改一次窗口大小，之后再定尺寸，最后把位置摆正
-        let _ = window.set_position(position);
-        let _ = window.set_size(tauri::PhysicalSize::new(frame.width.round() as u32, frame.height.round() as u32));
-        let _ = window.set_position(position);
+        let moved = window.set_position(position);
+        let size = window.set_size(tauri::PhysicalSize::new(frame.width.round() as u32, frame.height.round() as u32));
+        let placed = window.set_position(position);
+        moved.is_ok() && size.is_ok() && placed.is_ok()
     }
 }

@@ -39,15 +39,40 @@ const SELECTION_INTERVAL: Duration = Duration::from_millis(400);
 /// 选区坐标变化超过这么多算滚动过（坐标单位）
 const SCROLLED: f64 = 2.0;
 
+/// Native 窗口调用和页面渲染是两个独立阶段。回执只能归到当前的图标代次。
+struct Display {
+    trace: super::log::Trace,
+    since: Instant,
+    rendered: Option<bool>,
+}
+
+impl Display {
+    fn end(&self, sequence: u64, reason: &'static str) {
+        self.trace.event(
+            "收起图标",
+            format_args!(
+                "序号={sequence} 原因={reason} 距请求显示={}ms 页面回执={:?}",
+                self.since.elapsed().as_millis(),
+                self.rendered
+            ),
+        );
+    }
+}
+
 struct State {
+    display: Option<Display>,
     view: Option<Value>,
     selection: Option<Offer>,
     /// 图标本体的位置（全局坐标）
     rect: Rect,
 }
 
-static STATE: Mutex<State> =
-    Mutex::new(State { view: None, selection: None, rect: Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 } });
+static STATE: Mutex<State> = Mutex::new(State {
+    view: None,
+    display: None,
+    selection: None,
+    rect: Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+});
 /// 每次显示 / 收起加一：旧的监视线程、提示计时据此退出
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -136,10 +161,11 @@ fn entries(app: &AppHandle) -> (bool, Vec<Value>) {
 
 /// 在选区末尾显示图标。`probe` 是读选区时的光标位置，复查时用同一个。
 pub(super) fn show(app: &AppHandle, offer: Offer) {
+    let trace = offer.report.trace;
     let selection = &offer.target;
-    let Some(window) = ensure(app) else { return };
+    let Some(window) = ensure(app) else { return trace.note("不展示 图标窗口创建失败") };
     let anchor = (selection.area.end.right(), selection.area.end.bottom());
-    let Some(screen) = screen_at(app, anchor) else { return };
+    let Some(screen) = screen_at(app, anchor) else { return trace.note("不展示 无可用显示器") };
     let unit = screen.unit;
     let size = ICON_SIZE * unit;
     let (x, y) = place_icon(&selection.area, size, GAP * unit, &screen.work);
@@ -149,14 +175,17 @@ pub(super) fn show(app: &AppHandle, offer: Offer) {
     let flipped = !toolbar && x + size + TOOLTIP_WIDTH * unit > screen.work.right();
     let inset = if flipped { WIDTH - ICON_MARGIN - ICON_SIZE } else { ICON_MARGIN };
     let frame = Rect::new(x - inset * unit, y - (HEIGHT - ICON_SIZE) / 2.0 * unit, WIDTH * unit, HEIGHT * unit);
-    if !offer.valid(app) {
-        return;
+    if let Some(reason) = offer.invalid_reason(app) {
+        return trace.event("不展示", format_args!("展示前复核失败 原因={reason}"));
     }
     let watched = offer.clone();
     let candidate = matches!(offer.source, Source::Candidate(_));
     let sequence = {
         let mut state = state();
         state.rect = Rect::new(x, y, width, size);
+        if let Some(old) = state.display.replace(Display { trace, since: Instant::now(), rendered: None }) {
+            old.end(SEQUENCE.load(Ordering::SeqCst), "新图标覆盖");
+        }
         state.selection = Some(offer);
         publish(
             app,
@@ -164,8 +193,9 @@ pub(super) fn show(app: &AppHandle, offer: Offer) {
             json!({ "kind": "icon", "candidate":candidate, "toolbar":toolbar, "skills":skills, "side": if flipped { "left" } else { "right" } }),
         )
     };
-    set_frame(&window, &frame);
-    let _ = window.show();
+    let positioned = set_frame(&window, &frame);
+    let shown = window.show();
+    trace.event("窗口显示", format_args!("序号={sequence} 工具栏={toolbar} 候选={candidate} 左翻={flipped} 缩放={unit:.2} 定位成功={positioned} 调用成功={}",shown.is_ok()));
     att_hotkey::listener::observe_keys(true);
     spawn("att-translate-icon", {
         let app = app.clone();
@@ -194,7 +224,7 @@ pub(super) fn waiting_notice(app: &AppHandle) -> Option<u64> {
 
 pub(super) fn end_notice(app: &AppHandle, sequence: Option<u64>) {
     if let Some(expected) = sequence {
-        clear_if(app, Some(expected));
+        clear_if(app, Some(expected), "提示结束");
     }
 }
 
@@ -208,6 +238,9 @@ fn show_notice(app: &AppHandle, text: &str) -> Option<u64> {
     let y = (cursor.1 + NOTICE_OFFSET * screen.unit).min(work.bottom() - height).max(work.y);
     let sequence = {
         let mut state = state();
+        if let Some(display) = state.display.take() {
+            display.end(SEQUENCE.load(Ordering::SeqCst), "提示消息覆盖");
+        }
         state.selection = None;
         publish(app, &mut state, json!({ "kind": "notice", "text": text }))
     };
@@ -219,37 +252,68 @@ fn show_notice(app: &AppHandle, text: &str) -> Option<u64> {
 }
 
 /// 收起图标（提示不受影响，由自己的计时收）。
-pub(super) fn hide(app: &AppHandle) {
+pub(super) fn hide(app: &AppHandle, reason: &'static str) {
     if is_visible() {
-        clear(app);
+        clear_if(app, None, reason);
     }
 }
 
-fn clear(app: &AppHandle) {
-    clear_if(app, None);
-}
-fn clear_if(app: &AppHandle, expected: Option<u64>) {
-    {
+fn clear_if(app: &AppHandle, expected: Option<u64>, reason: &'static str) {
+    let (old, sequence) = {
         let mut state = state();
-        if expected.is_some_and(|seq| seq != SEQUENCE.load(Ordering::SeqCst)) {
+        let sequence = SEQUENCE.load(Ordering::SeqCst);
+        if expected.is_some_and(|id| id != sequence) {
             return;
+        }
+        let old = state.display.take();
+        if let Some(display) = &old {
+            display.end(sequence, reason);
         }
         state.selection = None;
         state.view = None;
         SEQUENCE.fetch_add(1, Ordering::SeqCst);
-        let _ = app.emit_to(LABEL, "translate-icon:view", Value::Null);
-    }
+        let sent = app.emit_to(LABEL, "translate-icon:view", Value::Null);
+        if sent.is_err() {
+            if let Some(display) = &old {
+                display.trace.note("通知页面收起失败");
+            }
+        }
+        (old, sequence)
+    };
     att_hotkey::listener::observe_keys(false);
     if let Some(window) = app.get_webview_window(LABEL) {
         let _ = window.set_ignore_cursor_events(true);
-        let _ = window.hide();
+        let hidden = window.hide();
+        if let Some(display) = old {
+            let newer = sequence.wrapping_add(1) != SEQUENCE.load(Ordering::SeqCst);
+            if hidden.is_err() || newer {
+                display.trace.event(
+                    "窗口收起异常",
+                    format_args!("序号={sequence} 调用失败={} 已有新窗口={newer}", hidden.is_err()),
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn rendered(sequence: u64, visible: bool, has_box: bool) {
+    let mut state = state();
+    if SEQUENCE.load(Ordering::SeqCst) != sequence {
+        return super::log::Trace::begin().event("页面回执迟到", format_args!("序号={sequence}"));
+    }
+    if let Some(display) = state.display.as_mut() {
+        display.rendered = Some(visible && has_box);
+        display.trace.event("页面渲染回执", format_args!("序号={sequence} 页面可见={visible} 图标有尺寸={has_box}"));
     }
 }
 
 fn publish(app: &AppHandle, state: &mut State, mut view: Value) -> u64 {
     let sequence = SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
     view["sequence"] = json!(sequence);
-    let _ = app.emit_to(LABEL, "translate-icon:view", &view);
+    let result = app.emit_to(LABEL, "translate-icon:view", &view);
+    if let Some(display) = &state.display {
+        display.trace.event("通知页面", format_args!("序号={sequence} 成功={}", result.is_ok()));
+    }
     state.view = Some(view);
     sequence
 }
@@ -259,7 +323,7 @@ pub(crate) fn click(app: &AppHandle, skill: &str, sequence: u64) {
     let offer = {
         let mut state = state();
         if SEQUENCE.load(Ordering::SeqCst) != sequence {
-            return;
+            return super::log::Trace::begin().event("忽略过期点击", format_args!("序号={sequence}"));
         }
         let Some(view) = &state.view else { return };
         let listed = view["skills"].as_array().is_some_and(|v| v.iter().any(|s| s["id"] == skill));
@@ -268,7 +332,7 @@ pub(crate) fn click(app: &AppHandle, skill: &str, sequence: u64) {
         }
         state.selection.take()
     };
-    clear_if(app, Some(sequence));
+    clear_if(app, Some(sequence), "点击图标");
     if let Some(offer) = offer {
         intake::click(app, offer, skill);
     }
@@ -313,31 +377,50 @@ fn recheck(app: &AppHandle, sequence: u64, offer: &Offer) {
     let mut selection_checked = Instant::now();
     // 有的应用读选区要先建无障碍树，坐标会晚一点才准：以第一次复查的坐标为基准
     let mut native = selection.native;
+    let mut checks = 0u32;
+    let trace = offer.report.trace;
     loop {
         std::thread::sleep(CONTEXT_INTERVAL);
         if SEQUENCE.load(Ordering::SeqCst) != sequence {
             return;
         }
-        let mut valid = offer.valid(app);
-        if valid && matches!(offer.source, Source::Native) && selection_checked.elapsed() >= SELECTION_INTERVAL {
-            selection_checked = Instant::now();
-            valid = match read_captured(Some(offer.point)) {
-                Some((text, area)) => {
-                    let still = match (native, area) {
-                        (Some(before), Some(now)) => {
-                            (before.end.x - now.end.x).abs() <= SCROLLED && (before.end.y - now.end.y).abs() <= SCROLLED
-                        }
-                        _ => true,
-                    };
-                    native = native.or(area);
-                    text == selection.text && still
-                }
-                None => false,
-            };
-        }
-        if !valid {
-            clear_if(app, Some(sequence));
+        if let Some(reason) = offer.invalid_reason(app) {
+            clear_if(app, Some(sequence), reason);
             return;
+        }
+        if matches!(offer.source, Source::Native) && selection_checked.elapsed() >= SELECTION_INTERVAL {
+            selection_checked = Instant::now();
+            checks += 1;
+            let (failure, has_area) = match read_captured(Some(offer.point)) {
+                Ok((text, area)) => {
+                    let moved = matches!((native,area),(Some(before),Some(now)) if
+                        (before.end.x-now.end.x).abs()>SCROLLED || (before.end.y-now.end.y).abs()>SCROLLED);
+                    native = native.or(area);
+                    let reason = if text != selection.text {
+                        Some("选中文字变化")
+                    } else if moved {
+                        Some("选区坐标移动")
+                    } else {
+                        None
+                    };
+                    (reason, area.is_some())
+                }
+                Err(reason) => (Some(reason), false),
+            };
+            if checks == 1 || failure.is_some() {
+                trace.event(
+                    "原生选区复查",
+                    format_args!(
+                        "序号={sequence} 第{checks}次 有坐标={has_area} 耗时={}ms 结果={}",
+                        selection_checked.elapsed().as_millis(),
+                        failure.unwrap_or("通过")
+                    ),
+                );
+            }
+            if let Some(reason) = failure {
+                clear_if(app, Some(sequence), reason);
+                return;
+            }
         }
     }
 }

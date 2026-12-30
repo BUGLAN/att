@@ -210,6 +210,9 @@ export function useElectron() {
   // 划词图标（translate-icon 窗口用）：view = { kind: 'icon', side, toolbar, skills } | { kind: 'notice', text } | null
   const translateIcon = {
     getView: () => (isDesktop ? invoke('get_translate_icon_view') : Promise.resolve(null)),
+    rendered: (sequence, visible, hasBox) => isDesktop
+      ? invoke('translate_icon_rendered', { sequence, visible, hasBox })
+      : Promise.resolve(),
     onIndex: (callback) => void addChannelListener('translate-icon:index', callback),
     click: (skill, sequence) => (isDesktop ? invoke('translate_icon_click', { skill, sequence }) : Promise.resolve()),
     onView: (callback) => void addChannelListener('translate-icon:view', callback),

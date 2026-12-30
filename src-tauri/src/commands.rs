@@ -450,6 +450,14 @@ pub(crate) fn get_translate_icon_view() -> Value {
     crate::translate::icon::view()
 }
 
+/// 仅接受渲染状态，不接受页面正文或任意日志消息。
+#[tauri::command]
+pub(crate) fn translate_icon_rendered(window: tauri::WebviewWindow, sequence: u64, visible: bool, has_box: bool) {
+    if window.label() == crate::translate::icon::LABEL {
+        crate::translate::icon::rendered(sequence, visible, has_box);
+    }
+}
+
 /// 点了「譯」图标：翻译当时的选区。放到别的线程：首次会创建悬浮窗。
 #[tauri::command]
 pub(crate) async fn translate_icon_click(app: AppHandle, skill: Option<String>, sequence: u64) {
@@ -636,6 +644,7 @@ pub(crate) fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> Value 
     json!({
         "version": app.package_info().version.to_string(),
         "data_dir": state.core.data_dir.display().to_string(),
+        "selection_log": state.core.data_dir.join("logs").join(crate::translate::log::FILE).display().to_string(),
         "log_file": state.core.data_dir.join("logs").join("att-app.log").display().to_string(),
         "prompts_dir": state.core.prompts_dir.display().to_string(),
         "backend_port": state.backend_port,
@@ -648,6 +657,7 @@ pub(crate) fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> Value 
 pub(crate) fn reveal_app_path(state: State<'_, AppState>, kind: String) -> Result<(), String> {
     let path = match kind.as_str() {
         "data" => state.core.data_dir.clone(),
+        "selection_log" => state.core.data_dir.join("logs").join(crate::translate::log::FILE),
         "log" => state.core.data_dir.join("logs").join("att-app.log"),
         "models" => {
             std::fs::create_dir_all(&state.core.models_dir).map_err(|error| format!("无法创建模型目录：{error}"))?;

@@ -114,26 +114,43 @@ impl Start {
 
     /// 在对应的 Up 之后调用。调用方应先排除敏感区域和已知的非文字对象。
     pub fn assess(&self, gesture: &Gesture, unit: f64, text_hint: bool) -> bool {
-        let Some(&(released, held)) = self.release.get() else { return false };
+        self.assessment(gesture, unit, text_hint).is_ok()
+    }
+
+    /// 与 assess 使用同一份判定。拒绝原因只描述手势特征，不包含屏幕坐标。
+    pub fn assessment(&self, gesture: &Gesture, unit: f64, text_hint: bool) -> Result<(), &'static str> {
+        let Some(&(released, held)) = self.release.get() else { return Err("按下后被中断或没有松开记录") };
         if released != *gesture || gesture.from != self.point {
-            return false;
+            return Err("按下和松开不匹配");
         }
-        let Some(before) = self.window else { return false };
-        let Some(after) = platform::window(gesture.to) else { return false };
-        before.accepts(&after, gesture, unit, held, text_hint)
+        let before = self.window.ok_or("起点窗口或光标不支持候选")?;
+        let after = platform::window(gesture.to).ok_or("终点窗口或光标不支持候选")?;
+        before.assessment(&after, gesture, unit, held, text_hint)
     }
 }
 
 impl Window {
+    #[cfg(test)]
     fn accepts(&self, end: &Self, gesture: &Gesture, unit: f64, held: Duration, text_hint: bool) -> bool {
-        if self.id != end.id
-            || self.frame != end.frame
-            || self.client != end.client
-            || !unit.is_finite()
-            || unit <= 0.0
-            || !gesture.may_select(unit)
-        {
-            return false;
+        self.assessment(end, gesture, unit, held, text_hint).is_ok()
+    }
+
+    fn assessment(
+        &self,
+        end: &Self,
+        gesture: &Gesture,
+        unit: f64,
+        held: Duration,
+        text_hint: bool,
+    ) -> Result<(), &'static str> {
+        if self.id != end.id {
+            return Err("跨窗口");
+        }
+        if self.frame != end.frame || self.client != end.client {
+            return Err("窗口位置或尺寸变化");
+        }
+        if !unit.is_finite() || unit <= 0.0 || !gesture.may_select(unit) {
+            return Err("缩放或手势不符合条件");
         }
         // 自绘滚动条、窗口边缘：即使系统报告在客户区，也不猜测这里有文字。
         let text = text_hint || self.text_cursor;
@@ -146,29 +163,44 @@ impl Window {
                 && y < self.client.bottom() - 14.0 * unit
         };
         if !inside(gesture.from) || !inside(gesture.to) {
-            return false;
+            return Err("位于标题栏或窗口边缘");
         }
         let distance = gesture.distance() / unit;
         if distance < DRAG_DISTANCE {
             // 单独的 Shift 点击也常用于多选文件，需要额外的文字信号。
-            return held <= Duration::from_millis(550)
-                && if gesture.shift { text } else { matches!(gesture.clicks, 2 | 3) };
+            if held > Duration::from_millis(550) {
+                return Err("连击或扩选按住过久");
+            }
+            return (if gesture.shift { text } else { matches!(gesture.clicks, 2 | 3) })
+                .then_some(())
+                .ok_or("缺少文本或连击依据");
         }
 
         let dx = (gesture.from.0 - gesture.to.0).abs() / unit;
         let dy = (gesture.from.1 - gesture.to.1).abs() / unit;
         if text {
             // 有文字依据才接受跨行拖选；仅竖向移动的动作仍很像拖滑块。
-            return held <= Duration::from_secs(6)
-                && distance >= 7.0
-                && (self.text_cursor || dx >= 5.0_f64.max(dy * 0.2));
+            if held > Duration::from_secs(6) {
+                return Err("文本拖选超过6秒");
+            }
+            if distance < 7.0 {
+                return Err("文本拖选不足7px");
+            }
+            return (self.text_cursor || dx >= 5.0_f64.max(dy * 0.2)).then_some(()).ok_or("疑似竖向拖动");
         }
-        // 无障碍树只暴露了自绘表面时，限于较明确的同一行横向拖选。
-        !gesture.shift
-            && (Duration::from_millis(70)..=Duration::from_secs(3)).contains(&held)
-            && dx >= 24.0
-            && dy <= HALF_LINE
-            && dx >= dy * 3.0
+        if gesture.shift {
+            return Err("自绘控件扩选缺少文本依据");
+        }
+        if !(Duration::from_millis(70)..=Duration::from_secs(3)).contains(&held) {
+            return Err("自绘拖选时长不在70至3000ms");
+        }
+        if dx < 24.0 {
+            return Err("自绘横向不足24px");
+        }
+        if dy > HALF_LINE {
+            return Err("自绘纵向超过半行");
+        }
+        (dx >= dy * 3.0).then_some(()).ok_or("自绘拖选角度过大")
     }
 }
 

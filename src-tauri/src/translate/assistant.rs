@@ -179,7 +179,7 @@ fn present(app: &AppHandle, payload: Value, mut target: Option<Target>) -> Resul
         "text":text,
         "materials":payload["materials"].as_array().cloned().unwrap_or_default(),
     });
-    icon::hide(app);
+    icon::hide(app, "助手面板接管");
     panel::open_assistant(app, session, target, area, origin)
 }
 
