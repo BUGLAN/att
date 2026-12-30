@@ -44,7 +44,7 @@ impl Rect {
     }
 }
 
-/// 选区占的位置：`bounds` 是整个选区的外框，`end` 是末尾那一行（图标跟着它走）。
+/// 选区占的位置：`bounds` 是整个选区的外框，`end` 是末尾那一行。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Area {
     pub bounds: Rect,
@@ -56,19 +56,30 @@ fn fit(value: f64, low: f64, high: f64) -> f64 {
     value.min(high).max(low)
 }
 
-/// 图标左上角：选区末尾正下方 `gap`；下方放不下就到整个选区上方，再不行贴在末尾右侧。始终在 `work` 里。
-pub fn place_icon(area: &Area, size: f64, gap: f64, work: &Rect) -> (f64, f64) {
-    let x = fit(area.end.right() - size / 2.0, work.x, work.right() - size);
-    let below = area.end.bottom() + gap;
-    if below + size <= work.bottom() {
-        return (x, below.max(work.y));
-    }
-    let above = area.bounds.y - gap - size;
-    if above >= work.y {
+/// 图标或工具栏对准松开点，纵向避开整个选区。向上跨行拖选时优先靠上。
+pub fn place_icon(
+    bounds: &Rect,
+    release: (f64, f64),
+    prefer_above: bool,
+    size: (f64, f64),
+    gap: f64,
+    work: &Rect,
+) -> (f64, f64) {
+    let (width, height) = size;
+    let x = fit(release.0 - width / 2.0, work.x, work.right() - width);
+    let below = bounds.bottom().max(release.1) + gap;
+    let above = bounds.y.min(release.1) - gap - height;
+    let fits_below = below + height <= work.bottom();
+    if above >= work.y && (prefer_above || !fits_below) {
         return (x, above);
     }
-    let beside = fit(area.end.right() + gap, work.x, work.right() - size);
-    (beside, fit(area.end.y, work.y, work.bottom() - size))
+    if fits_below {
+        return (x, below);
+    }
+    // 上下都放不下时靠松开点一侧，尽量让鼠标留在按钮外。
+    let right = release.0 + gap;
+    let beside = if right + width <= work.right() { right } else { release.0 - gap - width };
+    (fit(beside, work.x, work.right() - width), fit(release.1 - height / 2.0, work.y, work.bottom() - height))
 }
 
 /// 悬浮窗左上角：依次试选区的下、上、右、左，第一个放得下的为准；都放不下时取遮住选区最少的一个。
@@ -119,16 +130,39 @@ mod tests {
     }
 
     #[test]
-    fn 图标_在末尾下方8_放不下到上方_始终在屏幕里() {
-        assert_eq!(place_icon(&area(200.0, 300.0, 100.0, 60.0), 28.0, 8.0, &WORK), (286.0, 368.0));
-        let (_, y) = place_icon(&area(200.0, 820.0, 100.0, 60.0), 28.0, 8.0, &WORK);
-        assert_eq!(y, 820.0 - 8.0 - 28.0, "下方空间不足，放到整个选区上方");
-        let (x, _) = place_icon(&area(1380.0, 300.0, 60.0, 20.0), 28.0, 8.0, &WORK);
-        assert_eq!(x, WORK.right() - 28.0);
-        // 选区占满整屏高度：贴在末尾右侧，不盖住文字
-        let point = place_icon(&area(100.0, 30.0, 600.0, 870.0), 28.0, 8.0, &WORK);
-        assert_eq!(point, (708.0, 872.0));
-        assert!(inside(point, (28.0, 28.0), 0.0));
+    fn 图标_正反拖选与双击三击都对准松开点() {
+        use crate::gesture::Gesture;
+        let bounds = Rect::new(100.0, 300.0, 600.0, 60.0);
+        let place = |from, to, clicks| {
+            let g = Gesture { from, to, clicks, shift: false };
+            place_icon(&bounds, g.to, g.dragged_up(1.0), (28.0, 28.0), 8.0, &WORK)
+        };
+        assert_eq!(place((100.0, 310.0), (520.0, 350.0), 1), (506.0, 368.0));
+        assert_eq!(place((520.0, 350.0), (100.0, 310.0), 1), (86.0, 264.0));
+        assert_eq!(place((520.0, 350.0), (210.0, 347.0), 1), (196.0, 368.0));
+        for clicks in [2, 3] {
+            assert_eq!(place((460.0, 310.0), (460.0, 310.0), clicks), (446.0, 368.0));
+        }
+    }
+
+    #[test]
+    fn 图标_避开选区和屏幕边缘() {
+        let place = |bounds, point, up| place_icon(&bounds, point, up, (28.0, 28.0), 8.0, &WORK);
+        let bottom = Rect::new(0.0, 820.0, 100.0, 60.0);
+        assert_eq!(place(bottom, (1.0, 870.0), false), (0.0, 784.0));
+        let top = Rect::new(1380.0, 30.0, 60.0, 60.0);
+        assert_eq!(place(top, (1439.0, 40.0), true), (1412.0, 98.0));
+        assert_eq!(place(WORK, (700.0, 890.0), false), (708.0, 872.0));
+        assert_eq!(place(WORK, (1430.0, 40.0), true), (1394.0, 30.0));
+    }
+
+    #[test]
+    fn 工具栏_按松开点居中并收进高缩放副屏() {
+        let work = Rect::new(-1920.0, 0.0, 1920.0, 1080.0);
+        let bounds = Rect::new(-1000.0, 300.0, 1200.0, 40.0);
+        let place = |x| place_icon(&bounds, (x, 320.0), false, (580.0, 56.0), 16.0, &work);
+        assert_eq!(place(-800.0), (-1090.0, 356.0));
+        assert_eq!(place(-10.0), (-580.0, 356.0));
     }
 
     #[test]

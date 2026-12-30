@@ -348,7 +348,8 @@ fn offer_icon(app: &AppHandle, gesture: Gesture, unit: f64, check: u64, press: P
         return trace.note("不展示 仅诊断");
     }
     if same() {
-        icon::show(app, intake::Offer { target, point: gesture.to, source, check, keys: press.keys, policy, report });
+        let offer = intake::Offer { target, point: gesture.to, source, check, keys: press.keys, policy, report };
+        icon::show(app, offer, gesture.dragged_up(unit));
     }
 }
 

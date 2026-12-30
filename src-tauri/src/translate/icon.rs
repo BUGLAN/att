@@ -1,4 +1,4 @@
-//! 划词图标（页面 translate-icon.html）：在选区末尾显示单个技能或工具栏。
+//! 划词图标（页面 translate-icon.html）：在鼠标松开处附近显示单个技能或工具栏。
 //! 同一个窗口也用来显示一闪而过的短提示（「请先选中文字」）。
 //!
 //! 窗口不接收焦点，图标以外的透明部分让点击穿透到下面的应用；悬停状态由这里按系统光标判断后告诉页面——
@@ -159,19 +159,17 @@ fn entries(app: &AppHandle) -> (bool, Vec<Value>) {
     (toolbar, skills)
 }
 
-/// 在选区末尾显示图标。`probe` 是读选区时的光标位置，复查时用同一个。
-pub(super) fn show(app: &AppHandle, offer: Offer) {
+/// 使用手势结束时保存的位置，取词期间鼠标可能已经移到了别处。
+pub(super) fn show(app: &AppHandle, offer: Offer, prefer_above: bool) {
     let trace = offer.report.trace;
-    let selection = &offer.target;
     let Some(window) = ensure(app) else { return trace.note("不展示 图标窗口创建失败") };
-    let anchor = (selection.area.end.right(), selection.area.end.bottom());
-    let Some(screen) = screen_at(app, anchor) else { return trace.note("不展示 无可用显示器") };
+    let Some(screen) = screen_at(app, offer.point) else { return trace.note("不展示 无可用显示器") };
     let unit = screen.unit;
     let size = ICON_SIZE * unit;
-    let (x, y) = place_icon(&selection.area, size, GAP * unit, &screen.work);
     let (toolbar, skills) = entries(app);
     let width = if toolbar { (skills.len() + 1) as f64 * ITEM_WIDTH * unit } else { size };
-    let x = x.min(screen.work.right() - width).max(screen.work.x);
+    let (x, y) =
+        place_icon(&offer.target.area.bounds, offer.point, prefer_above, (width, size), GAP * unit, &screen.work);
     let flipped = !toolbar && x + size + TOOLTIP_WIDTH * unit > screen.work.right();
     let inset = if flipped { WIDTH - ICON_MARGIN - ICON_SIZE } else { ICON_MARGIN };
     let frame = Rect::new(x - inset * unit, y - (HEIGHT - ICON_SIZE) / 2.0 * unit, WIDTH * unit, HEIGHT * unit);

@@ -46,6 +46,11 @@ impl Gesture {
         (self.to.0 - self.from.0).hypot(self.to.1 - self.from.1)
     }
 
+    /// 与估计选区使用相同的跨行阈值，避免同行拖选时轻微抖动让图标跳到上方。
+    pub fn dragged_up(&self, unit: f64) -> bool {
+        self.from.1 - self.to.1 >= HALF_LINE * unit
+    }
+
     /// 按起止点估计选区：起止点就是选区两端，末尾取靠下的那一端（同一行取靠右的）。
     pub fn area(&self, unit: f64) -> Area {
         let half = HALF_LINE * unit;
