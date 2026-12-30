@@ -11,6 +11,9 @@ pub struct AssistantSettings {
     pub allow_records: bool,
     pub allow_clipboard: bool,
     pub max_calls: usize,
+    pub selection_mode: String,
+    /// 仅智能取词生效，切到标准取词时保留偏好。
+    pub detect_auto_copy: bool,
     pub icon_mode: String,
     pub icon_skill: String,
     pub toolbar: Vec<String>,
@@ -24,6 +27,8 @@ impl Default for AssistantSettings {
             allow_records: false,
             allow_clipboard: false,
             max_calls: 8,
+            selection_mode: "smart".into(),
+            detect_auto_copy: true,
             icon_mode: "off".into(),
             icon_skill: "translate".into(),
             toolbar: vec![
@@ -58,6 +63,9 @@ impl AssistantSettings {
             value[key] = update.clone();
         }
         let mut next: Self = serde_json::from_value(value).map_err(|_| "助手设置字段或类型不合法")?;
+        if !matches!(next.selection_mode.as_str(), "standard" | "smart") {
+            return Err("请选择标准取词或智能取词".into());
+        }
         if !matches!(next.icon_mode.as_str(), "off" | "single" | "toolbar") {
             return Err("请选择关闭、单图标或快捷工具栏".into());
         }
@@ -80,6 +88,23 @@ impl AssistantSettings {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn 旧配置默认智能取词且切换不改划词入口或复制偏好() {
+        let old: AssistantSettings =
+            serde_json::from_value(json!({"icon_mode":"toolbar","toolbar":["format","translate"]})).unwrap();
+        assert_eq!(old.selection_mode, "smart");
+        assert!(old.detect_auto_copy);
+        let saved = old.patched(&json!({"detect_auto_copy":false})).unwrap();
+        let standard = saved.patched(&json!({"selection_mode":"standard"})).unwrap();
+        let reloaded: AssistantSettings = serde_json::from_value(json!(standard)).unwrap();
+        assert_eq!(reloaded.selection_mode, "standard");
+        assert_eq!(reloaded.patched(&json!({"selection_mode":"smart"})).unwrap(), saved);
+        assert_eq!(saved, AssistantSettings { detect_auto_copy: false, ..old });
+        assert!(saved.patched(&json!({"selection_mode":"other"})).is_err());
+        assert!(saved.patched(&json!({"detect_auto_copy":"false"})).is_err());
+    }
+
     #[test]
     fn 旧图标升级与分次保存() {
         let mut old = AssistantSettings::default();

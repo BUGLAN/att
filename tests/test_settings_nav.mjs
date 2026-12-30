@@ -46,7 +46,11 @@ test('搜索：关键词大小写不敏感，只保留命中页并去掉空分�
   const clipboard = buildNavGroups('悬浮框')
   assert.deepEqual(clipboard.flatMap((group) => group.items.map((item) => item.id)), ['clipboard'])
 
-  assert.deepEqual(buildNavGroups('划词').flatMap((group) => group.items.map((item) => item.id)), ['translate'])
+  assert.deepEqual(buildNavGroups('划词').flatMap((group) => group.items.map((item) => item.id)), ['translate', 'diagnostics'])
+  assert.ok(sectionMatches(findSection('translate'), '智能取词'))
+  assert.ok(sectionMatches(findSection('translate'), '标准取词'))
+  assert.ok(sectionMatches(findSection('translate'), '识别选中自动复制'))
+  assert.ok(sectionMatches(findSection('diagnostics'), '划词检测'))
 
   const startup = buildNavGroups('开机自启')
   assert.deepEqual(startup.flatMap((group) => group.items.map((item) => item.id)), ['startup-window'])

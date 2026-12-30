@@ -5,7 +5,10 @@
 //! 窗口不在前台时，页面不一定收得到鼠标移动。
 
 use super::screen::{screen_at, set_frame};
-use super::{assistant, read_captured, Captured};
+use super::{
+    intake::{self, Offer, Source},
+    read_captured,
+};
 use att_selection::geometry::place_icon;
 use att_selection::Rect;
 use serde_json::{json, Value};
@@ -38,18 +41,13 @@ const SCROLLED: f64 = 2.0;
 
 struct State {
     view: Option<Value>,
-    selection: Option<Captured>,
-    probe: Option<(f64, f64)>,
+    selection: Option<Offer>,
     /// 图标本体的位置（全局坐标）
     rect: Rect,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    view: None,
-    selection: None,
-    probe: None,
-    rect: Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
-});
+static STATE: Mutex<State> =
+    Mutex::new(State { view: None, selection: None, rect: Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 } });
 /// 每次显示 / 收起加一：旧的监视线程、提示计时据此退出
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -137,7 +135,8 @@ fn entries(app: &AppHandle) -> (bool, Vec<Value>) {
 }
 
 /// 在选区末尾显示图标。`probe` 是读选区时的光标位置，复查时用同一个。
-pub(super) fn show(app: &AppHandle, selection: Captured, probe: Option<(f64, f64)>) {
+pub(super) fn show(app: &AppHandle, offer: Offer) {
+    let selection = &offer.target;
     let Some(window) = ensure(app) else { return };
     let anchor = (selection.area.end.right(), selection.area.end.bottom());
     let Some(screen) = screen_at(app, anchor) else { return };
@@ -150,16 +149,19 @@ pub(super) fn show(app: &AppHandle, selection: Captured, probe: Option<(f64, f64
     let flipped = !toolbar && x + size + TOOLTIP_WIDTH * unit > screen.work.right();
     let inset = if flipped { WIDTH - ICON_MARGIN - ICON_SIZE } else { ICON_MARGIN };
     let frame = Rect::new(x - inset * unit, y - (HEIGHT - ICON_SIZE) / 2.0 * unit, WIDTH * unit, HEIGHT * unit);
-    let watched = selection.clone();
+    if !offer.valid(app) {
+        return;
+    }
+    let watched = offer.clone();
+    let candidate = matches!(offer.source, Source::Candidate(_));
     let sequence = {
         let mut state = state();
         state.rect = Rect::new(x, y, width, size);
-        state.selection = Some(selection);
-        state.probe = probe;
+        state.selection = Some(offer);
         publish(
             app,
             &mut state,
-            json!({ "kind": "icon", "toolbar":toolbar, "skills":skills, "side": if flipped { "left" } else { "right" } }),
+            json!({ "kind": "icon", "candidate":candidate, "toolbar":toolbar, "skills":skills, "side": if flipped { "left" } else { "right" } }),
         )
     };
     set_frame(&window, &frame);
@@ -171,15 +173,35 @@ pub(super) fn show(app: &AppHandle, selection: Captured, probe: Option<(f64, f64
     });
     spawn("att-translate-check", {
         let app = app.clone();
-        move || recheck(&app, sequence, &watched, probe)
+        move || recheck(&app, sequence, &watched)
     });
 }
 
 /// 光标附近的短提示，停留片刻自动消失，不接收点击。
 pub(crate) fn notice(app: &AppHandle, text: &str) {
-    let Some(window) = ensure(app) else { return };
-    let Some(cursor) = att_selection::pointer::position() else { return };
-    let Some(screen) = screen_at(app, cursor) else { return };
+    if let Some(sequence) = show_notice(app, text) {
+        let app = app.clone();
+        spawn("att-translate-notice", move || {
+            std::thread::sleep(NOTICE_HOLD);
+            end_notice(&app, Some(sequence));
+        });
+    }
+}
+
+pub(super) fn waiting_notice(app: &AppHandle) -> Option<u64> {
+    show_notice(app, "请在原窗口复制选中文字 · Esc 取消")
+}
+
+pub(super) fn end_notice(app: &AppHandle, sequence: Option<u64>) {
+    if let Some(expected) = sequence {
+        clear_if(app, Some(expected));
+    }
+}
+
+fn show_notice(app: &AppHandle, text: &str) -> Option<u64> {
+    let window = ensure(app)?;
+    let cursor = att_selection::pointer::position()?;
+    let screen = screen_at(app, cursor)?;
     let (width, height) = (WIDTH * screen.unit, HEIGHT * screen.unit);
     let work = &screen.work;
     let x = (cursor.0 - width / 2.0).min(work.right() - width).max(work.x);
@@ -193,13 +215,7 @@ pub(crate) fn notice(app: &AppHandle, text: &str) {
     let _ = window.set_ignore_cursor_events(true);
     set_frame(&window, &Rect::new(x, y, width, height));
     let _ = window.show();
-    let app = app.clone();
-    spawn("att-translate-notice", move || {
-        std::thread::sleep(NOTICE_HOLD);
-        if SEQUENCE.load(Ordering::SeqCst) == sequence {
-            clear(&app);
-        }
-    });
+    Some(sequence)
 }
 
 /// 收起图标（提示不受影响，由自己的计时收）。
@@ -210,8 +226,14 @@ pub(super) fn hide(app: &AppHandle) {
 }
 
 fn clear(app: &AppHandle) {
+    clear_if(app, None);
+}
+fn clear_if(app: &AppHandle, expected: Option<u64>) {
     {
         let mut state = state();
+        if expected.is_some_and(|seq| seq != SEQUENCE.load(Ordering::SeqCst)) {
+            return;
+        }
         state.selection = None;
         state.view = None;
         SEQUENCE.fetch_add(1, Ordering::SeqCst);
@@ -224,28 +246,31 @@ fn clear(app: &AppHandle) {
     }
 }
 
-fn publish(app: &AppHandle, state: &mut State, view: Value) -> u64 {
+fn publish(app: &AppHandle, state: &mut State, mut view: Value) -> u64 {
+    let sequence = SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
+    view["sequence"] = json!(sequence);
     let _ = app.emit_to(LABEL, "translate-icon:view", &view);
     state.view = Some(view);
-    SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1
+    sequence
 }
 
-/// 点击图标或工具栏：复核原选区，进入翻译或助手。
-pub(crate) fn click(app: &AppHandle, skill: &str) {
-    let (selection, probe) = {
+/// 延迟到达的旧图标点击不能取走新手势，也不能执行该图标未提供的技能。
+pub(crate) fn click(app: &AppHandle, skill: &str, sequence: u64) {
+    let offer = {
         let mut state = state();
-        (state.selection.take(), state.probe.take())
+        if SEQUENCE.load(Ordering::SeqCst) != sequence {
+            return;
+        }
+        let Some(view) = &state.view else { return };
+        let listed = view["skills"].as_array().is_some_and(|v| v.iter().any(|s| s["id"] == skill));
+        if !(listed || (skill.is_empty() && view["toolbar"] == true)) {
+            return;
+        }
+        state.selection.take()
     };
-    clear(app);
-    let Some(mut selection) = selection else { return };
-    if !crate::desktop::focus_matches(selection.focus)
-        || read_captured(probe).is_none_or(|(text, _)| text != selection.text)
-    {
-        return notice(app, "选区已改变，请重新选择");
-    }
-    selection.edit = att_selection::edit_target(&selection.text);
-    if let Err(message) = assistant::open_skill(app, selection, skill) {
-        notice(app, &message);
+    clear_if(app, Some(sequence));
+    if let Some(offer) = offer {
+        intake::click(app, offer, skill);
     }
 }
 
@@ -283,7 +308,8 @@ fn track_hover(app: &AppHandle, sequence: u64) {
 }
 
 /// 显示期间复查：切了应用、关了开关、选区没了或变了、页面滚动过，图标就过期了。
-fn recheck(app: &AppHandle, sequence: u64, selection: &Captured, probe: Option<(f64, f64)>) {
+fn recheck(app: &AppHandle, sequence: u64, offer: &Offer) {
+    let selection = &offer.target;
     let mut selection_checked = Instant::now();
     // 有的应用读选区要先建无障碍树，坐标会晚一点才准：以第一次复查的坐标为基准
     let mut native = selection.native;
@@ -292,15 +318,10 @@ fn recheck(app: &AppHandle, sequence: u64, selection: &Captured, probe: Option<(
         if SEQUENCE.load(Ordering::SeqCst) != sequence {
             return;
         }
-        let same_app = att_selection::foreground_app().map(|app| app.pid) == selection.pid
-            && crate::desktop::focus_matches(selection.focus);
-        let enabled = app
-            .try_state::<crate::AppState>()
-            .is_some_and(|state| state.core.read_settings(|settings| settings.translate_icon_enabled));
-        let mut valid = same_app && enabled;
-        if valid && selection_checked.elapsed() >= SELECTION_INTERVAL {
+        let mut valid = offer.valid(app);
+        if valid && matches!(offer.source, Source::Native) && selection_checked.elapsed() >= SELECTION_INTERVAL {
             selection_checked = Instant::now();
-            valid = match read_captured(probe) {
+            valid = match read_captured(Some(offer.point)) {
                 Some((text, area)) => {
                     let still = match (native, area) {
                         (Some(before), Some(now)) => {
@@ -315,9 +336,7 @@ fn recheck(app: &AppHandle, sequence: u64, selection: &Captured, probe: Option<(
             };
         }
         if !valid {
-            if SEQUENCE.load(Ordering::SeqCst) == sequence {
-                clear(app);
-            }
+            clear_if(app, Some(sequence));
             return;
         }
     }

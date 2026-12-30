@@ -227,7 +227,7 @@ pub(super) fn consume_target(id: u64) {
 
 /// 面板显示期间追加的 Esc 绑定：只在没固定、没拿焦点时生效，并吞掉这次按键。
 pub(crate) fn escape_binding() -> Option<HotkeySpec> {
-    ESC_CLOSES.load(Ordering::SeqCst).then(|| HotkeySpec {
+    (super::waiting_for_copy() || ESC_CLOSES.load(Ordering::SeqCst)).then(|| HotkeySpec {
         action: HotkeyAction::DismissTranslation,
         modifiers: Default::default(),
         hid_key: Some(att_hotkey::HID_ESCAPE),

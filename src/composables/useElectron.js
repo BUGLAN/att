@@ -211,7 +211,7 @@ export function useElectron() {
   const translateIcon = {
     getView: () => (isDesktop ? invoke('get_translate_icon_view') : Promise.resolve(null)),
     onIndex: (callback) => void addChannelListener('translate-icon:index', callback),
-    click: (skill = 'translate') => (isDesktop ? invoke('translate_icon_click', { skill }) : Promise.resolve()),
+    click: (skill, sequence) => (isDesktop ? invoke('translate_icon_click', { skill, sequence }) : Promise.resolve()),
     onView: (callback) => void addChannelListener('translate-icon:view', callback),
     onHover: (callback) => void addChannelListener('translate-icon:hover', callback)
   }
@@ -419,6 +419,7 @@ export function useElectron() {
     translatePanel,
     translateIcon,
     listRunningApps,
+    getSelectionDiagnostics: () => isDesktop ? invoke('get_selection_diagnostics') : Promise.resolve(null),
     openMainSettings,
     recording,
     listAudioDevices,

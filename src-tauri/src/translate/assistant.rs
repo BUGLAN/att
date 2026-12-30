@@ -39,6 +39,10 @@ impl Target {
         Self { text: String::new(), focus, edit, pid, area, native: None }
     }
 
+    pub(crate) fn focused(&self) -> bool {
+        self.focus.is_some() && self.focus == desktop::foreground_target()
+    }
+
     pub(super) fn allows(&self, action: &str) -> bool {
         self.focus.is_some()
             && self.pid.is_some_and(|pid| pid != std::process::id())
@@ -89,9 +93,20 @@ pub(crate) fn capture_rewrite(app: &AppHandle) -> Result<Option<Target>, String>
     match capture(app, pointer::position()) {
         Ok(target) => Ok(Some(target)),
         Err(Refusal::NothingSelected | Refusal::Unsupported) => Ok(None),
+        Err(Refusal::Cancelled) => Err("取词已取消".into()),
         Err(Refusal::Protected) => Err("不读取密码框等敏感区域".into()),
         Err(Refusal::NoPermission) => Err("读取选中文字需要「辅助功能」权限，授权后请重启应用".into()),
         Err(Refusal::Failed(message)) => Err(message),
+    }
+}
+
+/// 点按优化允许等待用户复制；按住说指令需要立刻开始收音，不能在此等待。
+pub(crate) fn capture_optimization(app: &AppHandle) -> Result<Option<Target>, String> {
+    let Some(_guard) = super::acquire(app) else { return Ok(None) };
+    match super::intake::capture(app, pointer::position(), Some("优化快捷键")) {
+        Ok(target) => Ok(Some(target)),
+        Err(Refusal::Cancelled) => Ok(None),
+        Err(e) => Err(super::intake::message(e)),
     }
 }
 
@@ -121,7 +136,16 @@ pub(crate) fn on_hotkey(app: &AppHandle, skill_id: &str) {
     if panel::has_focus() && skill_id.is_empty() {
         return panel::close(app, true);
     }
-    let result = capture_voice(app).and_then(|target| open_skill(app, target, skill_id));
+    let result = if skill_id.is_empty() {
+        capture_voice(app).and_then(|target| open_skill(app, target, skill_id))
+    } else {
+        match super::intake::capture(app, pointer::position(), Some("技能快捷键")) {
+            Ok(target) => open_skill(app, target, skill_id),
+            Err(Refusal::Cancelled) => return,
+            Err(Refusal::NothingSelected) => open_skill(app, Target::blank(app), skill_id),
+            Err(reason) => Err(super::intake::message(reason)),
+        }
+    };
     if let Err(message) = result {
         icon::notice(app, &message);
     }

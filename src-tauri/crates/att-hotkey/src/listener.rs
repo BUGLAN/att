@@ -8,7 +8,7 @@ use crate::matcher::Matcher;
 use crate::{HotkeyAction, HotkeySpec, KeyPhase};
 use att_core::settings::hotkey::ModSet;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(any(target_os = "macos", windows))]
 use std::time::Duration;
@@ -38,6 +38,29 @@ pub fn set_key_observer(observer: impl Fn() + Send + Sync + 'static) {
 
 pub fn observe_keys(active: bool) {
     OBSERVING_KEYS.store(active, Ordering::SeqCst);
+}
+
+/// 只记录活动代次，任务之间既不保留按键内容也不记录输入日志。
+static KEY_GENERATION: AtomicU64 = AtomicU64::new(0);
+static USER_COPY: OnceLock<Box<dyn Fn(u64) + Send + Sync>> = OnceLock::new();
+
+pub fn key_generation() -> u64 {
+    KEY_GENERATION.load(Ordering::SeqCst)
+}
+
+/// 只旁观非注入且未被落墨消费的系统复制组合，不拦截按键。
+pub fn set_copy_observer(observer: impl Fn(u64) + Send + Sync + 'static) {
+    let _ = USER_COPY.set(Box::new(observer));
+}
+
+fn copy_intent(mac: bool, raw: u32, hid: Option<u16>, mods: ModSet) -> bool {
+    let c = hid == att_core::settings::hotkey::hid_from_char('c');
+    if mac {
+        c && mods.meta && !mods.alt && !mods.ctrl && !mods.shift
+    } else {
+        // Ctrl+Insert、Ctrl+C，也支持终端里常见的 Ctrl+Shift+C。
+        mods.ctrl && !mods.alt && !mods.meta && (c || (raw == 0x2d && !mods.shift))
+    }
 }
 
 /// 推动匹配器的事件来源（写进触发日志）。
@@ -175,12 +198,23 @@ impl Shared {
 
     /// 返回 true 表示这次按键属于某个快捷键，平台钩子应当吞掉它（不再送给前台应用）。
     pub fn on_key(&self, raw: u32, hid: Option<u16>, down: bool) -> bool {
+        self.on_platform_key(raw, hid, down, None)
+    }
+
+    pub fn on_platform_key(&self, raw: u32, hid: Option<u16>, down: bool, physical: Option<ModSet>) -> bool {
+        let generation = if down { KEY_GENERATION.fetch_add(1, Ordering::SeqCst).wrapping_add(1) } else { 0 };
         if down && OBSERVING_KEYS.load(Ordering::SeqCst) {
             if let Some(observer) = KEY_OBSERVER.get() {
                 observer();
             }
         }
-        self.with_matchers(Source::Key, hid, |m| m.on_key(raw, hid, down))
+        let owned = self.with_matchers(Source::Key, hid, |m| m.on_key(raw, hid, down));
+        if down && !owned && physical.is_some_and(|mods| copy_intent(cfg!(target_os = "macos"), raw, hid, mods)) {
+            if let Some(notify) = USER_COPY.get() {
+                notify(generation);
+            }
+        }
+        owned
     }
 
     #[cfg(any(target_os = "macos", windows))]
@@ -319,6 +353,20 @@ mod tests {
                 (HotkeyAction::Record, KeyPhase::Pressed),
             ]
         );
+    }
+
+    #[test]
+    fn 复制意图只认复制组合() {
+        let c = att_core::settings::hotkey::hid_from_char('c');
+        let ctrl = ModSet::new(true, false, false, false);
+        let cmd = ModSet::new(false, false, false, true);
+        assert!(copy_intent(false, 0x43, c, ctrl));
+        assert!(copy_intent(false, 0x43, c, ModSet { shift: true, ..ctrl }));
+        assert!(copy_intent(false, 0x2d, None, ctrl));
+        assert!(copy_intent(true, 8, c, cmd));
+        assert!(!copy_intent(false, 0x43, c, ModSet { alt: true, ..ctrl }));
+        assert!(!copy_intent(true, 8, c, ctrl));
+        assert!(!copy_intent(false, 0x56, att_core::settings::hotkey::hid_from_char('v'), ctrl));
     }
 
     #[test]

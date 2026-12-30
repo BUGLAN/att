@@ -1,7 +1,7 @@
 //! 划词翻译的系统侧能力：读取前台应用的选区、识别鼠标选择手势、摆放窗口、临时保管剪贴板。
 //!
 //! 选区只走系统原生的辅助功能接口，读取过程不碰剪贴板；要不要退回「模拟复制」由调用方决定，
-//! 这里只在 [`Reading`] 里说明当前应用适不适合那样做。
+//! [`Probe`] 说明是否有安全的复制途径。
 //!
 //! 坐标统一用全局坐标：macOS 是点，Windows 是物理像素，原点在主显示器左上角。
 
@@ -43,20 +43,68 @@ pub enum Reading {
         /// 光标下整块都被选中的元素边框：没有坐标时用它避开已选文字
         block: Option<Rect>,
     },
-    /// 接口可用，但没有选中内容。`try_copy`：这类应用的接口会漏报，主动触发时可以再试一次模拟复制
+    /// 接口可用，但未读到选中文字。`try_copy`：允许调用方按 [`Probe::copy`] 指定的途径尝试复制
     Empty { try_copy: bool },
-    /// 应用没有提供选区接口。`try_copy`：模拟复制在这个应用里没有副作用（终端里 Ctrl+C 会中断程序）
+    /// 应用没有提供选区接口。`try_copy`：见 [`Reading::Empty`]
     Unsupported { try_copy: bool },
-    /// 密码框等敏感区域
+    /// 密码框等敏感区域，或系统拒绝访问该控件
     Protected,
     /// 没有「辅助功能」权限（macOS）
     NoPermission,
 }
 
-/// 读取前台应用的选区（阻塞，应用无响应时最多约 1 秒）。`at` 是光标位置，焦点元素没有选区时在那里再找一次。
-pub fn read(at: Option<(f64, f64)>) -> Reading {
-    platform::read(at)
+/// 探测到的目标类型。文本控件本身不能证明存在选区。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hint {
+    Text,
+    Unknown,
+    NonText,
+    Sensitive,
 }
+
+/// 经本次探测确认可用的复制途径。实际复制前仍须重新核验焦点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyRoute {
+    None,
+    StandardEdit,
+    Shortcut,
+    Menu,
+}
+
+/// 实际读到选中文字的接口。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Uia,
+    Legacy,
+    Msaa,
+    Ax,
+    Marker,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Probe {
+    pub reading: Reading,
+    pub hint: Hint,
+    pub copy: CopyRoute,
+    pub method: Method,
+}
+
+/// 只读探测前台选区（阻塞）。焦点元素没有选区时，在光标位置 `at` 再查一次。
+pub fn probe(at: Option<(f64, f64)>) -> Probe {
+    platform::probe(at)
+}
+
+/// 仅取选区结果，保留原有接口。
+pub fn read(at: Option<(f64, f64)>) -> Reading {
+    probe(at).reading
+}
+
+#[cfg(windows)]
+pub use self::windows::standard_edit_focus;
+
+#[cfg(target_os = "macos")]
+pub use self::macos::copy_menu;
 
 /// 当前前台应用。
 pub fn foreground_app() -> Option<AppInfo> {

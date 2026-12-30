@@ -1,15 +1,27 @@
 //! 向前台窗口发送键盘事件、读取选区和控制系统静音。
 //! Windows 每次重新获取默认输出设备，避免切换耳机后仍操作旧设备。
 
+use att_selection::CopyRoute;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// 给目标窗口留出处理剪贴板变更的时间。
 const PASTE_DELAY: Duration = Duration::from_millis(120);
 /// 读选区、写入和粘贴共用一把锁，避免另一个助手任务在模拟按键前换掉剪贴板。
 static CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// 模拟复制后等前台应用写剪贴板的上限；到点剪贴板没换代 = 没有选中内容（或该应用不支持复制）。
+/// 超时后仍留一段时间收尾，只归还剪贴板，不再接受迟到的文本或补发按键。
 const COPY_TIMEOUT: Duration = Duration::from_millis(600);
-const COPY_POLL: Duration = Duration::from_millis(20);
+const COPY_DRAIN: Duration = Duration::from_millis(600);
+const COPY_POLL: Duration = Duration::from_millis(12);
+static POINTER_DOWN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn notify_pointer_down() {
+    POINTER_DOWN.fetch_add(1, Ordering::SeqCst);
+}
+
+fn input_generation() -> (u64, u64) {
+    (att_hotkey::listener::key_generation(), POINTER_DOWN.load(Ordering::SeqCst))
+}
 
 /// 写剪贴板文本。
 ///
@@ -73,50 +85,106 @@ fn read_clipboard_text() -> Option<String> {
     None
 }
 
-/// 主动取选区：模拟复制，读完把用户剪贴板原样放回（允许快捷键仍被按住）。
-/// 先完整保管原内容，保管不全就报错、不去复制；读完只在剪贴板
-/// 仍是这次复制的内容时才放回，期间用户自己复制了别的东西就不动它。整个过程剪贴板监控暂停，不进历史。
-/// 返回 `Ok(None)`：没有选中文字。
-pub(crate) fn copy_selection_preserving(owner: isize, target: FocusTarget) -> Result<Option<String>, String> {
-    use att_selection::snapshot::{is_whole_line_copy, Snapshot};
+/// 发送结果不确定（超时或部分注入）时也可能已经写入，不可直接返回或再次发送。
+enum Dispatch {
+    Sent,
+    Uncertain(String),
+}
+
+const COPY_CHANGED: &str = "目标、按键或剪贴板已变化，已停止读取";
+const COPY_EXPIRED: &str = "目标应用未及时完成复制，请重新选择文字";
+
+/// 只等待用户松开修饰键，不模拟抬起或按下用户的物理键。
+fn wait_for_modifiers(ready: &impl Fn() -> bool) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while !att_hotkey::listener::physical_modifiers().is_some_and(|mods| mods.is_empty()) {
+        if !ready() || Instant::now() >= deadline {
+            return Err("快捷键仍按着或目标已变化，未复制".into());
+        }
+        std::thread::sleep(COPY_POLL);
+    }
+    Ok(())
+}
+
+/// 只允许明确的系统选区证据授权一次主动复制。自动探测不进入这里。
+pub(crate) fn copy_selection_preserving(
+    owner: isize,
+    target: FocusTarget,
+    route: CopyRoute,
+) -> Result<Option<String>, String> {
+    use att_selection::snapshot::{read_copy, Snapshot};
+
+    if route == CopyRoute::None || target.pid == 0 || target.pid == std::process::id() {
+        return Err("无法确认当前控件可安全复制".into());
+    }
+    let start = input_generation();
     let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
     platform::ensure_typing_ready().map_err(|e| e.replace("自动输入", "读取选中文本"))?;
+    let current = || input_generation() == start && foreground_target() == Some(target);
+    if !current() {
+        return Err(COPY_CHANGED.into());
+    }
+    #[cfg(windows)]
+    platform::validate_windows(owner, target)?;
     let _paused = crate::clipboard::pause_capture();
-    let snapshot =
-        Snapshot::capture().map_err(|reason| format!("无法保留剪贴板里原有的内容，已放弃读取选区：{reason}"))?;
-    let before = platform::clipboard_change_count().ok_or("当前平台暂不支持读取选中文本")?;
-    if !focus_matches(Some(target)) {
-        return Err("读取时目标窗口已切换".into());
+    let (snapshot, before) =
+        Snapshot::capture_for_copy().map_err(|reason| format!("无法保管剪贴板，未读取选区：{reason}"))?;
+    let ready = || current() && clipboard_change_count() == Some(before);
+    if !ready() {
+        return Err(COPY_CHANGED.into());
     }
-    platform::copy_while_shortcut_held()?;
+    let dispatch = platform::dispatch(target, route, &ready)?;
     let deadline = Instant::now() + COPY_TIMEOUT;
-    // 有的应用分两步写（先清空再放内容）：内容还空着就继续等。读到文字马上结束，把占用剪贴板的时间压到最短——
-    // 之后再出现的写入是用户自己的复制，不能当成这次复制的后续
-    let (copied, text) = loop {
-        std::thread::sleep(COPY_POLL);
-        let count = platform::clipboard_change_count().unwrap_or(before);
-        let text = if count == before { None } else { read_clipboard_text() };
-        let steady = platform::clipboard_change_count() == Some(count);
-        if (steady && text.is_some()) || Instant::now() >= deadline {
-            break (count, text);
+    let mut lost_focus = false;
+    let copied = loop {
+        // 新按键或点击可能是用户自己的复制，即使进程相同也不能借用或放回。
+        if input_generation() != start {
+            return Err(COPY_CHANGED.into());
         }
+        lost_focus |= foreground_target() != Some(target);
+        // AppKit 不公开写入进程。失去前台后不能再判定这一代属于本次菜单动作。
+        #[cfg(target_os = "macos")]
+        if lost_focus {
+            return Err(COPY_CHANGED.into());
+        }
+        let count = clipboard_change_count().ok_or("无法确认剪贴板序号")?;
+        if count != before && (att_selection::snapshot::copy_ready() || Instant::now() >= deadline) {
+            break read_copy(count, target.pid)?;
+        }
+        if Instant::now() >= deadline + COPY_DRAIN {
+            return Err(match dispatch {
+                Dispatch::Sent => COPY_EXPIRED.into(),
+                Dispatch::Uncertain(reason) => reason,
+            });
+        }
+        std::thread::sleep(COPY_POLL);
     };
-    if copied == before {
-        return Ok(None);
+    if input_generation() != start {
+        return Err(COPY_CHANGED.into());
     }
-    let text = text.filter(|text| !text.trim().is_empty() && !is_whole_line_copy());
-    match snapshot.restore(copied, owner) {
-        Ok(true) => crate::clipboard::skip_restored(before),
-        Ok(false) => tracing::info!("读取选区期间剪贴板有新内容，不放回旧内容"),
+    let expired = Instant::now() >= deadline;
+    // 读取后再次核对已认领的序号。哪怕后来又复制了完全相同的文字也不覆盖。
+    match snapshot.restore_count(copied.count, owner) {
+        Ok(Some(restored)) => crate::clipboard::skip_restored_at(before, restored),
+        Ok(None) => return Err("读取期间剪贴板有新内容，已保留".into()),
         Err(reason) => return Err(format!("没能放回剪贴板原有的内容：{reason}")),
     }
-    Ok(text)
+    if let Dispatch::Uncertain(reason) = dispatch {
+        return Err(reason);
+    }
+    if lost_focus || !current() {
+        return Err(COPY_CHANGED.into());
+    }
+    if expired {
+        return Err(COPY_EXPIRED.into());
+    }
+    Ok(copied.text?.filter(|text| !text.trim().is_empty()))
 }
 
 /// 系统剪贴板的换代计数（macOS `NSPasteboard.changeCount` / Windows `GetClipboardSequenceNumber`）：
 /// 任何程序写一次剪贴板就变；读取很便宜，不碰剪贴板内容。其他平台返回 `None`。
 pub(crate) fn clipboard_change_count() -> Option<i64> {
-    platform::clipboard_change_count()
+    att_selection::snapshot::change_count()
 }
 
 /// 完整生成后只发一次粘贴。延迟期间用户切到别处、改变选区或复制了别的内容就不粘贴。
@@ -150,8 +218,8 @@ pub(crate) fn paste_checked(text: &str, owner: isize, validate: impl Fn() -> boo
         std::thread::sleep(PASTE_DELAY);
         return Ok(());
     }
-    if snapshot.restore(copied, owner).map_err(|_| "未写入，剪贴板恢复失败")? {
-        crate::clipboard::skip_restored(before);
+    if let Some(restored) = snapshot.restore_count(copied, owner).map_err(|_| "未写入，剪贴板恢复失败")? {
+        crate::clipboard::skip_restored_at(before, restored);
     }
     result
 }
@@ -173,7 +241,13 @@ pub(crate) fn paste_active_to(target: Option<FocusTarget>) -> Result<(), String>
 
 /// 输出目标窗口：录音开始时的前台窗口。之后焦点变了就不再把结果打进去。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FocusTarget(u64);
+pub(crate) struct FocusTarget {
+    pid: u32,
+    #[cfg(windows)]
+    window: usize,
+    #[cfg(windows)]
+    focus: usize,
+}
 
 /// 记录当前前台窗口；平台拿不到时返回 None（不限制输出）。
 pub(crate) fn foreground_target() -> Option<FocusTarget> {
@@ -188,6 +262,10 @@ pub(crate) fn focus_matches(target: Option<FocusTarget>) -> bool {
 fn target_matches(target: Option<FocusTarget>, current: Option<FocusTarget>) -> bool {
     match target {
         None => true,
+        // 录音和普通粘贴仍按前台窗口判断。只有选区复制要求子控件完全相同。
+        #[cfg(windows)]
+        Some(target) => current.is_some_and(|now| now.window == target.window && now.pid == target.pid),
+        #[cfg(not(windows))]
         Some(target) => current == Some(target),
     }
 }
@@ -218,6 +296,7 @@ pub(crate) fn set_output_muted(muted: bool) -> bool {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use super::{CopyRoute, Dispatch, FocusTarget, COPY_CHANGED};
     use core_foundation::base::TCFType;
     use core_foundation::boolean::CFBoolean;
     use core_foundation::dictionary::CFDictionary;
@@ -252,7 +331,7 @@ mod platform {
             return None;
         }
         let pid: i32 = unsafe { msg_send![app, processIdentifier] };
-        (pid > 0).then_some(super::FocusTarget(pid as u64))
+        (pid > 0).then_some(FocusTarget { pid: pid as u32 })
     }
 
     /// 发出一个模拟键盘事件：打上本应用的标记，自己的热键监听据此跳过它（见 att_hotkey::SYNTHETIC_EVENT_TAG）。
@@ -269,14 +348,35 @@ mod platform {
         command_shortcut(KEY_V)
     }
 
-    pub fn copy() -> Result<(), String> {
-        const KEY_C: u16 = 0x08;
-        command_shortcut(KEY_C)
-    }
-
-    pub fn copy_while_shortcut_held() -> Result<(), String> {
-        // CGEvent 的 flags 已只带 Command，不受用户仍按着的 ⌃ / ⌥ / ⇧ 影响
-        copy()
+    pub fn dispatch(target: FocusTarget, route: CopyRoute, ready: &impl Fn() -> bool) -> Result<Dispatch, String> {
+        match route {
+            CopyRoute::Menu => match att_selection::copy_menu(target.pid, ready) {
+                Ok(true) => Ok(Dispatch::Sent),
+                Ok(false) => Err("复制菜单不可用，未发送按键".into()),
+                Err(reason) => Ok(Dispatch::Uncertain(reason)),
+            },
+            CopyRoute::Shortcut => {
+                super::wait_for_modifiers(ready)?;
+                if att_selection::probe(None).copy != CopyRoute::Shortcut {
+                    return Err(COPY_CHANGED.into());
+                }
+                const KEY_C: u16 = 0x08;
+                let source = event_source()?;
+                let down = CGEvent::new_keyboard_event(source.clone(), KEY_C, true).map_err(|_| "创建键盘事件失败")?;
+                let up = CGEvent::new_keyboard_event(source, KEY_C, false).map_err(|_| "创建键盘事件失败")?;
+                if !ready() || !att_hotkey::listener::physical_modifiers().is_some_and(|mods| mods.is_empty()) {
+                    return Err("目标已变化或快捷键仍按着，未复制".into());
+                }
+                // 只交给原目标进程，避免按下与松开之间切换应用导致事件送错窗口。
+                for event in [down, up] {
+                    event.set_flags(CGEventFlags::CGEventFlagCommand);
+                    event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, att_hotkey::SYNTHETIC_EVENT_TAG);
+                    event.post_to_pid(target.pid as i32);
+                }
+                Ok(Dispatch::Sent)
+            }
+            _ => Err("无法确认当前控件可安全复制".into()),
+        }
     }
 
     /// 发一次 ⌘ + 指定键（只带 ⌘：用户仍按着的其他修饰键不掺进来）。
@@ -291,19 +391,6 @@ mod platform {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         Ok(())
-    }
-
-    /// 系统剪贴板的换代计数（NSPasteboard.changeCount）：任何应用写一次剪贴板就加一。
-    pub fn clipboard_change_count() -> Option<i64> {
-        use objc2::msg_send;
-        use objc2::runtime::{AnyClass, AnyObject};
-        let class = AnyClass::get(c"NSPasteboard")?;
-        let board: *mut AnyObject = unsafe { msg_send![class, generalPasteboard] };
-        if board.is_null() {
-            return None;
-        }
-        let count: isize = unsafe { msg_send![board, changeCount] };
-        Some(count as i64)
     }
 
     /// 单个键盘事件携带的 UTF-16 上限：Chromium 系应用超出部分会被截掉。
@@ -386,16 +473,49 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    use super::{CopyRoute, Dispatch, FocusTarget, COPY_CHANGED};
+    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-        VK_BACK, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_C, VK_CONTROL, VK_INSERT,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, SendMessageTimeoutW, GUITHREADINFO,
+        GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT,
+        WM_COPY, WM_NULL,
+    };
 
-    /// 当前前台窗口句柄；用来把输出限定在录音开始时的那个窗口。
-    pub fn foreground_target() -> Option<super::FocusTarget> {
+    fn pid_of(hwnd: HWND) -> u32 {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        pid
+    }
+
+    pub fn foreground_target() -> Option<FocusTarget> {
         let hwnd = unsafe { GetForegroundWindow() };
-        (!hwnd.is_null()).then_some(super::FocusTarget(hwnd as usize as u64))
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let focus = if unsafe { GetGUIThreadInfo(0, &mut gui) } != 0
+            && gui.hwndActive == hwnd
+            && gui.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE) == 0
+        {
+            gui.hwndFocus as usize
+        } else {
+            0
+        };
+        Some(FocusTarget { pid: pid_of(hwnd), window: hwnd as usize, focus })
+    }
+
+    pub fn validate_windows(owner: isize, target: FocusTarget) -> Result<(), String> {
+        if owner == 0 || pid_of(owner as HWND) != std::process::id() {
+            return Err("无法确认还原剪贴板所需的窗口".into());
+        }
+        if target.focus == 0 || pid_of(target.focus as HWND) != target.pid {
+            return Err("无法确认目标窗口的输入焦点".into());
+        }
+        Ok(())
     }
 
     fn key(vk: u16, up: bool) -> INPUT {
@@ -405,7 +525,8 @@ mod platform {
                 ki: KEYBDINPUT {
                     wVk: vk,
                     wScan: 0,
-                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    dwFlags: (if up { KEYEVENTF_KEYUP } else { 0 })
+                        | (if vk == VK_INSERT { KEYEVENTF_EXTENDEDKEY } else { 0 }),
                     time: 0,
                     // 自己的热键监听据此跳过（粘贴的 Ctrl 不能让按住的快捷键被判成松开）
                     dwExtraInfo: att_hotkey::SYNTHETIC_EVENT_TAG as usize,
@@ -419,51 +540,87 @@ mod platform {
         control_shortcut(VK_V).map_err(|_| "模拟粘贴失败（SendInput 被拦截）".into())
     }
 
-    pub fn copy_while_shortcut_held() -> Result<(), String> {
-        const VK_C: u16 = 0x43;
-        // 必须按左右键分别判断、分别恢复：若同时给没按下的另一颗 Win 送 keydown，
-        // 之后没有对应的物理 keyup，会让那颗键一直卡在按下状态。
-        let modifiers: Vec<u16> =
-            [VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN]
-                .into_iter()
-                .filter(|vk| is_down(*vk))
-                .collect();
+    fn send_message(focus: usize, message: u32) -> bool {
+        // WM_COPY 的消息结果是 0；SendMessageTimeout 的返回值才表示送达情况。
+        unsafe {
+            SendMessageTimeoutW(
+                focus as HWND,
+                message,
+                0,
+                0,
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                250,
+                std::ptr::null_mut(),
+            ) != 0
+        }
+    }
 
+    pub fn dispatch(target: FocusTarget, route: CopyRoute, ready: &impl Fn() -> bool) -> Result<Dispatch, String> {
+        match route {
+            CopyRoute::StandardEdit => {
+                // 仅标准 Edit / RichEdit，且再次确认非密码、EM_GETSEL 非空和同一焦点。
+                if att_selection::standard_edit_focus() != Some(target.focus) || !ready() {
+                    return Err(COPY_CHANGED.into());
+                }
+                if send_message(target.focus, WM_COPY) {
+                    Ok(Dispatch::Sent)
+                } else {
+                    Ok(Dispatch::Uncertain("目标编辑框复制超时或被拦截".into()))
+                }
+            }
+            CopyRoute::Shortcut => {
+                super::wait_for_modifiers(ready)?;
+                for vk in [VK_INSERT, VK_C] {
+                    // 每次发送前重新核验 UIA 的非空文本选区、目标响应能力和物理键态。
+                    if att_selection::probe(None).copy != CopyRoute::Shortcut
+                        || !send_message(target.focus, WM_NULL)
+                        || !keys_idle()
+                        || !ready()
+                    {
+                        return Err("无法确认文本选区或存在输入冲突，未发送复制快捷键".into());
+                    }
+                    match send_copy(vk) {
+                        Some(dispatch) => return Ok(dispatch),
+                        // 仅零个事件插入才不存在迟到的 Ctrl+Insert。已送达后绝不因无文本再次注入。
+                        None => continue,
+                    }
+                }
+                Err("模拟复制被系统拦截".into())
+            }
+            _ => Err("无法确认当前控件可安全复制".into()),
+        }
+    }
+
+    fn keys_idle() -> bool {
+        att_hotkey::listener::physical_modifiers().is_some_and(|mods| mods.is_empty())
+            && !(1..=254).any(|vk| unsafe { GetAsyncKeyState(vk) } < 0)
+    }
+
+    /// 部分注入也可能已触发复制。尽力只释放本次按下的键，然后走等待和恢复流程。
+    fn send_copy(vk: u16) -> Option<Dispatch> {
         att_hotkey::begin_synthetic();
-        let released = send_modifiers(&modifiers, true);
-        if !modifiers.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(12));
-        }
-        let copied = if released.is_ok() { control_shortcut(VK_C) } else { Err(()) };
-        if !modifiers.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(12));
-            // 物理键仍按着；恢复按键状态，避免录音结束后修饰键在系统中变成「已松开」
-            let restore: Vec<u16> =
-                modifiers.iter().copied().filter(|vk| !att_hotkey::synthetic_modifier_released(*vk)).collect();
-            let restored = send_modifiers(&restore, false);
-            att_hotkey::end_synthetic();
-            released.map_err(|_| "暂时释放修饰键失败（SendInput 被拦截）".to_string())?;
-            copied.map_err(|_| "模拟复制失败（SendInput 被拦截）".to_string())?;
-            restored.map_err(|_| "恢复修饰键失败（SendInput 被拦截）".to_string())?;
-        } else {
-            att_hotkey::end_synthetic();
-            released.map_err(|_| "模拟复制失败（SendInput 被拦截）".to_string())?;
-            copied.map_err(|_| "模拟复制失败（SendInput 被拦截）".to_string())?;
-        }
-        Ok(())
+        let result = inject_copy(vk, |events| unsafe {
+            SendInput(events.len() as u32, events.as_ptr(), std::mem::size_of::<INPUT>() as i32)
+        });
+        att_hotkey::end_synthetic();
+        result
     }
 
-    fn is_down(vk: u16) -> bool {
-        unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
-    }
-
-    fn send_modifiers(keys: &[u16], up: bool) -> Result<(), ()> {
-        if keys.is_empty() {
-            return Ok(());
+    fn inject_copy(vk: u16, mut submit: impl FnMut(&[INPUT]) -> u32) -> Option<Dispatch> {
+        let inputs = [key(VK_CONTROL, false), key(vk, false), key(vk, true), key(VK_CONTROL, true)];
+        let sent = submit(&inputs);
+        let release = match sent {
+            1 | 3 => &inputs[3..],
+            2 => &inputs[2..],
+            _ => &inputs[4..],
+        };
+        let released = release.is_empty() || submit(release) as usize == release.len();
+        match sent {
+            0 => None,
+            4 => Some(Dispatch::Sent),
+            _ if released => Some(Dispatch::Uncertain("复制按键只送达一部分".into())),
+            _ => Some(Dispatch::Uncertain("复制按键未完全释放，请按下再松开 Ctrl 和复制键".into())),
         }
-        let inputs: Vec<INPUT> = keys.iter().map(|vk| key(*vk, up)).collect();
-        let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
-        (sent as usize == inputs.len()).then_some(()).ok_or(())
     }
 
     fn control_shortcut(vk: u16) -> Result<(), ()> {
@@ -473,12 +630,6 @@ mod platform {
             return Err(());
         }
         Ok(())
-    }
-
-    /// 系统剪贴板的换代计数：任何程序写一次剪贴板就加一。
-    pub fn clipboard_change_count() -> Option<i64> {
-        let count = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
-        Some(count as i64)
     }
 
     fn unicode(unit: u16, up: bool) -> INPUT {
@@ -545,28 +696,92 @@ mod platform {
         let Some(volume) = endpoint_volume() else { return false };
         unsafe { volume.SetMute(muted, std::ptr::null()).is_ok() }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn 只有零个事件送达才允许换复制键() {
+            for sent in 0..=4 {
+                let mut batches = Vec::new();
+                let result = inject_copy(VK_INSERT, |events| {
+                    let keys: Vec<_> = events
+                        .iter()
+                        .map(|event| unsafe {
+                            let key = event.Anonymous.ki;
+                            assert_eq!(key.dwExtraInfo, att_hotkey::SYNTHETIC_EVENT_TAG as usize);
+                            assert_eq!(key.dwFlags & KEYEVENTF_EXTENDEDKEY != 0, key.wVk == VK_INSERT);
+                            (key.wVk, key.dwFlags & KEYEVENTF_KEYUP != 0)
+                        })
+                        .collect();
+                    batches.push(keys);
+                    if batches.len() == 1 {
+                        sent
+                    } else {
+                        events.len() as u32
+                    }
+                });
+                assert_eq!(result.is_none(), sent == 0);
+                assert_eq!(matches!(result, Some(Dispatch::Sent)), sent == 4);
+                assert_eq!(
+                    batches[0],
+                    [(VK_CONTROL, false), (VK_INSERT, false), (VK_INSERT, true), (VK_CONTROL, true)]
+                );
+                match sent {
+                    1 | 3 => assert_eq!(batches[1], [(VK_CONTROL, true)]),
+                    2 => assert_eq!(batches[1], [(VK_INSERT, true), (VK_CONTROL, true)]),
+                    _ => assert_eq!(batches.len(), 1),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{target_matches, FocusTarget};
 
+    fn target(pid: u32) -> FocusTarget {
+        FocusTarget {
+            pid,
+            #[cfg(windows)]
+            window: pid as usize,
+            #[cfg(windows)]
+            focus: pid as usize,
+        }
+    }
+
+    #[test]
+    fn 无复制授权直接拒绝() {
+        assert!(super::copy_selection_preserving(0, target(7), att_selection::CopyRoute::None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn 选区焦点比普通粘贴要求更严() {
+        let original = target(7);
+        let changed = FocusTarget { focus: 8, ..original };
+        assert_ne!(original, changed);
+        assert!(target_matches(Some(original), Some(changed)));
+    }
+
     #[test]
     fn 焦点目标未记录时保持旧行为() {
-        assert!(target_matches(None, Some(FocusTarget(7))));
+        assert!(target_matches(None, Some(target(7))));
         assert!(target_matches(None, None));
     }
 
     #[test]
     fn 焦点目标记录后必须仍是同一窗口() {
-        assert!(target_matches(Some(FocusTarget(7)), Some(FocusTarget(7))));
-        assert!(!target_matches(Some(FocusTarget(7)), Some(FocusTarget(8))));
-        assert!(!target_matches(Some(FocusTarget(7)), None));
+        assert!(target_matches(Some(target(7)), Some(target(7))));
+        assert!(!target_matches(Some(target(7)), Some(target(8))));
+        assert!(!target_matches(Some(target(7)), None));
     }
 
     #[test]
     fn 焦点目标不匹配时粘贴直接放弃() {
-        let error = super::paste_active_to(Some(FocusTarget(u64::MAX))).unwrap_err();
+        let error = super::paste_active_to(Some(target(u32::MAX))).unwrap_err();
         assert_eq!(error, "目标窗口已切换");
     }
 }

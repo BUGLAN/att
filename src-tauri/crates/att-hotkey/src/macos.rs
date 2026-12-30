@@ -130,7 +130,9 @@ fn make_tap(shared: Arc<Shared>, options: CGEventTapOptions) -> Result<CGEventTa
                     let code = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
                     let hid = hid_from_keycode(code);
                     shared.on_modifiers(mods_from_flags(event.get_flags()), Source::Key);
-                    if shared.on_key(code as u32, hid, matches!(event_type, CGEventType::KeyDown)) {
+                    let physical = (event.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID) == 0)
+                        .then(|| mods_from_flags(event.get_flags()));
+                    if shared.on_platform_key(code as u32, hid, matches!(event_type, CGEventType::KeyDown), physical) {
                         // 只读监听下 Drop 无效，事件照常送达
                         return CallbackResult::Drop;
                     }

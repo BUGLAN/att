@@ -24,6 +24,9 @@
       </div>
     </section>
 
+    <!-- 主导航用 v-show 切页，离开设置时显式卸载检测，停止续期。 -->
+    <SelectionDiagnostics v-if="isDesktop && appStore.currentPage === 'settings'" />
+
     <!-- 外部 API：给 SourceFlow 等外部进程一个稳定的回环令牌；最小权限到转写任务，默认全关 -->
     <section class="settings-section">
       <div class="settings-group">
@@ -335,6 +338,7 @@ import BaseButton from '@/components/common/BaseButton.vue'
 import BaseSelect from '@/components/common/BaseSelect.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import BackupExportDialog from '../BackupExportDialog.vue'
+import SelectionDiagnostics from '../SelectionDiagnostics.vue'
 import { api } from '@/api/client'
 import { useAppStore } from '@/stores/app'
 import { useSettingsStore } from '@/stores/settings'

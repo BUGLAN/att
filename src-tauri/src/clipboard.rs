@@ -15,7 +15,7 @@ use att_core::state::CoreState;
 use att_core::storage::json_store;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,14 @@ const INTERNAL_CHANGES_KEPT: usize = 8;
 
 /// 正在借用剪贴板读选区（[`pause_capture`]）的层数：大于 0 时监控不读内容
 static PAUSED: AtomicUsize = AtomicUsize::new(0);
+/// 划词关联不能跨过内部写入或借用。独立计数，不消费剪贴板历史的去重标记。
+static INTERNAL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn external_epoch() -> Option<u64> {
+    let epoch = INTERNAL_EPOCH.load(Ordering::SeqCst);
+    (PAUSED.load(Ordering::SeqCst) == 0).then_some(epoch)
+}
+
 /// 监控最近处理过的换代计数：据此判断借用之前的内容有没有入过库
 static LAST_SEEN: AtomicI64 = AtomicI64::new(i64::MIN);
 
@@ -45,19 +53,22 @@ impl Drop for CapturePause {
 
 pub(crate) fn pause_capture() -> CapturePause {
     PAUSED.fetch_add(1, Ordering::SeqCst);
+    INTERNAL_EPOCH.fetch_add(1, Ordering::SeqCst);
     CapturePause
 }
 
 /// 借用结束、原内容已放回：`before` 是借用前的换代计数。那份内容监控已经见过时，这次放回不算新复制；
 /// 没见过（刚复制就按了翻译快捷键）就照常入库，不能丢。
-pub(crate) fn skip_restored(before: i64) {
+/// 用放回时记录的换代计数，避免把稍后用户自己复制的内容误标为内部写入。
+pub(crate) fn skip_restored_at(before: i64, restored: i64) {
     if LAST_SEEN.load(Ordering::SeqCst) == before {
-        mark_internal_change();
+        push_change(restored);
     }
 }
 
 /// 写剪贴板成功后调用：记下此刻的换代计数（拿不到计数的平台什么也不做，靠内容标记）。
 pub(crate) fn mark_internal_change() {
+    INTERNAL_EPOCH.fetch_add(1, Ordering::SeqCst);
     if let Some(change) = crate::desktop::clipboard_change_count() {
         push_change(change);
     }
@@ -356,12 +367,15 @@ mod tests {
 
     #[test]
     fn 借用剪贴板_可嵌套_丢弃后恢复监控() {
+        let previous = external_epoch().unwrap();
         let first = pause_capture();
+        assert_eq!(external_epoch(), None);
         let second = pause_capture();
         drop(first);
         assert_eq!(PAUSED.load(Ordering::SeqCst), 1, "还有一层没结束");
         drop(second);
         assert_eq!(PAUSED.load(Ordering::SeqCst), 0);
+        assert_ne!(external_epoch().unwrap(), previous, "跨过借用的手势不能关联临时内容或回填");
     }
 
     #[test]

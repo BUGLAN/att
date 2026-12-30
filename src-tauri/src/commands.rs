@@ -385,6 +385,11 @@ pub(crate) fn open_main_settings(app: AppHandle, section: Option<String>) {
 
 // ---------------- 划词翻译 ----------------
 
+#[tauri::command]
+pub(crate) fn get_selection_diagnostics() -> Value {
+    crate::translate::diagnostics()
+}
+
 /// 悬浮窗页面挂载时拉取当前会话（页面加载晚于第一次推送的情形）；没有会话返回 null。
 #[tauri::command]
 pub(crate) fn get_translate_session() -> Value {
@@ -447,9 +452,9 @@ pub(crate) fn get_translate_icon_view() -> Value {
 
 /// 点了「譯」图标：翻译当时的选区。放到别的线程：首次会创建悬浮窗。
 #[tauri::command]
-pub(crate) async fn translate_icon_click(app: AppHandle, skill: Option<String>) {
+pub(crate) async fn translate_icon_click(app: AppHandle, skill: Option<String>, sequence: u64) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        crate::translate::icon::click(&app, skill.as_deref().unwrap_or("translate"))
+        crate::translate::icon::click(&app, skill.as_deref().unwrap_or("translate"), sequence)
     })
     .await;
 }

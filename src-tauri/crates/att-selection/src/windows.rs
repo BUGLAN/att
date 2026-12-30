@@ -1,24 +1,37 @@
 //! Windows：通过 UI Automation 读取前台应用的选区。
 //!
 //! 坐标是物理像素（进程按显示器感知 DPI），与窗口摆放用的坐标一致。
-//! Chromium 系（Chrome / Edge / VS Code）有人查询时才打开网页的无障碍树，第一次可能读不到，要再试几次。
+//! 仅查询 UIA / LegacyIAccessible / MSAA 明确给出的选区，不读取整个文档或控件值。
+
+mod events;
+mod legacy;
+mod target;
+pub use target::standard_edit_focus;
+use target::Target;
 
 use crate::geometry::{Area, Rect};
-use crate::{AppInfo, Reading};
+use crate::{AppInfo, CopyRoute, Hint, Method, Probe, Reading};
 use std::collections::HashSet;
-use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::{
+    mpsc::{sync_channel, SyncSender},
+    LazyLock,
+};
+use std::time::{Duration, Instant};
 use windows::core::Interface;
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{E_ACCESSDENIED, POINT, RPC_E_ACCESS_DENIED};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTreeWalker, UIA_TextPatternId,
+    IUIAutomationTreeWalker, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ImageControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
+    UIA_SliderControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId,
+    UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
 };
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
@@ -32,8 +45,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// 目标应用无响应时最多等这么久（毫秒）。
 const UIA_TIMEOUT_MS: u32 = 600;
-const WARM_UP_ATTEMPTS: usize = 4;
-const WARM_UP_INTERVAL: Duration = Duration::from_millis(120);
 const ANCESTORS: usize = 6;
 
 /// 终端类窗口：没有选中文字时 Ctrl+C 会中断正在跑的程序，绝不模拟复制。
@@ -45,8 +56,6 @@ const TERMINAL_CLASSES: [&str; 6] = [
     "VirtualConsoleClass",
     "org.wezfurlong.wezterm",
 ];
-
-static WARMED: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Default::default);
 
 fn wide_text(read: impl FnOnce(&mut [u16]) -> i32) -> String {
     let mut buffer = [0u16; 260];
@@ -109,59 +118,8 @@ pub fn running_apps() -> Vec<AppInfo> {
     pids.into_iter().filter_map(app_of).collect()
 }
 
-pub fn read(at: Option<(f64, f64)>) -> Reading {
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.is_null() {
-        return Reading::Unsupported { try_copy: false };
-    }
-    let class = class_of(hwnd);
-    let pid = pid_of(hwnd);
-    let terminal = TERMINAL_CLASSES.contains(&class.as_str());
-    let chromium = class.starts_with("Chrome_WidgetWin_");
-    let automation = match automation() {
-        Ok(automation) => automation,
-        Err(error) => {
-            tracing::warn!("UI Automation 不可用: {error}");
-            return Reading::Unsupported { try_copy: !terminal };
-        }
-    };
-    let first_time = WARMED.lock().unwrap_or_else(|e| e.into_inner()).insert(pid);
-    let attempts = if first_time { WARM_UP_ATTEMPTS } else { 1 };
-    let mut found = Found::default();
-    for attempt in 0..attempts {
-        if attempt > 0 {
-            std::thread::sleep(WARM_UP_INTERVAL);
-        }
-        found = read_once(&automation, at, pid);
-        if found.protected {
-            return Reading::Protected;
-        }
-        if let Some((text, area)) = found.selection.take() {
-            return Reading::Selected { text, area, block: None };
-        }
-    }
-    // 编辑器里内嵌的终端（xterm.js）同样不能模拟 Ctrl+C
-    let copy_safe = !terminal && !found.in_terminal;
-    if found.supported {
-        // VS Code 的编辑区、网页里嵌的 PDF 会漏报选区
-        Reading::Empty { try_copy: copy_safe && chromium }
-    } else {
-        Reading::Unsupported { try_copy: copy_safe }
-    }
-}
-
-#[derive(Default)]
-struct Found {
-    selection: Option<(String, Option<Area>)>,
-    supported: bool,
-    protected: bool,
-    in_terminal: bool,
-}
-
 fn automation() -> windows::core::Result<IUIAutomation> {
     unsafe {
-        // 已初始化（S_FALSE / RPC_E_CHANGED_MODE）都不影响后续调用
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let automation: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
         if let Ok(tunable) = automation.cast::<IUIAutomation2>() {
             let _ = tunable.SetConnectionTimeout(UIA_TIMEOUT_MS);
@@ -171,67 +129,314 @@ fn automation() -> windows::core::Result<IUIAutomation> {
     }
 }
 
-fn read_once(automation: &IUIAutomation, at: Option<(f64, f64)>, pid: u32) -> Found {
-    let mut found = Found::default();
-    let Ok(walker) = (unsafe { automation.RawViewWalker() }) else { return found };
-    if let Ok(focused) = unsafe { automation.GetFocusedElement() } {
-        found.in_terminal = unsafe { focused.CurrentClassName() }.is_ok_and(|name| name.to_string().contains("xterm"));
-        search(&walker, focused, &mut found);
-    }
-    if found.selection.is_none() && !found.protected {
-        let hit = at.and_then(|(x, y)| unsafe { automation.ElementFromPoint(POINT { x: x as i32, y: y as i32 }) }.ok());
-        // 光标下可能是别的应用的窗口
-        if let Some(hit) = hit.filter(|hit| unsafe { hit.CurrentProcessId() }.is_ok_and(|owner| owner as u32 == pid)) {
-            search(&walker, hit, &mut found);
-        }
-    }
-    found
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    Sensitive,
+    Unavailable,
 }
 
-/// 从元素开始往上找第一个有选区的文本容器。
-fn search(walker: &IUIAutomationTreeWalker, start: IUIAutomationElement, found: &mut Found) {
-    let mut current = Some(start);
-    for _ in 0..ANCESTORS {
-        let Some(element) = current else { return };
-        if unsafe { element.CurrentIsPassword() }.is_ok_and(|password| password.as_bool()) {
-            found.protected = true;
-            return;
+type Check<T> = Result<T, Block>;
+
+/// 不支持某个模式时可尝试下一层。权限拒绝不能绕道其他接口。
+fn optional<T>(value: windows::core::Result<T>) -> Check<Option<T>> {
+    match value {
+        Ok(v) => Ok(Some(v)),
+        Err(error) if matches!(error.code(), E_ACCESSDENIED | RPC_E_ACCESS_DENIED) => Err(Block::Sensitive),
+        Err(_) => Ok(None),
+    }
+}
+
+impl Block {
+    fn probe(self) -> Probe {
+        let (reading, hint) = match self {
+            Self::Sensitive => (Reading::Protected, Hint::Sensitive),
+            Self::Unavailable => (Reading::Unsupported { try_copy: false }, Hint::Unknown),
+        };
+        Probe { reading, hint, copy: CopyRoute::None, method: Method::None }
+    }
+}
+
+#[derive(Default)]
+struct Found {
+    selection: Option<(String, Option<Area>, Method)>,
+    supported: bool,
+    text: bool,
+    object: bool,
+    terminal: bool,
+    shortcut: bool,
+    edit: Option<bool>,
+    watch: Option<IUIAutomationElement>,
+}
+
+fn control_hint(role: Option<UIA_CONTROLTYPE_ID>) -> Hint {
+    let Some(role) = role else { return Hint::Unknown };
+    if [UIA_EditControlTypeId, UIA_TextControlTypeId, UIA_DocumentControlTypeId].contains(&role) {
+        Hint::Text
+    } else if [
+        UIA_ButtonControlTypeId,
+        UIA_CheckBoxControlTypeId,
+        UIA_ImageControlTypeId,
+        UIA_ListItemControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_RadioButtonControlTypeId,
+        UIA_ScrollBarControlTypeId,
+        UIA_SliderControlTypeId,
+        UIA_TabItemControlTypeId,
+        UIA_TreeItemControlTypeId,
+    ]
+    .contains(&role)
+    {
+        Hint::NonText
+    } else {
+        Hint::Unknown
+    }
+}
+
+impl Found {
+    fn finish(self) -> Probe {
+        if let Some((text, area, method)) = self.selection {
+            return Probe {
+                reading: Reading::Selected { text, area, block: None },
+                hint: Hint::Text,
+                copy: CopyRoute::None,
+                method,
+            };
         }
-        let pattern = unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) };
-        if let Ok(pattern) = pattern {
-            found.supported = true;
-            if let Some(selection) = selection_of(&pattern) {
-                found.selection = Some(selection);
-                return;
+        let (hint, copy) = if self.object {
+            (Hint::NonText, CopyRoute::None)
+        } else if self.terminal {
+            (Hint::Unknown, CopyRoute::None)
+        } else if let Some(selected) = self.edit {
+            (Hint::Text, if selected { CopyRoute::StandardEdit } else { CopyRoute::None })
+        } else if self.shortcut {
+            (Hint::Text, CopyRoute::Shortcut)
+        } else if self.text || self.supported {
+            (Hint::Text, CopyRoute::None)
+        } else {
+            (Hint::Unknown, CopyRoute::None)
+        };
+        let try_copy = copy != CopyRoute::None;
+        let reading = if self.supported || self.edit.is_some() {
+            Reading::Empty { try_copy }
+        } else {
+            Reading::Unsupported { try_copy }
+        };
+        Probe { reading, hint, copy, method: Method::None }
+    }
+}
+
+struct Request {
+    target: Target,
+    at: Option<(f64, f64)>,
+    deadline: Instant,
+    reply: SyncSender<Probe>,
+}
+
+// 每个进程只开一条 MTA 线程。MSAA 提供方可能无响应，限长队列防止堆积请求或泄漏线程。
+static WORKER: LazyLock<SyncSender<Request>> = LazyLock::new(|| {
+    let (tx, rx) = sync_channel::<Request>(1);
+    let _ = std::thread::Builder::new().name("selection-mta".into()).spawn(move || {
+        let Ok(()) = (unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }).ok() else { return };
+        for request in rx {
+            // 事件订阅与 UIA 实例的生命周期均不跨请求。
+            let result = request.validate().and_then(|_| request.run(optional(automation())?.as_ref()));
+            let _ = request.reply.send(result.unwrap_or_else(Block::probe));
+        }
+        unsafe { CoUninitialize() };
+    });
+    tx
+});
+
+pub fn probe(at: Option<(f64, f64)>) -> Probe {
+    let target = match Target::current() {
+        Ok(t) => t,
+        Err(e) => return e.probe(),
+    };
+    let (reply, rx) = sync_channel(1);
+    let deadline = Instant::now() + Duration::from_millis(950);
+    if WORKER.try_send(Request { target, at, deadline, reply }).is_ok() {
+        if let Ok(result) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            return match Target::current() {
+                Ok(now) if now == target => result,
+                Err(reason) => reason.probe(),
+                _ => Block::Unavailable.probe(),
+            };
+        }
+    }
+    Block::Unavailable.probe()
+}
+
+impl Request {
+    fn validate(&self) -> Check<()> {
+        if Instant::now() >= self.deadline || Target::current()? != self.target {
+            return Err(Block::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn run(&self, ui: Option<&IUIAutomation>) -> Check<Probe> {
+        // 有些控件在首次请求后才建立辅助功能树，另一些在鼠标松开后异步提交选区。
+        for delay in [65, 120, 0] {
+            self.validate()?;
+            let mut found = Found { edit: self.target.edit()?, terminal: self.target.terminal(), ..Found::default() };
+            if let Some(ui) = ui {
+                self.search_ui(ui, &mut found)?;
+            }
+            if found.selection.is_none() {
+                self.validate()?;
+                legacy::from_window(self.target, &mut found)?;
+            }
+            if delay == 0 || found.selection.is_some() || found.object || found.edit == Some(false) {
+                // 同一个 HWND 可托管多个虚拟编辑器，快捷键还要核对实际的 UIA 焦点。
+                if found.shortcut && found.selection.is_none() {
+                    if let (Some(ui), Some(watched)) = (ui, found.watch.as_ref()) {
+                        unsafe {
+                            let current = optional(ui.GetFocusedElement())?.ok_or(Block::Unavailable)?;
+                            found.shortcut =
+                                optional(ui.CompareElements(&current, watched))?.is_some_and(|v| v.as_bool());
+                        }
+                    }
+                }
+                return Ok(found.finish());
+            }
+            self.validate()?;
+            let delay = Duration::from_millis(delay);
+            if let (Some(ui), Some(element)) = (ui, found.watch.as_ref()) {
+                events::wait(ui, element, delay)?;
+            } else {
+                std::thread::sleep(delay);
             }
         }
-        current = unsafe { walker.GetParentElement(&element) }.ok();
+        Err(Block::Unavailable)
+    }
+
+    fn search_ui(&self, ui: &IUIAutomation, found: &mut Found) -> Check<()> {
+        unsafe {
+            let walker = optional(ui.RawViewWalker())?;
+            if let Some(focused) = optional(ui.GetFocusedElement())? {
+                self.search(walker.as_ref(), focused, true, found)?;
+            }
+            if let Some((x, y)) = self.at.filter(|_| found.selection.is_none()) {
+                let point = POINT { x: x as i32, y: y as i32 };
+                if self.target.hit(point.x, point.y) {
+                    if let Some(hit) = optional(ui.ElementFromPoint(point))? {
+                        self.search(walker.as_ref(), hit, false, found)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 只在同一前台窗口内向上查找。命中元素和祖先都不能代替焦点控件授权快捷键。
+    fn search(
+        &self,
+        walker: Option<&IUIAutomationTreeWalker>,
+        start: IUIAutomationElement,
+        focus: bool,
+        found: &mut Found,
+    ) -> Check<()> {
+        let mut current = Some(start);
+        for level in 0..ANCESTORS {
+            let Some(element) = current else { break };
+            self.validate()?;
+            let leaf = level == 0;
+            unsafe {
+                if optional(element.CurrentProcessId())? != Some(self.target.pid as i32) {
+                    if leaf && focus {
+                        return Err(Block::Unavailable);
+                    }
+                    break;
+                }
+                let hwnd = optional(element.CurrentNativeWindowHandle())?.unwrap_or_default().0;
+                if !hwnd.is_null() && !self.target.owns(hwnd) {
+                    if leaf && focus {
+                        return Err(Block::Unavailable);
+                    }
+                    break;
+                }
+                let Some(password) = optional(element.CurrentIsPassword())? else { return Err(Block::Unavailable) };
+                if password.as_bool() {
+                    return Err(Block::Sensitive);
+                }
+                let legacy = legacy::pattern(&element, leaf, found)?;
+                let role = optional(element.CurrentControlType())?;
+                if leaf {
+                    let hint = control_hint(role);
+                    found.object |= hint == Hint::NonText;
+                    found.text |= hint == Hint::Text;
+                }
+                let class = optional(element.CurrentClassName())?;
+                found.terminal |= class.as_ref().is_some_and(|s| s.to_string().to_ascii_lowercase().contains("xterm"));
+                if let Some(pattern) =
+                    optional(element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId))?
+                {
+                    found.supported = true;
+                    let unreadable = selection_of(&pattern, found)?;
+                    if leaf && focus {
+                        found.watch = Some(element.clone());
+                        found.shortcut = unreadable
+                            && self.target.focus != 0
+                            && (hwnd.is_null() || hwnd as usize == self.target.focus)
+                            && class.is_some_and(|s| !s.is_empty())
+                            && role.is_some_and(|r| [UIA_EditControlTypeId, UIA_DocumentControlTypeId].contains(&r))
+                            && optional(element.CurrentHasKeyboardFocus())?.is_some_and(|v| v.as_bool())
+                            && optional(element.CurrentIsEnabled())?.is_some_and(|v| v.as_bool());
+                    }
+                }
+                if let Some(legacy) = legacy.filter(|_| found.selection.is_none() && leaf) {
+                    legacy::read(&legacy, found)?;
+                }
+                if found.selection.is_some() || hwnd as usize == self.target.window {
+                    break;
+                }
+                let Some(walker) = walker else { break };
+                current = optional(walker.GetParentElement(&element))?;
+            }
+        }
+        Ok(())
     }
 }
 
-fn selection_of(pattern: &IUIAutomationTextPattern) -> Option<(String, Option<Area>)> {
-    let ranges = unsafe { pattern.GetSelection() }.ok()?;
-    let count = unsafe { ranges.Length() }.ok()?;
+/// 返回是否有明确非折叠、却取不到文字的范围。空白、对象占位符和插入点均不能授权快捷键。
+fn selection_of(pattern: &IUIAutomationTextPattern, found: &mut Found) -> Check<bool> {
+    let Some(ranges) = optional(unsafe { pattern.GetSelection() })? else { return Ok(false) };
+    let count = optional(unsafe { ranges.Length() })?.unwrap_or_default();
     let mut texts = Vec::new();
     let mut lines = Vec::new();
+    let mut unreadable = false;
     for index in 0..count {
-        let Ok(range) = (unsafe { ranges.GetElement(index) }) else { continue };
-        if let Ok(text) = unsafe { range.GetText(-1) } {
-            texts.push(text.to_string());
-        }
-        if let Ok(array) = unsafe { range.GetBoundingRectangles() } {
-            lines.extend(take_rects(array));
+        unsafe {
+            let Some(range) = optional(ranges.GetElement(index))? else { continue };
+            let text = optional(range.GetText(-1))?.unwrap_or_default().to_string();
+            if text.is_empty() {
+                unreadable |= optional(range.CompareEndpoints(
+                    TextPatternRangeEndpoint_Start,
+                    &range,
+                    TextPatternRangeEndpoint_End,
+                ))?
+                .is_some_and(|n| n < 0);
+                continue;
+            }
+            if text.contains('\u{fffc}') && text.chars().all(|c| c == '\u{fffc}' || c.is_whitespace()) {
+                found.object = true;
+                continue;
+            }
+            texts.push(text.replace('\u{fffc}', ""));
+            if let Some(array) = optional(range.GetBoundingRectangles())? {
+                lines.extend(take_rects(array));
+            }
         }
     }
     let text = texts.join("\n");
-    if text.trim().is_empty() {
-        return None;
+    if !text.trim().is_empty() {
+        let area = lines
+            .last()
+            .copied()
+            .map(|end| Area { bounds: lines.iter().skip(1).fold(lines[0], |all, line| all.union(line)), end });
+        found.selection = Some((text, area, Method::Uia));
     }
-    let area = lines
-        .last()
-        .copied()
-        .map(|end| Area { bounds: lines.iter().skip(1).fold(lines[0], |all, line| all.union(line)), end });
-    Some((text, area))
+    Ok(unreadable)
 }
 
 /// 每行一个矩形，按 [左, 上, 宽, 高] 平铺在 double 数组里；读完释放数组。
@@ -243,8 +448,11 @@ fn take_rects(array: *mut SAFEARRAY) -> Vec<Rect> {
     unsafe {
         if let (Ok(low), Ok(high)) = (SafeArrayGetLBound(array, 1), SafeArrayGetUBound(array, 1)) {
             let mut data = std::ptr::null_mut();
-            if high >= low && SafeArrayAccessData(array, &mut data).is_ok() {
-                let values = std::slice::from_raw_parts(data as *const f64, (high - low + 1) as usize);
+            if high >= low
+                && (*array).cbElements as usize == size_of::<f64>()
+                && SafeArrayAccessData(array, &mut data).is_ok()
+            {
+                let values = std::slice::from_raw_parts(data as *const f64, (high as i64 - low as i64 + 1) as usize);
                 let lines = values.as_chunks::<4>().0.iter();
                 rects.extend(
                     lines.map(|[x, y, width, height]| Rect::new(*x, *y, *width, *height)).filter(Rect::is_usable),
@@ -276,6 +484,15 @@ pub fn edit_target(expected: &str) -> Option<EditTarget> {
         return None;
     }
     let pid = pid_of(window);
+    struct Apartment(bool);
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _com = Apartment(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
     let ui = automation().ok()?;
     unsafe {
         let element = ui.GetFocusedElement().ok()?;
@@ -344,5 +561,51 @@ fn take_runtime_id(array: *mut SAFEARRAY) -> Option<Vec<i32>> {
         })();
         let _ = SafeArrayDestroy(array);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Accessibility::{UIA_CustomControlTypeId, UIA_PaneControlTypeId, UIA_WindowControlTypeId};
+
+    #[test]
+    fn 自绘和空文本控件不允许复制() {
+        for role in [None, Some(UIA_WindowControlTypeId), Some(UIA_PaneControlTypeId), Some(UIA_CustomControlTypeId)] {
+            assert_eq!(control_hint(role), Hint::Unknown);
+        }
+        assert_eq!(control_hint(Some(UIA_ImageControlTypeId)), Hint::NonText);
+        assert_eq!(control_hint(Some(UIA_DocumentControlTypeId)), Hint::Text);
+        let unknown = Found::default().finish();
+        assert_eq!(unknown.hint, Hint::Unknown);
+        assert_eq!(unknown.reading, Reading::Unsupported { try_copy: false });
+        let empty = Found { supported: true, text: true, ..Default::default() }.finish();
+        assert_eq!(empty.copy, CopyRoute::None);
+        assert_eq!(empty.reading, Reading::Empty { try_copy: false });
+    }
+
+    #[test]
+    fn 复制需要明确证据且对象与终端有否决权() {
+        for (edit, shortcut, expected) in [
+            (Some(true), true, CopyRoute::StandardEdit),
+            (Some(false), true, CopyRoute::None),
+            (None, true, CopyRoute::Shortcut),
+            (None, false, CopyRoute::None),
+        ] {
+            let found = || Found { edit, shortcut, supported: true, ..Default::default() };
+            assert_eq!(found().finish().copy, expected);
+            assert_eq!(Found { terminal: true, ..found() }.finish().copy, CopyRoute::None);
+            assert_eq!(Found { object: true, ..found() }.finish().copy, CopyRoute::None);
+        }
+    }
+
+    #[test]
+    fn 权限拒绝禁止绕道重试() {
+        for code in [E_ACCESSDENIED, RPC_E_ACCESS_DENIED] {
+            let denied = optional::<()>(Err(code.into())).unwrap_err().probe();
+            assert_eq!(denied.hint, Hint::Sensitive);
+            assert_eq!(denied.copy, CopyRoute::None);
+            assert_eq!(denied.reading, Reading::Protected);
+        }
     }
 }

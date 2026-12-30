@@ -74,6 +74,38 @@
             <span>可选用支持「选中文本」的技能。</span>
             <BaseButton size="sm" @click="goSection('presets')">自定义技能</BaseButton>
           </div>
+          <div class="setting-item">
+            <div class="setting-info">
+              <span class="setting-label">取词方式</span>
+              <span v-if="smart" class="setting-desc">系统读不到选中文字时，点击划词入口或按快捷键才会尝试复制并还原剪贴板，或提示你手动复制。</span>
+              <span v-else class="setting-desc">只通过系统接口读取选中文字，不使用剪贴板。</span>
+            </div>
+            <BaseSelect
+              :model-value="settings.selection_mode"
+              :disabled="saving"
+              aria-label="取词方式"
+              @update:model-value="save({ selection_mode: $event })"
+            >
+              <option value="standard">标准取词</option>
+              <option value="smart">智能取词</option>
+            </BaseSelect>
+          </div>
+          <div class="setting-item auto-copy">
+            <div class="setting-info">
+              <span class="setting-label">识别选中自动复制</span>
+              <span class="setting-desc">{{ smart ? '如果应用在选中时自动复制，落墨可从剪贴板读取这次选中的文字。' : '仅智能取词可用。' }}</span>
+            </div>
+            <label class="toggle-switch">
+              <input
+                type="checkbox"
+                aria-label="识别选中自动复制"
+                :checked="smart && settings.detect_auto_copy"
+                :disabled="saving || !smart"
+                @change="save({ detect_auto_copy: $event.target.checked })"
+              >
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
         </template>
         <span v-else class="ui-meta">正在读取划词设置…</span>
         <div v-if="needsAccessibility" class="settings-note warn">
@@ -226,6 +258,7 @@ const appStore = useAppStore()
 const settingsStore = useSettingsStore()
 
 const { settings, skills, saving, failed, resetKey, save, retry } = useAssistantSettings()
+const smart = computed(() => settings.value?.selection_mode === 'smart')
 const choices = computed(() => sourceSkills(skills.value, 'selection'))
 const remaining = computed(() => choices.value.filter((skill) => !settings.value.toolbar.includes(skill.id)))
 
@@ -352,3 +385,14 @@ onMounted(() => {
 
 onBeforeUnmount(() => window.removeEventListener('focus', refresh))
 </script>
+
+<style scoped>
+.auto-copy {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.auto-copy input:disabled + .toggle-slider {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+</style>

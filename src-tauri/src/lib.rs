@@ -364,6 +364,7 @@ pub fn run() {
             commands::assistant_open,
             commands::assistant_read_clipboard,
             commands::assistant_output,
+            commands::get_selection_diagnostics,
             commands::get_translate_session,
             commands::translate_panel_close,
             commands::translate_panel_focus,
@@ -631,7 +632,8 @@ fn start_hotkey_listener(
             }
         }
         HotkeyAction::DismissTranslation => {
-            if phase == att_hotkey::KeyPhase::Pressed {
+            // 等待复制时按键代次会中止本次取词，不应同时关闭原来的固定面板。
+            if phase == att_hotkey::KeyPhase::Pressed && !translate::waiting_for_copy() {
                 let app = app.clone();
                 std::thread::spawn(move || translate::panel::close(&app, true));
             }

@@ -8,7 +8,7 @@
         type="button"
         :class="{ 'is-hover': index === i }"
         :aria-label="skill.name"
-        @click="translateIcon.click(skill.id)"
+        @click="translateIcon.click(skill.id, view.sequence)"
       >{{ skill.name }}</button>
     </div>
     <button
@@ -17,7 +17,7 @@
       class="chip-icon"
       :class="{ 'is-hover': hovered }"
       :aria-label="label"
-      @click="translateIcon.click(single.id)"
+      @click="translateIcon.click(single.id, view.sequence)"
     >
       <span class="chip-glyph">{{ glyph }}</span>
     </button>
@@ -38,7 +38,8 @@ const hovered = ref(false)
 const index = ref(-1)
 const toolbar = computed(() => [...(view.value.skills || []), { id: '', name: '更多' }])
 const single = computed(() => view.value.skills?.[0] || { id: 'translate', name: '翻译' })
-const label = computed(() => single.value.id === 'translate' ? '翻译选中文本' : single.value.name)
+const label = computed(() => view.value?.candidate ? '点击获取选中文字' :
+  single.value.id === 'translate' ? '翻译选中文本' : single.value.name)
 const glyph = computed(() => {
   if (!single.value.id) return '墨'
   if (single.value.icon) return single.value.icon

@@ -31,7 +31,7 @@ cargo test -p att-core --test local_engine_wiring -- --ignored --nocapture
 - 前端 HTTP 只走 `src/api/client.js`，桌面调用只走 `src/composables/useElectron.js`。启动例外限于 `src/floating.js` 的 `window.floatingAPI` 垫片和 `client.js` 获取端口、令牌的 `invoke`。
 - 录音状态只由 `src-tauri/src/recording.rs` 的 Actor 推进。前端录音纯逻辑放 `src/composables/recorder/*.mjs`，在 `tests/test_recorder_*.mjs` 补测试。
 - `src-tauri/crates/att-core` 不依赖桌面框架。`att-server` 仅监听回环地址，只提供前端在用的接口和 README 约定的外部转写接口。
-- 读取选区只走 `crates/att-selection` 的系统接口，自动检测不得碰剪贴板。主动触发需要模拟复制时用 `desktop::copy_selection_preserving`，它会完整保管并放回原内容、暂停剪贴板监控。翻译日志不记原文、译文和追问，也不记上游报错原文。
+- 读取选区只走 `crates/att-selection` 的系统接口，自动检测禁止模拟复制或读取剪贴板正文。智能取词仅按系统通知和来源元数据关联选中自动复制，用户点击后再核验。未知控件、敏感区域、终端不得模拟按键。主动触发且有可安全复制的证据时用 `desktop::copy_selection_preserving`，它会完整保管并放回原内容、暂停剪贴板监控。翻译日志不记原文、译文和追问，也不记上游报错原文。
 - LLM 思考强度只经 `ModelParams.reasoning_effort` 交网关映射。上游不支持时由网关移除参数重试，`output_truncated` 等确定性失败不得回退重跑。
 
 ## 数据与凭据

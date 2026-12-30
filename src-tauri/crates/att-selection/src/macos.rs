@@ -1,13 +1,13 @@
 //! macOS：通过辅助功能接口（AXUIElement）读取前台应用的选区。
 //!
-//! 各类应用的实际行为（2026-12 实测）：
-//! - Chrome / Electron 平时不建网页的无障碍树，读一次应用的 `AXRole`（Electron 还要设 `AXManualAccessibility`）
-//!   才会按需打开，第一次读可能还没准备好；能给文字，选区坐标是零尺寸；跨段的选区不带换行，要按段落再取一遍；
-//! - Safari 的网页没有 `AXSelectedText`，要走 text marker 那一套；坐标可用；
-//! - 预览里的 PDF 只给文字，不给坐标；原生文本框文字和坐标都有。
+//! 先问焦点控件，再沿鼠标命中路径找选区。仅报告可用的复制动作，探测阶段不执行。
+//! 部分控件按需建树、只提供字符范围或 text marker，也可能只给文字不给坐标。
+
+mod menu;
+pub use menu::copy_menu;
 
 use crate::geometry::{Area, Rect};
-use crate::{AppInfo, Reading};
+use crate::{AppInfo, CopyRoute, Hint, Method, Probe, Reading};
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFRange, CFType, CFTypeID, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -49,9 +49,12 @@ const AX_VALUE_CG_RECT: u32 = 3;
 const AX_VALUE_CF_RANGE: u32 = 4;
 /// kAXErrorNoValue：有这个属性，只是现在没有值
 const AX_ERROR_NO_VALUE: i32 = -25212;
+const AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+const PROBE_BUDGET: Duration = Duration::from_millis(600);
+const RETRY_INTERVAL: Duration = Duration::from_millis(35);
 
 /// 应用无响应时单次询问最多等这么久。
-const MESSAGING_TIMEOUT: f32 = 0.4;
+const MESSAGING_TIMEOUT: f32 = 0.18;
 /// 第一次读某个应用时，等它把无障碍树建起来。
 const WARM_UP_ATTEMPTS: usize = 4;
 const WARM_UP_INTERVAL: Duration = Duration::from_millis(120);
@@ -80,13 +83,17 @@ impl Element {
         if raw.is_null() {
             return None;
         }
-        let element = Self(unsafe { CFType::wrap_under_create_rule(raw) });
-        unsafe { AXUIElementSetMessagingTimeout(element.raw(), MESSAGING_TIMEOUT) };
-        Some(element)
+        Self::from_value(unsafe { CFType::wrap_under_create_rule(raw) })
     }
 
     fn from_value(value: CFType) -> Option<Self> {
-        (value.type_of() == unsafe { AXUIElementGetTypeID() }).then_some(Self(value))
+        if value.type_of() != unsafe { AXUIElementGetTypeID() } {
+            return None;
+        }
+        // AX 超时只作用于当前引用，不会被子元素继承。
+        let element = Self(value);
+        unsafe { AXUIElementSetMessagingTimeout(element.raw(), MESSAGING_TIMEOUT) };
+        Some(element)
     }
 
     fn raw(&self) -> CFTypeRef {
@@ -133,8 +140,24 @@ impl Element {
         wrap(status, found).ok().and_then(Element::from_value)
     }
 
+    fn boolean(&self, name: &str) -> Option<bool> {
+        self.attribute(name).ok()?.downcast::<CFBoolean>().map(bool::from)
+    }
+
     fn is_password(&self) -> bool {
-        self.string("AXSubrole").is_ok_and(|subrole| subrole == "AXSecureTextField")
+        // 属性不适用很常见，但通信失败时不能把未知的密码状态当成安全。
+        match self.string("AXSubrole") {
+            Ok(subrole) if subrole == "AXSecureTextField" => return true,
+            Err(status) if !matches!(status, AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NO_VALUE) => return true,
+            _ => {}
+        }
+        self.boolean("AXProtectedContent") == Some(true)
+    }
+
+    fn selected_range(&self) -> Option<(CFType, RawRange)> {
+        let value = self.attribute("AXSelectedTextRange").ok()?;
+        let range: RawRange = ax_value(&value, AX_VALUE_CF_RANGE)?;
+        range.valid().then_some((value, range))
     }
 }
 
@@ -169,51 +192,66 @@ struct RawRange {
     length: isize,
 }
 
+impl RawRange {
+    fn valid(&self) -> bool {
+        self.location >= 0 && self.length >= 0 && self.location.checked_add(self.length).is_some()
+    }
+}
+
 fn range_value(location: isize, length: isize) -> Option<CFType> {
     let range = CFRange { location, length };
     let raw = unsafe { AXValueCreate(AX_VALUE_CF_RANGE, (&range as *const CFRange).cast()) };
     (!raw.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(raw) })
 }
 
-/// 一个元素上的选区；`Ok(None)` = 支持但没有选中，`Err(())` = 不支持。
-fn selection_of(element: &Element) -> Result<Option<(String, Option<Area>)>, ()> {
+struct Selection {
+    text: String,
+    area: Option<Area>,
+    method: Method,
+}
+
+/// 有的控件只支持范围查询。绝不把整个 AXValue 当作选中文字。
+fn selection_of(element: &Element, supported: &mut bool) -> Option<Selection> {
     let plain = element.string("AXSelectedText");
-    if let Ok(text) = &plain {
-        if !text.trim().is_empty() {
-            let area = range_area(element, text);
-            return Ok(Some((with_paragraphs(element, text).unwrap_or_else(|| text.clone()), area)));
+    let range = element.selected_range();
+    *supported |= range.is_some() || matches!(plain, Ok(_) | Err(AX_ERROR_NO_VALUE));
+    let mut text = plain.unwrap_or_default();
+    if text.is_empty() {
+        if let Some((value, range)) = &range {
+            if range.length > 0 {
+                text = element
+                    .query("AXStringForRange", value)
+                    .ok()
+                    .and_then(|value| value.downcast::<CFString>())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+            }
         }
     }
-    // WebKit / Chromium 的网页：选区用不透明的 text marker 表示
+    if !text.trim().is_empty() {
+        let area = range.as_ref().and_then(|(value, range)| range_area(element, &text, value, range));
+        let text =
+            range.as_ref().and_then(|(_, range)| with_paragraphs(element, &text, range.location)).unwrap_or(text);
+        return Some(Selection { text, area, method: Method::Ax });
+    }
     let marker = element.attribute("AXSelectedTextMarkerRange");
-    if let Ok(marker) = &marker {
-        let text = element
-            .query("AXStringForTextMarkerRange", marker)
-            .ok()
-            .and_then(|value| value.downcast::<CFString>())
-            .map(|text| text.to_string())
-            .unwrap_or_default();
-        if !text.trim().is_empty() {
-            let bounds = element.query("AXBoundsForTextMarkerRange", marker).ok().and_then(|value| rect_of(&value));
-            return Ok(Some((text, bounds.map(|bounds| Area { bounds, end: last_line(&bounds) }))));
-        }
+    *supported |= matches!(marker, Ok(_) | Err(AX_ERROR_NO_VALUE));
+    let marker = marker.ok()?;
+    let text = element.query("AXStringForTextMarkerRange", &marker).ok()?.downcast::<CFString>()?.to_string();
+    if text.trim().is_empty() {
+        return None;
     }
-    let supported = |result: Result<(), i32>| !matches!(result, Err(status) if status != AX_ERROR_NO_VALUE);
-    if supported(plain.map(|_| ())) || supported(marker.map(|_| ())) {
-        Ok(None)
-    } else {
-        Err(())
-    }
+    let bounds = element.query("AXBoundsForTextMarkerRange", &marker).ok().and_then(|value| rect_of(&value));
+    let area = bounds.map(|bounds| Area { bounds, end: last_line(&bounds) });
+    Some(Selection { text, area, method: Method::Marker })
 }
 
 /// Chromium 把跨段的选区首尾相接成一行：按段落逐段取一遍，用换行连起来。
 /// 逐段拼接必须与原文完全一致才采用，否则返回 None。
-fn with_paragraphs(element: &Element, text: &str) -> Option<String> {
+fn with_paragraphs(element: &Element, text: &str, location: isize) -> Option<String> {
     if text.contains('\n') {
         return None;
     }
-    let range = element.attribute("AXSelectedTextRange").ok()?;
-    let RawRange { location, .. } = ax_value(&range, AX_VALUE_CF_RANGE)?;
     let mut from = element.query("AXTextMarkerForIndex", &CFNumber::from(location as i64).as_CFType()).ok()?;
     let started = Instant::now();
     let mut paragraphs = Vec::new();
@@ -250,10 +288,9 @@ fn last_line(bounds: &Rect) -> Rect {
 }
 
 /// 用字符范围问选区坐标：整个选区的外框，加上最后一个可见字符那一行。
-fn range_area(element: &Element, text: &str) -> Option<Area> {
-    let range = element.attribute("AXSelectedTextRange").ok()?;
-    let RawRange { location, length } = ax_value(&range, AX_VALUE_CF_RANGE)?;
-    let bounds = element.query("AXBoundsForRange", &range).ok().and_then(|value| rect_of(&value))?;
+fn range_area(element: &Element, text: &str, value: &CFType, range: &RawRange) -> Option<Area> {
+    let RawRange { location, length } = *range;
+    let bounds = element.query("AXBoundsForRange", value).ok().and_then(|value| rect_of(&value))?;
     let visible = text.trim_end().encode_utf16().count() as isize;
     let end = (visible > 0 && visible <= length)
         .then(|| range_value(location + visible - 1, 1))
@@ -266,97 +303,184 @@ fn range_area(element: &Element, text: &str) -> Option<Area> {
 
 /// 光标下整段都被选中的那个元素（三击选段时用它的边框避开已选文字）。
 fn covered_block(hit: &Element, text: &str) -> Option<Rect> {
+    if hit.string("AXRole").as_deref() != Ok("AXStaticText") {
+        return None;
+    }
     let value = hit.string("AXValue").ok()?;
     let value = value.trim();
     (!value.is_empty() && text.contains(value)).then(|| hit.rect("AXFrame")).flatten()
 }
 
-pub fn read(at: Option<(f64, f64)>) -> Reading {
-    if !unsafe { AXIsProcessTrusted() } {
-        return Reading::NoPermission;
+fn role_hint(role: &str) -> Hint {
+    match role {
+        "AXSecureTextField" => Hint::Sensitive,
+        "AXTextField" | "AXTextArea" | "AXStaticText" | "AXWebArea" | "AXSearchField" => Hint::Text,
+        "AXButton"
+        | "AXCheckBox"
+        | "AXRadioButton"
+        | "AXSlider"
+        | "AXImage"
+        | "AXIcon"
+        | "AXMenu"
+        | "AXMenuItem"
+        | "AXMenuBarItem"
+        | "AXPopUpButton"
+        | "AXScrollBar"
+        | "AXRow"
+        | "AXCell"
+        | "AXTable"
+        | "AXOutline"
+        | "AXList"
+        | "AXToolbar"
+        | "AXTabGroup"
+        | "AXTab"
+        | "AXFile"
+        | "AXDisclosureTriangle" => Hint::NonText,
+        _ => Hint::Unknown,
     }
-    let Some(app) = foreground() else { return Reading::Unsupported { try_copy: false } };
+}
+
+struct ElementPath {
+    nodes: Vec<Element>,
+    hint: Hint,
+}
+
+impl ElementPath {
+    /// 先检查命中点和它的上级，避免读取密码控件内部的普通文本节点。
+    fn inspect(first: Option<Element>, deadline: Instant) -> Self {
+        let mut path = Self { nodes: Vec::new(), hint: Hint::Unknown };
+        let mut current = first;
+        for _ in 0..ANCESTORS {
+            let Some(element) = current else { break };
+            if Instant::now() >= deadline {
+                break;
+            }
+            if element.is_password() {
+                path.hint = Hint::Sensitive;
+                break;
+            }
+            let role = element.string("AXRole").unwrap_or_default();
+            if matches!(role.as_str(), "AXApplication" | "AXWindow") {
+                break;
+            }
+            let hint = role_hint(&role);
+            if hint == Hint::Sensitive {
+                path.hint = hint;
+                break;
+            }
+            if path.hint == Hint::Unknown {
+                path.hint = hint;
+            }
+            current = element.element("AXParent");
+            path.nodes.push(element);
+        }
+        // 按钮、文件列表等可能挂在有历史选区的文档下，不能把上级选区算给它们。
+        if path.hint == Hint::NonText {
+            path.nodes.clear();
+        }
+        path
+    }
+}
+
+fn blocked(reading: Reading, hint: Hint) -> Probe {
+    Probe { reading, hint, copy: CopyRoute::None, method: Method::None }
+}
+
+fn same_app(pid: i32) -> bool {
+    foreground().is_some_and(|app| app.processIdentifier() == pid)
+}
+
+pub fn probe(at: Option<(f64, f64)>) -> Probe {
+    if !unsafe { AXIsProcessTrusted() } {
+        return blocked(Reading::NoPermission, Hint::Sensitive);
+    }
+    if unsafe { IsSecureEventInputEnabled() } {
+        return blocked(Reading::Protected, Hint::Sensitive);
+    }
+    let unknown = || blocked(Reading::Unsupported { try_copy: false }, Hint::Unknown);
+    let Some(app) = foreground() else { return unknown() };
     let pid = app.processIdentifier();
-    let Some(root) = Element::application(pid) else { return Reading::Unsupported { try_copy: true } };
+    let Some(root) = Element::application(pid) else { return unknown() };
+    let deadline = Instant::now() + PROBE_BUDGET;
     let first_time = WARMED.lock().unwrap_or_else(|e| e.into_inner()).insert(pid);
-    // Chromium 见到有人读应用的角色才打开网页的无障碍树；Electron 认这个属性，其他应用会忽略
+    // 部分无障碍树按需构建；不支持这个属性的应用会忽略它。
     let _ = root.string("AXRole");
     if first_time {
         let (name, on) = (CFString::new("AXManualAccessibility"), CFBoolean::true_value());
         unsafe { AXUIElementSetAttributeValue(root.raw(), name.as_concrete_TypeRef(), on.as_CFTypeRef()) };
     }
-    let attempts = if first_time { WARM_UP_ATTEMPTS } else { 1 };
-    let mut reading = Reading::Unsupported { try_copy: true };
-    for attempt in 0..attempts {
-        if attempt > 0 {
-            std::thread::sleep(WARM_UP_INTERVAL);
+    let (attempts, interval) = if first_time { (WARM_UP_ATTEMPTS, WARM_UP_INTERVAL) } else { (2, RETRY_INTERVAL) };
+    for attempt in 1..=attempts {
+        if !same_app(pid) {
+            return unknown();
         }
-        reading = read_once(&root, at);
-        if matches!(reading, Reading::Selected { .. } | Reading::Protected) {
-            return reading;
+        if unsafe { IsSecureEventInputEnabled() } {
+            return blocked(Reading::Protected, Hint::Sensitive);
         }
+        let last = attempt == attempts || Instant::now() + interval >= deadline;
+        let result = read_once(&root, at, deadline, last);
+        if last
+            || matches!(result.hint, Hint::Sensitive | Hint::NonText)
+            || matches!(result.reading, Reading::Selected { .. })
+            || Instant::now() + interval >= deadline
+        {
+            if !same_app(pid) {
+                return unknown();
+            }
+            if unsafe { IsSecureEventInputEnabled() } {
+                return blocked(Reading::Protected, Hint::Sensitive);
+            }
+            return result;
+        }
+        std::thread::sleep(interval);
     }
-    match reading {
-        // 接口问不出焦点在哪时，用系统的「安全输入」兜住密码框，不去模拟复制
-        Reading::Unsupported { .. } if unsafe { IsSecureEventInputEnabled() } => Reading::Protected,
-        // 网页里嵌的 PDF、超长代码选区会漏报；⌘C 在没有选区时没有副作用
-        Reading::Empty { .. } => Reading::Empty { try_copy: is_chromium(&app) },
-        other => other,
-    }
+    unknown()
 }
 
-fn read_once(root: &Element, at: Option<(f64, f64)>) -> Reading {
-    let focused = root.element("AXFocusedUIElement");
-    if focused.as_ref().is_some_and(Element::is_password) {
-        return Reading::Protected;
+fn read_once(root: &Element, at: Option<(f64, f64)>, deadline: Instant, last: bool) -> Probe {
+    let focus = ElementPath::inspect(root.element("AXFocusedUIElement"), deadline);
+    let hit = ElementPath::inspect(at.and_then(|point| root.at(point)), deadline);
+    if [focus.hint, hit.hint].contains(&Hint::Sensitive) {
+        return blocked(Reading::Protected, Hint::Sensitive);
     }
-    let hit = at.and_then(|point| root.at(point));
+    if Instant::now() >= deadline {
+        return blocked(Reading::Unsupported { try_copy: false }, Hint::Unknown);
+    }
+    let focused = focus.nodes.first();
     let mut supported = false;
-    let mut found = None;
-    if let Some(focused) = &focused {
-        match selection_of(focused) {
-            Ok(Some(selection)) => found = Some(selection),
-            Ok(None) => supported = true,
-            Err(()) => {}
-        }
-    }
-    // 焦点不在正文上（预览、部分阅读器）：从光标下的元素往上找
-    let mut current = hit.as_ref().map(|hit| Element(hit.0.clone()));
-    for _ in 0..ANCESTORS {
-        if found.is_some() {
+    // 先问焦点自身，再问光标路径；焦点是正文内部节点时，其上级也可能持有选区。
+    let candidates = focused.into_iter().chain(hit.nodes.iter()).chain(focus.nodes.iter().skip(1));
+    let mut visited = Vec::new();
+    for element in candidates {
+        if Instant::now() >= deadline {
             break;
         }
-        let Some(element) = current else { break };
-        if element.is_password() {
-            return Reading::Protected;
+        if visited.contains(&element.0) {
+            continue;
         }
-        match selection_of(&element) {
-            Ok(Some(selection)) => found = Some(selection),
-            Ok(None) => supported = true,
-            Err(()) => {}
+        visited.push(element.0.clone());
+        if let Some(Selection { text, area, method }) = selection_of(element, &mut supported) {
+            let block = if area.is_none() { hit.nodes.first().and_then(|hit| covered_block(hit, &text)) } else { None };
+            let reading = Reading::Selected { text, area, block };
+            return Probe { reading, hint: Hint::Text, copy: CopyRoute::None, method };
         }
-        current = element.element("AXParent");
     }
-    match found {
-        Some((text, area)) => {
-            let block = if area.is_none() { hit.and_then(|hit| covered_block(&hit, &text)) } else { None };
-            Reading::Selected { text, area, block }
-        }
-        None if supported => Reading::Empty { try_copy: false },
-        None => Reading::Unsupported { try_copy: true },
-    }
-}
-
-/// Chrome 系浏览器与 Electron 应用：包里带着各自的框架。
-fn is_chromium(app: &NSRunningApplication) -> bool {
-    let Some(path) = app.bundleURL().and_then(|url| url.path()) else { return false };
-    let frameworks = std::path::Path::new(&path.to_string()).join("Contents/Frameworks");
-    std::fs::read_dir(frameworks).into_iter().flatten().flatten().any(|entry| {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        name.starts_with("Electron Framework")
-            || (name.ends_with(" Framework.framework")
-                && ["Chrome", "Chromium", "Edge", "Brave", "Vivaldi", "Arc"].iter().any(|brand| name.contains(brand)))
-    })
+    let hint = if [focus.hint, hit.hint].contains(&Hint::NonText) {
+        Hint::NonText
+    } else if supported || [focus.hint, hit.hint].contains(&Hint::Text) {
+        Hint::Text
+    } else {
+        Hint::Unknown
+    };
+    // 鼠标下的文本不足以证明复制命令会落在该控件上，只用焦点自身判定。
+    let copy = if last && hint == Hint::Text && Instant::now() < deadline {
+        focused.map_or(CopyRoute::None, |field| menu::candidate(root, field, deadline).0)
+    } else {
+        CopyRoute::None
+    };
+    let try_copy = copy != CopyRoute::None;
+    let reading = if supported { Reading::Empty { try_copy } } else { Reading::Unsupported { try_copy } };
+    Probe { reading, hint, copy, method: Method::None }
 }
 
 fn foreground() -> Option<objc2::rc::Retained<NSRunningApplication>> {
@@ -408,7 +532,10 @@ pub fn edit_target(expected: &str) -> Option<EditTarget> {
     let root = Element::application(pid)?;
     let window = root.element("AXFocusedWindow")?;
     let field = root.element("AXFocusedUIElement")?;
-    if field.is_password() || field.element("AXWindow")?.0 != window.0 {
+    if field.is_password()
+        || field.string("AXRole").ok()? == "AXSecureTextField"
+        || field.element("AXWindow")?.0 != window.0
+    {
         return None;
     }
     let mut writable = false;
@@ -417,10 +544,9 @@ pub fn edit_target(expected: &str) -> Option<EditTarget> {
     if status != 0 || !writable {
         return None;
     }
-    let range = field.attribute("AXSelectedTextRange").ok()?;
-    let RawRange { location, length } = ax_value(&range, AX_VALUE_CF_RANGE)?;
+    let (_, RawRange { location, length }) = field.selected_range()?;
     let text = field.attribute("AXSelectedText").ok()?.downcast::<CFString>()?.to_string();
-    if location < 0 || length < 0 || !crate::selection_matches(expected, &text, length == 0) {
+    if !crate::selection_matches(expected, &text, length == 0) {
         return None;
     }
     Some(EditTarget {
@@ -434,7 +560,24 @@ pub fn edit_target(expected: &str) -> Option<EditTarget> {
 
 #[cfg(test)]
 mod tests {
-    use super::take_paragraph;
+    use super::*;
+
+    #[test]
+    fn 非法选区范围不查询文字或坐标() {
+        assert!(RawRange { location: 0, length: 0 }.valid());
+        assert!(RawRange { location: 4, length: 3 }.valid());
+        assert!(!RawRange { location: -1, length: 1 }.valid());
+        assert!(!RawRange { location: 0, length: -1 }.valid());
+        assert!(!RawRange { location: isize::MAX, length: 1 }.valid());
+    }
+
+    #[test]
+    fn 角色区分文本对象和未知容器() {
+        assert_eq!(role_hint("AXSecureTextField"), Hint::Sensitive);
+        assert_eq!(role_hint("AXTextArea"), Hint::Text);
+        assert_eq!(role_hint("AXTable"), Hint::NonText);
+        assert_eq!(role_hint("AXGroup"), Hint::Unknown);
+    }
 
     #[test]
     fn 按段落切分_末段可以只选一半_对不上就放弃() {

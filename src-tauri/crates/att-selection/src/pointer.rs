@@ -26,7 +26,14 @@ pub fn watch(
     active: impl Fn() -> bool + Send + 'static,
     on_event: impl Fn(PointerEvent) + Send + 'static,
 ) -> std::io::Result<()> {
-    std::thread::Builder::new().name("att-pointer".into()).spawn(move || platform::run(active, on_event)).map(|_| ())
+    let dispatch = move |event| {
+        match event {
+            PointerEvent::Down(..) | PointerEvent::Scroll(..) => crate::gesture::cancel(),
+            PointerEvent::Up(gesture) => crate::gesture::release(gesture),
+        }
+        on_event(event);
+    };
+    std::thread::Builder::new().name("att-pointer".into()).spawn(move || platform::run(active, dispatch)).map(|_| ())
 }
 
 /// 光标的全局坐标。
@@ -50,6 +57,12 @@ mod platform {
         let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?;
         let point = CGEvent::new(source).ok()?.location();
         Some((point.x, point.y))
+    }
+
+    fn modified(flags: CGEventFlags) -> bool {
+        flags.intersects(
+            CGEventFlags::CGEventFlagAlternate | CGEventFlags::CGEventFlagCommand | CGEventFlags::CGEventFlagControl,
+        )
     }
 
     pub fn run(active: impl Fn() -> bool, on_event: impl Fn(PointerEvent)) {
@@ -79,21 +92,39 @@ mod platform {
                     let point = (point.x, point.y);
                     match event_type {
                         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => disabled.set(true),
-                        CGEventType::ScrollWheel => on_event(PointerEvent::Scroll(point.0, point.1)),
+                        CGEventType::ScrollWheel => {
+                            pressed.set(None);
+                            on_event(PointerEvent::Scroll(point.0, point.1));
+                        }
                         CGEventType::LeftMouseUp => {
+                            let Some(from) = pressed.take() else { return CallbackResult::Keep };
+                            if modified(event.get_flags()) {
+                                crate::gesture::cancel();
+                            }
                             let clicks = event.get_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE);
                             on_event(PointerEvent::Up(Gesture {
-                                from: pressed.take().unwrap_or(point),
+                                from,
                                 to: point,
                                 clicks: clicks.max(1) as u32,
                                 shift: event.get_flags().contains(CGEventFlags::CGEventFlagShift),
                             }));
                         }
                         _ => {
-                            if matches!(event_type, CGEventType::LeftMouseDown) {
-                                pressed.set(Some(point));
-                            }
+                            let primary = matches!(event_type, CGEventType::LeftMouseDown);
+                            pressed.set(primary.then_some(point));
+                            let window = event.get_integer_value_field(
+                                EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT,
+                            );
+                            let window = if window > 0 {
+                                window
+                            } else {
+                                event.get_integer_value_field(EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER)
+                            };
+                            crate::gesture::set_window(window);
                             on_event(PointerEvent::Down(point.0, point.1));
+                            if !primary || modified(event.get_flags()) {
+                                crate::gesture::cancel();
+                            }
                         }
                     }
                     CallbackResult::Keep
@@ -120,7 +151,7 @@ mod platform {
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetDoubleClickTime, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_SHIFT,
+        GetAsyncKeyState, GetDoubleClickTime, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetSystemMetrics, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SM_SWAPBUTTON,
@@ -172,11 +203,26 @@ mod platform {
                     if (0..3).any(|index| now[index] && !was[index]) {
                         on_event(PointerEvent::Down(point.0, point.1));
                     }
+                    if now[1] || now[2] {
+                        pressed = None;
+                        last_click = None;
+                    }
+                    if let Some(from) = pressed {
+                        if last_click.is_some() && !near_click(from, point) {
+                            last_click = None;
+                        }
+                        if is_down(VK_CONTROL) || is_down(VK_MENU) || crate::gesture::interrupted() {
+                            crate::gesture::cancel();
+                        }
+                    }
                     if was[0] && !now[0] {
                         if let Some(from) = pressed.take() {
                             on_event(PointerEvent::Up(Gesture { from, to: point, clicks, shift: is_down(VK_SHIFT) }));
                         }
                     }
+                } else {
+                    pressed = None;
+                    last_click = None;
                 }
                 was = now;
                 std::thread::sleep(POLL);
@@ -185,11 +231,13 @@ mod platform {
     }
 
     fn is_repeat(at: Instant, then: (f64, f64), now: (f64, f64)) -> bool {
-        let (time, width, height) =
-            unsafe { (GetDoubleClickTime(), GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK)) };
-        at.elapsed() <= Duration::from_millis(u64::from(time))
-            && (now.0 - then.0).abs() <= f64::from(width)
-            && (now.1 - then.1).abs() <= f64::from(height)
+        at.elapsed() <= Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() })) && near_click(then, now)
+    }
+
+    fn near_click(then: (f64, f64), now: (f64, f64)) -> bool {
+        // 系统给出的是以第一击为中心的矩形宽高。
+        let (width, height) = unsafe { (GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK)) };
+        (now.0 - then.0).abs() * 2.0 <= f64::from(width) && (now.1 - then.1).abs() * 2.0 <= f64::from(height)
     }
 }
 

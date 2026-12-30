@@ -145,7 +145,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         }
                     }
                     let hid = hid_from_key(vk);
-                    if shared.on_key(vk, hid, down) {
+                    // LLKHF_INJECTED 包括其他程序的模拟按键，不是用户授权。
+                    let physical = sampled_modifiers.filter(|_| info.flags & 0x10 == 0);
+                    if shared.on_platform_key(vk, hid, down, physical) {
                         if down {
                             if let Some(mods) = sampled_modifiers {
                                 if mods.alt || mods.meta {

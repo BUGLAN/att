@@ -213,6 +213,8 @@ enum Cmd {
     Stop,
     Cancel,
     Hotkey(HotkeyAction, KeyPhase),
+    /// 取词可能要等用户复制，不能阻塞录音 Actor。
+    SelectionReady(u64, u64, Box<Result<Option<RewriteTarget>, String>>),
     /// 流式会话建连成功
     Connected(u64),
     /// 录音途中识别失败：立即停采集进入收尾（已收文本兜底建记录）
@@ -757,6 +759,19 @@ impl Actor {
                         self.on_hotkey(action, key_phase).await;
                     }
                 }
+                Cmd::SelectionReady(recording, optimization, selection) => {
+                    if self.phase == Phase::Idle
+                        && self.next_id == recording
+                        && self.next_optimization_id == optimization
+                        && !self.core.backup_maintenance_active()
+                    {
+                        match *selection {
+                            Ok(Some(target)) if target.focused() => self.optimize_selection(target).await,
+                            Err(message) => self.emit_state("error", json!({"message":message})),
+                            _ => {}
+                        }
+                    }
+                }
                 Cmd::Connected(id) => {
                     if self.is_current(id) && self.phase == Phase::Connecting {
                         self.set_phase(Phase::Recording);
@@ -1033,7 +1048,7 @@ impl Actor {
         }
         if action == HotkeyAction::RewriteSelection {
             if key_phase == KeyPhase::Pressed {
-                self.rewrite_selection().await;
+                self.rewrite_selection();
             }
             return;
         }
@@ -1129,7 +1144,7 @@ impl Actor {
     }
 
     /// 优化选中文本：复制选区 → 建文本记录 → 进入与录音自动优化相同的 Optimizing 相位。
-    async fn rewrite_selection(&mut self) {
+    fn rewrite_selection(&mut self) {
         if self.phase != Phase::Idle {
             // 录音 / 转写 / 优化中：不抢占当前会话，摇一下印章表示这下没生效
             tracing::info!("{:?} 中按下优化选中文本，忽略", self.phase);
@@ -1147,20 +1162,23 @@ impl Actor {
                 .emit_state("error", json!({ "message": "优化选中文本需要 LLM 模型：请先在 设置 → LLM 服务 中添加" }));
         }
         let app = self.app.clone();
-        let selection = tokio::task::spawn_blocking(move || capture_rewrite(&app))
-            .await
-            .unwrap_or_else(|error| Err(error.to_string()));
-        let target = match selection {
-            Ok(Some(target)) => target,
-            Ok(None) => {
-                return self
-                    .emit_state("error", json!({ "message": "没有读到选中的文字：先选中要优化的文本再按快捷键" }))
+        let tx = self.tx.clone();
+        let (recording, optimization) = (self.next_id, self.next_optimization_id);
+        let keys = att_hotkey::listener::key_generation();
+        let focus = crate::desktop::foreground_target();
+        tokio::task::spawn_blocking(move || {
+            if focus.is_none()
+                || focus != crate::desktop::foreground_target()
+                || keys != att_hotkey::listener::key_generation()
+            {
+                return;
             }
-            Err(message) => {
-                tracing::warn!("读取选中文本失败: {message}");
-                return self.emit_state("error", json!({ "message": message }));
-            }
-        };
+            let result = assistant::capture_optimization(&app);
+            let _ = tx.send(Cmd::SelectionReady(recording, optimization, Box::new(result)));
+        });
+    }
+
+    async fn optimize_selection(&mut self, target: RewriteTarget) {
         let text = target.text.clone();
         tracing::info!("优化选中文本（{} 字）", text.chars().count());
         let record = self
