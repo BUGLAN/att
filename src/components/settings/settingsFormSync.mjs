@@ -58,6 +58,7 @@ export const SERVER_OWNED_FIELDS = Object.freeze([
   'doubao_asr_api_key_set',
   'chatgpt_asr_api_key_set',
   'deepseek_asr_api_key_set',
+  'qwen4_asr_api_key_set',
   'api_token_set'
 ])
 // 豆包网页语音无需凭据，不在这里登记「是否已保存」字段。
@@ -83,7 +84,9 @@ export const TRANSIENT_CREDENTIAL_FIELDS = Object.freeze([
   'chatgpt_asr_api_key',
   'chatgpt_asr_api_key_clear',
   'deepseek_asr_api_key',
-  'deepseek_asr_api_key_clear'
+  'deepseek_asr_api_key_clear',
+  'qwen4_asr_api_key',
+  'qwen4_asr_api_key_clear'
 ])
 
 /**
@@ -238,6 +241,12 @@ export function normalizeSettingsForm(value = {}, { previous = {}, normalizeHotk
     deepseek_asr_api_key_set: value.deepseek_asr_api_key_set ?? false,
     deepseek_asr_endpoint: value.deepseek_asr_endpoint || 'https://api.deepseek.com/v1/tools/asr',
     deepseek_asr_timeout_seconds: value.deepseek_asr_timeout_seconds ?? 120,
+    // 百炼 Qwen 4：明文 Key 同样只存在于表单内存里，初始值恒为空
+    qwen4_asr_api_key: '',
+    qwen4_asr_api_key_clear: false,
+    qwen4_asr_api_key_set: value.qwen4_asr_api_key_set ?? false,
+    qwen4_asr_region: value.qwen4_asr_region || 'cn-beijing',
+    qwen4_asr_workspace_id: value.qwen4_asr_workspace_id || '',
     wetype_asr_timeout_seconds: value.wetype_asr_timeout_seconds ?? 60,
     wetype_asr_pid: value.wetype_asr_pid ?? 0,
     pause_audio_on_recording: value.pause_audio_on_recording ?? true,
@@ -337,6 +346,8 @@ export function buildSettingsPayload(form = {}, { saved = {}, normalizeHotkey = 
     chatgpt_asr_timeout_seconds: number('chatgpt_asr_timeout_seconds'),
     deepseek_asr_endpoint: form.deepseek_asr_endpoint,
     deepseek_asr_timeout_seconds: number('deepseek_asr_timeout_seconds'),
+    qwen4_asr_region: form.qwen4_asr_region,
+    qwen4_asr_workspace_id: form.qwen4_asr_workspace_id,
     wetype_asr_timeout_seconds: wetypeTimeout || NUMERIC_SETTINGS_DEFAULTS.wetype_asr_timeout_seconds,
     wetype_asr_pid: number('wetype_asr_pid'),
     pause_audio_on_recording: form.pause_audio_on_recording,
@@ -390,7 +401,7 @@ export function buildSettingsPayload(form = {}, { saved = {}, normalizeHotkey = 
 
   // 明文 Token 只在「用户确实输入了」时才提交：
   // 空串代表「本次不修改」，后端会保留已保存的密钥（否则整份快照会把密钥清掉）。
-  for (const provider of ['doubao', 'chatgpt', 'deepseek']) {
+  for (const provider of ['doubao', 'chatgpt', 'deepseek', 'qwen4']) {
     const key = `${provider}_asr_api_key`
     if (form[key]) {
       payload[key] = form[key]

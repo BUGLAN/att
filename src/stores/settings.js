@@ -157,6 +157,10 @@ export const useSettingsStore = defineStore('settings', () => {
     deepseek_asr_api_key_set: false,
     deepseek_asr_endpoint: 'https://api.deepseek.com/v1/tools/asr',
     deepseek_asr_timeout_seconds: 120,
+    // 百炼 Qwen 4 实时识别（在线流式）：API Key 加密落盘为 qwen4_asr_api_key_encrypted
+    qwen4_asr_api_key_set: false,
+    qwen4_asr_region: 'cn-beijing',
+    qwen4_asr_workspace_id: '',
     // 微信输入法语音（Windows）：直接注入输入法进程，不需要密钥
     wetype_asr_timeout_seconds: 60,
     wetype_asr_pid: 0,

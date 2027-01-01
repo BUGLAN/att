@@ -251,6 +251,52 @@
       </div>
     </section>
 
+    <!-- 百炼 Qwen 4（在线流式）：API Key 只写不读，后端加密落盘；Key 与业务空间都属于所选地域 -->
+    <section v-if="form.asr_provider === 'qwen4_asr'" class="settings-section">
+      <div class="settings-group">
+        <h3 class="settings-group-title">百炼 Qwen 4 · 接入配置</h3>
+        <div class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">地域</span>
+            <span class="setting-desc">API Key 和业务空间需属于同一地域。</span>
+          </div>
+          <BaseSelect v-model="form.qwen4_asr_region" aria-label="百炼地域">
+            <option value="cn-beijing">华北 2（北京）</option>
+            <option value="ap-southeast-1">新加坡</option>
+            <option value="eu-central-1">德国（法兰克福）</option>
+          </BaseSelect>
+        </div>
+        <div class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">业务空间 ID</span>
+            <span class="setting-desc">在百炼控制台的业务空间管理里复制。</span>
+          </div>
+          <BaseInput v-model.trim="form.qwen4_asr_workspace_id" type="text" placeholder="粘贴业务空间 ID" aria-label="百炼业务空间 ID" />
+        </div>
+        <div class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">API Key</span>
+            <span class="setting-desc">
+              {{ form.qwen4_asr_api_key_set ? '已保存（留空表示不修改）' : '百炼控制台的 API Key。' }}
+            </span>
+          </div>
+          <BaseInput v-model.trim="form.qwen4_asr_api_key" type="password" autocomplete="new-password" placeholder="粘贴百炼 API Key" aria-label="百炼 API Key" />
+        </div>
+        <div v-if="qwen4Note" class="settings-note" :class="qwen4Note.tone" role="status">
+          <span>{{ qwen4Note.text }}</span>
+        </div>
+        <div v-if="form.qwen4_asr_api_key_set" class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">清除已保存的 Key</span>
+          </div>
+          <label class="toggle-switch">
+            <input v-model="form.qwen4_asr_api_key_clear" type="checkbox" aria-label="清除已保存的 Key">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+    </section>
+
     <!-- 微信输入法语音：直接注入本机输入法，无需密钥；仅 Windows -->
     <section v-if="form.asr_provider === 'wetype_asr'" class="settings-section">
       <div class="settings-group">
@@ -898,6 +944,8 @@ function onlineKeySet(provider) {
   if (provider === 'doubao_asr') return Boolean(form.value.doubao_asr_api_key_set)
   if (provider === 'deepseek_asr') return Boolean(form.value.deepseek_asr_api_key_set)
   if (provider === 'chatgpt_asr') return Boolean(form.value.chatgpt_asr_api_key_set)
+  // 百炼的服务地址由业务空间 ID 拼出，缺它和缺 Key 一样用不了
+  if (provider === 'qwen4_asr') return Boolean(form.value.qwen4_asr_api_key_set && form.value.qwen4_asr_workspace_id)
   // 豆包网页语音没有凭据
   return false
 }
@@ -914,6 +962,7 @@ function onlineChip(provider) {
 const doubaoNote = computed(() => (form.value.doubao_asr_api_key_set ? credentialNote(credential.checks.doubao_asr) : null))
 const chatgptNote = computed(() => (form.value.chatgpt_asr_api_key_set ? credentialNote(credential.checks.chatgpt_asr) : null))
 const deepseekNote = computed(() => (form.value.deepseek_asr_api_key_set ? credentialNote(credential.checks.deepseek_asr) : null))
+const qwen4Note = computed(() => (onlineKeySet('qwen4_asr') ? credentialNote(credential.checks.qwen4_asr) : null))
 
 const wetypeCheck = computed(() => {
   const runtime = settingsStore.runtimeStatus?.wetype_engine
@@ -1064,6 +1113,12 @@ const engines = computed(() => [
     label: 'DeepSeek',
     ...onlineChip('deepseek_asr'),
     desc: '单段 / 多段'
+  },
+  {
+    value: 'qwen4_asr',
+    label: '百炼 Qwen 4',
+    ...onlineChip('qwen4_asr'),
+    desc: '单段 / 多段 / 流式'
   },
   {
     value: WETYPE_PROVIDER,

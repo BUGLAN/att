@@ -32,6 +32,8 @@ const SERVER_SETTINGS = {
   doubao_asr_end_window_size: 600,
   chatgpt_asr_timeout_seconds: 90,
   deepseek_asr_timeout_seconds: 75,
+  qwen4_asr_region: 'ap-southeast-1',
+  qwen4_asr_workspace_id: 'ws-abc',
   wetype_asr_timeout_seconds: 30,
   wetype_asr_pid: 1234,
   silence_threshold: 2.5,

@@ -46,10 +46,10 @@ test('存在未提交改动时必须禁止用服务端值覆盖表单', () => {
 // 锁死的真实踩坑：保存 Token 后后端已返回 *_api_key_set: true，但当时表单里还留着明文 Token，
 // watch(settings) 判成「有未提交改动」跳过重建，卡片一直显示「未配置」。
 // 这些字段不进快照，必须无条件跟随服务端（含外部 API 持久令牌「是否已生成」）。
-test('密钥与持久令牌「是否已保存」只由服务端维护：四个字段都要取到', () => {
+test('密钥与持久令牌「是否已保存」只由服务端维护：五个字段都要取到', () => {
   assert.deepEqual(
     [...SERVER_OWNED_FIELDS].sort(),
-    ['api_token_set', 'chatgpt_asr_api_key_set', 'deepseek_asr_api_key_set', 'doubao_asr_api_key_set']
+    ['api_token_set', 'chatgpt_asr_api_key_set', 'deepseek_asr_api_key_set', 'doubao_asr_api_key_set', 'qwen4_asr_api_key_set']
   )
 })
 
@@ -68,6 +68,7 @@ test('serverOwnedPatch 跟随服务端值（保存 / 清除 Token 两个方向�
       doubao_asr_api_key_set: true,
       chatgpt_asr_api_key_set: false,
       deepseek_asr_api_key_set: false,
+      qwen4_asr_api_key_set: false,
       api_token_set: true,
       asr_provider: 'doubao_asr'
     }),
@@ -75,6 +76,7 @@ test('serverOwnedPatch 跟随服务端值（保存 / 清除 Token 两个方向�
       doubao_asr_api_key_set: true,
       chatgpt_asr_api_key_set: false,
       deepseek_asr_api_key_set: false,
+      qwen4_asr_api_key_set: false,
       api_token_set: true
     }
   )
@@ -83,12 +85,14 @@ test('serverOwnedPatch 跟随服务端值（保存 / 清除 Token 两个方向�
       doubao_asr_api_key_set: false,
       chatgpt_asr_api_key_set: true,
       deepseek_asr_api_key_set: true,
+      qwen4_asr_api_key_set: false,
       api_token_set: false
     }),
     {
       doubao_asr_api_key_set: false,
       chatgpt_asr_api_key_set: true,
       deepseek_asr_api_key_set: true,
+      qwen4_asr_api_key_set: false,
       api_token_set: false
     }
   )
@@ -99,12 +103,14 @@ test('serverOwnedPatch 缺字段 / 空值按「未保存」处理，且只返回
     doubao_asr_api_key_set: false,
     chatgpt_asr_api_key_set: false,
     deepseek_asr_api_key_set: false,
+    qwen4_asr_api_key_set: false,
     api_token_set: false
   })
   assert.deepEqual(serverOwnedPatch(null), {
     doubao_asr_api_key_set: false,
     chatgpt_asr_api_key_set: false,
     deepseek_asr_api_key_set: false,
+    qwen4_asr_api_key_set: false,
     api_token_set: false
   })
   assert.deepEqual(Object.keys(serverOwnedPatch({ hotkey: {}, doubao_asr_api_key_set: true })).sort(), [...SERVER_OWNED_FIELDS].sort())
@@ -121,7 +127,7 @@ test('保存快照剔除明文凭据，保留其它设置字段', () => {
     asr_provider: 'deepseek_asr',
     auto_optimize: true
   })
-  assert.equal(TRANSIENT_CREDENTIAL_FIELDS.length, 6)
+  assert.equal(TRANSIENT_CREDENTIAL_FIELDS.length, 8)
 })
 
 test('保存返回只清本次提交且未被用户改写的凭据字段', () => {
@@ -131,7 +137,9 @@ test('保存返回只清本次提交且未被用户改写的凭据字段', () =>
     chatgpt_asr_api_key: '',
     chatgpt_asr_api_key_clear: false,
     deepseek_asr_api_key: 'sk-ds',
-    deepseek_asr_api_key_clear: false
+    deepseek_asr_api_key_clear: false,
+    qwen4_asr_api_key: 'sk-qwen',
+    qwen4_asr_api_key_clear: false
   }
   const current = {
     ...submitted,
@@ -143,6 +151,8 @@ test('保存返回只清本次提交且未被用户改写的凭据字段', () =>
     doubao_asr_api_key_clear: false,
     chatgpt_asr_api_key: '',
     chatgpt_asr_api_key_clear: false,
-    deepseek_asr_api_key: ''
+    deepseek_asr_api_key: '',
+    qwen4_asr_api_key: '',
+    qwen4_asr_api_key_clear: false
   })
 })

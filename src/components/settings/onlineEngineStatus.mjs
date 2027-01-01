@@ -11,11 +11,12 @@ export const ONLINE_PROVIDERS = Object.freeze([
   'doubao_ime_asr',
   'chatgpt_asr',
   'deepseek_asr',
+  'qwen4_asr',
   WETYPE_PROVIDER
 ])
 
 /** 需要用户填写凭据并做后端握手的在线引擎。 */
-export const CREDENTIAL_PROVIDERS = Object.freeze(['doubao_asr', 'chatgpt_asr', 'deepseek_asr'])
+export const CREDENTIAL_PROVIDERS = Object.freeze(['doubao_asr', 'chatgpt_asr', 'deepseek_asr', 'qwen4_asr'])
 
 export function isOnlineProvider(provider) {
   return ONLINE_PROVIDERS.includes(provider)
@@ -130,6 +131,11 @@ export function needsCredentialCheck(payload, previous = {}) {
   if (provider === 'deepseek_asr') {
     return Boolean(payload.deepseek_asr_api_key) ||
       payload.deepseek_asr_endpoint !== previous?.deepseek_asr_endpoint
+  }
+  if (provider === 'qwen4_asr') {
+    return Boolean(payload.qwen4_asr_api_key) ||
+      payload.qwen4_asr_region !== previous?.qwen4_asr_region ||
+      payload.qwen4_asr_workspace_id !== previous?.qwen4_asr_workspace_id
   }
   return Boolean(payload.chatgpt_asr_api_key) || payload.chatgpt_asr_endpoint !== previous?.chatgpt_asr_endpoint
 }

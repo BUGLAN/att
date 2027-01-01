@@ -1,18 +1,18 @@
 // 识别引擎页的纯逻辑：录音模式与引擎的兼容关系、本地引擎加载状态的展示模型
 // （不依赖 Vue，供 tests/test_settings_asr_engine.mjs 锁定）。
 //
-// 录音模式和引擎放在同一页选：流式支持豆包、豆包输入法和 Windows 微信输入法，其余引擎的流式卡片直接置灰并说明原因，
+// 录音模式和引擎放在同一页选：流式支持豆包、豆包输入法、百炼 Qwen 4 和 Windows 微信输入法，其余引擎的流式卡片直接置灰并说明原因，
 // 而不是让用户去另一页才发现「当前引擎不支持流式」。
 
 export const LOCAL_PROVIDERS = Object.freeze(['whisper', 'qwen_asr', 'sense_voice'])
 
 /** 支持流式（边说边出字）的引擎；微信输入法还要求 Windows 与本机输入法在线。 */
-export const STREAMING_PROVIDERS = Object.freeze(['doubao_asr', 'doubao_ime_asr', 'wetype_asr'])
+export const STREAMING_PROVIDERS = Object.freeze(['doubao_asr', 'doubao_ime_asr', 'qwen4_asr', 'wetype_asr'])
 
 export const RECORDING_MODES = Object.freeze([
   { value: 'single', label: '单段', desc: '录完整段后一次识别' },
   { value: 'multi', label: '多段', desc: '按静音自动切段，边录边出字' },
-  { value: 'streaming', label: '流式', desc: '边说边出字（豆包语音 / 豆包输入法 / Windows 微信输入法）' }
+  { value: 'streaming', label: '流式', desc: '边说边出字（豆包语音 / 豆包输入法 / 百炼 Qwen 4 / Windows 微信输入法）' }
 ])
 
 const PROVIDER_LABELS = Object.freeze({
@@ -21,6 +21,7 @@ const PROVIDER_LABELS = Object.freeze({
   doubao_ime_asr: '豆包输入法语音',
   chatgpt_asr: 'ChatGPT 听写',
   deepseek_asr: 'DeepSeek 语音识别',
+  qwen4_asr: '百炼 Qwen 4',
   wetype_asr: '微信输入法语音',
   whisper: 'faster-whisper',
   qwen_asr: 'Qwen3-ASR',

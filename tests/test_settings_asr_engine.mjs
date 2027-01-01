@@ -46,6 +46,8 @@ test('录音模式：流式支持豆包、豆包输入法与 Windows 微信输�
   assert.equal(doubaoIme.find((mode) => mode.value === 'streaming').disabled, false)
   assert.equal(supportsStreaming('doubao_ime_asr', 'darwin'), true)
 
+  assert.ok(recordingModeOptions('qwen4_asr', 'darwin').every((mode) => !mode.disabled))
+
   const wetypeWindows = recordingModeOptions('wetype_asr', 'win32')
   assert.equal(wetypeWindows.find((mode) => mode.value === 'streaming').disabled, false)
   assert.equal(supportsStreaming('wetype_asr', 'win32'), true)

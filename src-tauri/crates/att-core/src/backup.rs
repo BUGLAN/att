@@ -1000,10 +1000,11 @@ fn validate_encrypted_credentials_with_key(stage: &Path) -> Result<(), BackupErr
     Ok(())
 }
 
-const ENCRYPTED_SETTINGS_FIELDS: [&str; 4] = [
+const ENCRYPTED_SETTINGS_FIELDS: [&str; 5] = [
     "doubao_asr_api_key_encrypted",
     "chatgpt_asr_api_key_encrypted",
     "deepseek_asr_api_key_encrypted",
+    "qwen4_asr_api_key_encrypted",
     "api_token_encrypted",
 ];
 

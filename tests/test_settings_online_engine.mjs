@@ -98,6 +98,13 @@ test('保存后何时重新验证：换引擎、填新 Token、改 Resource ID /
   assert.equal(needsCredentialCheck({ ...dsSaved }, dsSaved), false)
   assert.equal(needsCredentialCheck({ ...dsSaved, deepseek_asr_api_key: 'sk-new' }, dsSaved), true)
   assert.equal(needsCredentialCheck({ ...dsSaved, deepseek_asr_endpoint: 'https://proxy.example/asr' }, dsSaved), true)
+  // 百炼 Qwen 4：换引擎 / 填新 Key / 改地域或业务空间都要重新验证
+  const qwenSaved = { ...saved, asr_provider: 'qwen4_asr', qwen4_asr_region: 'cn-beijing', qwen4_asr_workspace_id: 'ws-a' }
+  assert.equal(needsCredentialCheck({ ...same, asr_provider: 'qwen4_asr' }, saved), true)
+  assert.equal(needsCredentialCheck({ ...qwenSaved }, qwenSaved), false)
+  assert.equal(needsCredentialCheck({ ...qwenSaved, qwen4_asr_api_key: 'sk-new' }, qwenSaved), true)
+  assert.equal(needsCredentialCheck({ ...qwenSaved, qwen4_asr_region: 'ap-southeast-1' }, qwenSaved), true)
+  assert.equal(needsCredentialCheck({ ...qwenSaved, qwen4_asr_workspace_id: 'ws-b' }, qwenSaved), true)
   // 本地引擎不需要验证凭据
   assert.equal(needsCredentialCheck({ ...same, asr_provider: 'whisper' }, saved), false)
   // 豆包网页语音无需凭据，换到它或改超时都不触发验证

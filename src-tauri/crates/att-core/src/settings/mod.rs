@@ -56,6 +56,8 @@ pub const MODEL_RUNTIME_KEYS: &[&str] = &[
     "chatgpt_asr_timeout_seconds",
     "deepseek_asr_endpoint",
     "deepseek_asr_timeout_seconds",
+    "qwen4_asr_region",
+    "qwen4_asr_workspace_id",
     "wetype_asr_timeout_seconds",
     "wetype_asr_pid",
 ];
@@ -96,7 +98,7 @@ pub const SETTINGS_REVISION: i64 = 2;
 pub struct UserSettings {
     // ---- ASR 基础 ----
     pub asr_provider: String,
-    // whisper | qwen_asr | sense_voice | doubao_asr | doubao_web_asr | chatgpt_asr | deepseek_asr | wetype_asr
+    // whisper | qwen_asr | sense_voice | doubao_asr | doubao_web_asr | chatgpt_asr | deepseek_asr | qwen4_asr | wetype_asr
     pub asr_language: String, // auto（自动检测）或各引擎支持的语种码，如 zh / en / ja / ko / yue
     /// 本地模型根目录；空值走现有默认查找。仅启动时生效，环境变量 `ATT_MODELS_DIR` 优先。
     #[serde(default)]
@@ -147,6 +149,10 @@ pub struct UserSettings {
     pub deepseek_asr_endpoint: String,
     #[serde(default, deserialize_with = "deserialize_i64_lenient")]
     pub deepseek_asr_timeout_seconds: i64,
+    // ---- 百炼 Qwen 4 实时识别（在线流式）----
+    /// 地域，取值见 `stt::qwen4::REGIONS`
+    pub qwen4_asr_region: String,
+    pub qwen4_asr_workspace_id: String,
     // ---- 微信输入法语音（仅 Windows）----
     #[serde(default, deserialize_with = "deserialize_i64_lenient")]
     pub wetype_asr_timeout_seconds: i64,
@@ -157,6 +163,7 @@ pub struct UserSettings {
     pub doubao_asr_api_key_encrypted: Option<String>,
     pub chatgpt_asr_api_key_encrypted: Option<String>,
     pub deepseek_asr_api_key_encrypted: Option<String>,
+    pub qwen4_asr_api_key_encrypted: Option<String>,
     // ---- 行为 ----
     pub pause_audio_on_recording: bool,
     pub auto_optimize: bool,
@@ -289,11 +296,14 @@ impl UserSettings {
             chatgpt_asr_timeout_seconds: 120,
             deepseek_asr_endpoint: crate::stt::deepseek::DEFAULT_ENDPOINT.into(),
             deepseek_asr_timeout_seconds: 120,
+            qwen4_asr_region: crate::stt::qwen4::DEFAULT_REGION.into(),
+            qwen4_asr_workspace_id: String::new(),
             wetype_asr_timeout_seconds: 60,
             wetype_asr_pid: 0,
             doubao_asr_api_key_encrypted: None,
             chatgpt_asr_api_key_encrypted: None,
             deepseek_asr_api_key_encrypted: None,
+            qwen4_asr_api_key_encrypted: None,
             pause_audio_on_recording: true,
             auto_optimize: false,
             auto_copy_to_clipboard: true,
@@ -521,6 +531,7 @@ impl UserSettings {
                     "doubao_asr_api_key_encrypted"
                         | "chatgpt_asr_api_key_encrypted"
                         | "deepseek_asr_api_key_encrypted"
+                        | "qwen4_asr_api_key_encrypted"
                         | "api_token_encrypted"
                 ) {
                     continue;
@@ -531,6 +542,7 @@ impl UserSettings {
         view["doubao_asr_api_key_set"] = json!(self.doubao_asr_api_key_encrypted.is_some());
         view["chatgpt_asr_api_key_set"] = json!(self.chatgpt_asr_api_key_encrypted.is_some());
         view["deepseek_asr_api_key_set"] = json!(self.deepseek_asr_api_key_encrypted.is_some());
+        view["qwen4_asr_api_key_set"] = json!(self.qwen4_asr_api_key_encrypted.is_some());
         view["api_token_set"] = json!(self.api_token_encrypted.is_some());
         view["qwen_asr_limits"] = json!({
             "max_new_tokens": {
@@ -673,6 +685,15 @@ pub fn apply_settings_update(
                     settings.deepseek_asr_api_key_encrypted = None;
                 }
             }
+            "qwen4_asr_api_key" => {
+                let plain = value.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| type_error("字符串"))?;
+                settings.qwen4_asr_api_key_encrypted = Some(crypto.encrypt(plain.trim()));
+            }
+            "qwen4_asr_api_key_clear" => {
+                if value.as_bool().unwrap_or(false) {
+                    settings.qwen4_asr_api_key_encrypted = None;
+                }
+            }
             // ---- 数据面外部访问 ----
             "api_token_enabled" => {
                 let enabled = value.as_bool().ok_or_else(|| type_error("布尔值"))?;
@@ -780,6 +801,14 @@ pub fn apply_settings_update(
             "doubao_asr_endpoint" => set_string(&mut settings.doubao_asr_endpoint, value, &type_error)?,
             "chatgpt_asr_endpoint" => set_string(&mut settings.chatgpt_asr_endpoint, value, &type_error)?,
             "deepseek_asr_endpoint" => set_string(&mut settings.deepseek_asr_endpoint, value, &type_error)?,
+            "qwen4_asr_region" => {
+                let region = value.as_str().ok_or_else(|| type_error("字符串"))?;
+                if !crate::stt::qwen4::REGIONS.contains(&region) {
+                    return Err(format!("字段 qwen4_asr_region 取值非法: {region}"));
+                }
+                settings.qwen4_asr_region = region.into();
+            }
+            "qwen4_asr_workspace_id" => set_string(&mut settings.qwen4_asr_workspace_id, value, &type_error)?,
             "wetype_asr_pid" => {
                 let mut parsed = settings.wetype_asr_pid;
                 set_i64(&mut parsed, value, &type_error)?;
@@ -1280,6 +1309,7 @@ mod tests {
             "doubao_asr",
             "doubao_web_asr",
             "deepseek_asr",
+            "qwen4_asr",
             "wetype_asr",
         ] {
             std::fs::write(&path, json!({ "asr_provider": provider }).to_string()).unwrap();
@@ -1518,6 +1548,45 @@ mod tests {
         apply_settings_update(&mut settings, &json!({"deepseek_asr_api_key_clear": true}), Platform::Windows, &crypto)
             .unwrap();
         assert!(settings.deepseek_asr_api_key_encrypted.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 百炼设置_重启后保留引擎地域与密文_旧数据有默认值() {
+        let dir = temp_dir("qwen4");
+        let path = dir.join("settings.json");
+        let crypto = Crypto::load_or_create(&dir).unwrap();
+        std::fs::write(&path, json!({ "asr_provider": "qwen_asr" }).to_string()).unwrap();
+        let mut settings = UserSettings::load(&path, Platform::Macos);
+        assert_eq!(settings.asr_provider, "qwen_asr", "本地 Qwen3-ASR 的选择不受影响");
+        assert_eq!(settings.qwen4_asr_region, "cn-beijing");
+
+        let body = json!({
+            "asr_provider": "qwen4_asr",
+            "qwen4_asr_api_key": "sk-bailian-123",
+            "qwen4_asr_workspace_id": "ws-abc",
+            "qwen4_asr_region": "ap-southeast-1",
+        });
+        apply_settings_update(&mut settings, &body, Platform::Macos, &crypto).unwrap();
+        settings.save(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("sk-bailian-123"));
+
+        let mut settings = UserSettings::load(&path, Platform::Macos);
+        assert_eq!(settings.asr_provider, "qwen4_asr");
+        assert_eq!(settings.qwen4_asr_region, "ap-southeast-1");
+        assert_eq!(settings.qwen4_asr_workspace_id, "ws-abc");
+        let cipher = settings.qwen4_asr_api_key_encrypted.clone().unwrap();
+        assert_eq!(crypto.decrypt(&cipher).as_deref(), Some("sk-bailian-123"));
+        let view = settings.public_view(Platform::Macos);
+        assert_eq!(view["qwen4_asr_api_key_set"], json!(true));
+        assert!(view.get("qwen4_asr_api_key_encrypted").is_none());
+
+        let bad = json!({ "qwen4_asr_region": "us-east-1" });
+        assert!(apply_settings_update(&mut settings, &bad, Platform::Macos, &crypto).is_err());
+        assert_eq!(settings.qwen4_asr_region, "ap-southeast-1");
+        let clear = json!({ "qwen4_asr_api_key_clear": true });
+        apply_settings_update(&mut settings, &clear, Platform::Macos, &crypto).unwrap();
+        assert!(settings.qwen4_asr_api_key_encrypted.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

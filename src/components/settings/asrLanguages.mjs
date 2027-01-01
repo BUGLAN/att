@@ -5,6 +5,7 @@
 // - 豆包网页语音：接口没有 language 参数，只能自动判定；
 // - Whisper / ChatGPT 听写：列常用语种，模型支持的其余语种仍可通过自动检测识别；
 // - DeepSeek：接口没有 language 参数，只能自动判定；
+// - 百炼 Qwen 4：按官方 language_hints 语种列出（不含粤语，方言走自动检测）；
 // - 微信输入法语音：请求不带 language，由输入法服务端自动判定；
 // - Qwen3-ASR：sherpa 配置没有 language 参数，由模型自行判定；
 // - SenseVoice：支持中 / 粤 / 英 / 日 / 韩，可自动检测或指定语言。
@@ -54,12 +55,19 @@ const DOUBAO_LANGUAGE_CODES = Object.freeze([
   'el', 'nl', 'ru', 'tr', 'vi', 'pl', 'ro', 'ne', 'uk'
 ])
 
+// 百炼 Qwen 4 的 language_hints 语种中，界面已有名称的那些。
+const QWEN4_LANGUAGE_CODES = Object.freeze([
+  'zh', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'pt', 'ru', 'it', 'id', 'vi', 'th', 'ar', 'hi', 'fil', 'ms', 'el',
+  'nl', 'pl', 'ro'
+])
+
 const PROVIDER_LANGUAGE_CODES = Object.freeze({
   doubao_asr: DOUBAO_LANGUAGE_CODES,
   doubao_web_asr: Object.freeze([]),
   doubao_ime_asr: Object.freeze([]),
   chatgpt_asr: COMMON_LANGUAGE_CODES,
   deepseek_asr: Object.freeze([]),
+  qwen4_asr: QWEN4_LANGUAGE_CODES,
   wetype_asr: Object.freeze([]),
   whisper: COMMON_LANGUAGE_CODES,
   qwen_asr: Object.freeze([]),

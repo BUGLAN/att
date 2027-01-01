@@ -2,6 +2,7 @@
 //!
 //! - 豆包：只做 WebSocket 握手（401 / 403 / 404 在握手阶段就能判定），成功后立刻断开，
 //!   不推音频、不产生计费时长；
+//! - 百炼 Qwen 4：握手并启动一次识别任务（任务级鉴权在这一步），不推音频；
 //! - ChatGPT 听写 / DeepSeek：上传 0.5 秒静音（空文本是合法结果），按 HTTP 状态判定。
 //!
 //! 结果按「凭据指纹」缓存在内存（[`CredentialChecks`]，挂在 `CoreState` 上）：Token、Resource ID、
@@ -11,7 +12,7 @@
 //! 网络、限流、服务端异常记为 [`CheckStatus::Unknown`]，不据此拦录音。
 
 use super::sauc::ErrorKind;
-use super::{chatgpt, chatgpt_config, deepseek, deepseek_config, doubao, doubao_config};
+use super::{chatgpt, chatgpt_config, deepseek, deepseek_config, doubao, doubao_config, qwen4, qwen4_config};
 use crate::state::CoreState;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -77,7 +78,7 @@ impl CredentialChecks {
 
 /// 是否支持 `/api/asr/credential-check` 的可用性检测（含无需凭据的微信输入法）。
 pub fn is_online_provider(provider: &str) -> bool {
-    matches!(provider.trim(), DOUBAO | CHATGPT | DEEPSEEK | WETYPE)
+    matches!(provider.trim(), DOUBAO | CHATGPT | DEEPSEEK | qwen4::PROVIDER | WETYPE)
 }
 
 fn fingerprint(parts: &[&str]) -> u64 {
@@ -105,6 +106,11 @@ fn current_fingerprint(core: &CoreState, provider: &str) -> Option<u64> {
             let config = deepseek_config(core);
             config.ensure().ok()?;
             Some(fingerprint(&[DEEPSEEK, &config.api_key, &config.endpoint]))
+        }
+        qwen4::PROVIDER => {
+            let config = qwen4_config(core);
+            config.ensure().ok()?;
+            Some(fingerprint(&[qwen4::PROVIDER, &config.api_key, &config.workspace_id, &config.region]))
         }
         WETYPE => {
             #[cfg(windows)]
@@ -165,6 +171,13 @@ pub async fn check(core: &CoreState, provider: &str) -> Result<CredentialCheck, 
             let fingerprint = fingerprint(&[DEEPSEEK, &config.api_key, &config.endpoint]);
             config.timeout = config.timeout.min(DEEPSEEK_CHECK_TIMEOUT);
             let (status, message) = check_deepseek(&config).await;
+            (status, message, fingerprint)
+        }
+        qwen4::PROVIDER => {
+            let config = qwen4_config(core);
+            config.ensure().map_err(|error| error.to_string())?;
+            let fingerprint = fingerprint(&[qwen4::PROVIDER, &config.api_key, &config.workspace_id, &config.region]);
+            let (status, message) = check_qwen4(&config).await;
             (status, message, fingerprint)
         }
         other => return Err(format!("{other} 不是在线引擎，无需验证凭据")),
@@ -235,7 +248,18 @@ async fn check_doubao(config: &doubao::DoubaoConfig) -> (CheckStatus, String) {
     }
 }
 
-/// 豆包错误分类 → 验证结论：鉴权与接入点问题是用户要改的设置，其余只算「没验成」。
+/// 百炼：任务启动成功即视为可用，随即断开（不推音频，不计费）。
+async fn check_qwen4(config: &qwen4::Qwen4Config) -> (CheckStatus, String) {
+    match qwen4::Qwen4Session::connect(config, "auto", None).await {
+        Ok(session) => {
+            session.cancel().await;
+            (CheckStatus::Ok, String::new())
+        }
+        Err(error) => (doubao_status(error.info.kind), error.to_string()),
+    }
+}
+
+/// 豆包、百炼错误分类 → 验证结论：鉴权与接入点问题是用户要改的设置，其余只算「没验成」。
 pub fn doubao_status(kind: ErrorKind) -> CheckStatus {
     match kind {
         ErrorKind::Auth | ErrorKind::Protocol => CheckStatus::Invalid,

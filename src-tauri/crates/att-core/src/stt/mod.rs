@@ -8,6 +8,7 @@ pub mod doubao_ime;
 pub mod doubao_web;
 pub mod hotwords;
 pub mod local;
+pub mod qwen4;
 pub mod sauc;
 pub mod verify;
 #[cfg(windows)]
@@ -146,6 +147,24 @@ pub fn deepseek_config(core: &CoreState) -> deepseek::DeepSeekConfig {
     }
 }
 
+/// 从用户设置组装百炼 Qwen 4 实时识别配置（API Key 只存密文，运行期解密）。
+pub fn qwen4_config(core: &CoreState) -> qwen4::Qwen4Config {
+    let settings = core.settings();
+    let api_key = settings
+        .qwen4_asr_api_key_encrypted
+        .as_deref()
+        .filter(|token| !token.is_empty())
+        .and_then(|token| core.crypto.decrypt(token))
+        .map(|key| deepseek::strip_bearer_prefix(&key))
+        .unwrap_or_default();
+    qwen4::Qwen4Config {
+        api_key,
+        workspace_id: settings.qwen4_asr_workspace_id.trim().to_string(),
+        region: settings.qwen4_asr_region.clone(),
+        endpoint_override: None,
+    }
+}
+
 /// 从用户设置组装微信输入法语音配置（仅 Windows 编译）。
 #[cfg(windows)]
 pub fn wetype_config(core: &CoreState) -> wetype::WetypeConfig {
@@ -192,18 +211,20 @@ pub enum Engine {
     DoubaoIme(doubao_ime::DoubaoImeConfig),
     ChatGpt(chatgpt::ChatGptConfig),
     DeepSeek(deepseek::DeepSeekConfig),
+    Qwen4(qwen4::Qwen4Config),
     Local(LocalHandle),
     #[cfg(windows)]
     WeType(wetype::WetypeConfig),
 }
 
 /// 全部识别引擎的 provider 标识（与设置 `asr_provider` 取值一致），也是「重新识别」可选引擎的顺序。
-pub const PROVIDERS: [&str; 9] = [
+pub const PROVIDERS: [&str; 10] = [
     "doubao_asr",
     "doubao_web_asr",
     "doubao_ime_asr",
     "chatgpt_asr",
     "deepseek_asr",
+    qwen4::PROVIDER,
     "wetype_asr",
     local::WHISPER,
     local::QWEN,
@@ -269,6 +290,7 @@ fn online_label(provider: &str) -> &'static str {
         "doubao_ime_asr" => "豆包输入法语音",
         "chatgpt_asr" => "ChatGPT 听写",
         "deepseek_asr" => "DeepSeek 语音识别",
+        qwen4::PROVIDER => qwen4::LABEL,
         "wetype_asr" => "微信输入法语音",
         _ => "豆包语音",
     }
@@ -292,6 +314,11 @@ impl Engine {
                 let config = deepseek_config(core);
                 config.ensure()?;
                 Ok(Engine::DeepSeek(config))
+            }
+            qwen4::PROVIDER => {
+                let config = qwen4_config(core);
+                config.ensure().map_err(|error| error.to_string())?;
+                Ok(Engine::Qwen4(config))
             }
             "doubao_web_asr" => {
                 let config = doubao_web_config(core);
@@ -359,6 +386,7 @@ impl Engine {
             Engine::DoubaoIme(_) => "doubao_ime_asr",
             Engine::ChatGpt(_) => "chatgpt_asr",
             Engine::DeepSeek(_) => "deepseek_asr",
+            Engine::Qwen4(_) => qwen4::PROVIDER,
             Engine::Local(handle) => handle.kind.provider(),
             #[cfg(windows)]
             Engine::WeType(_) => "wetype_asr",
@@ -369,6 +397,7 @@ impl Engine {
         match self {
             Engine::Doubao(_) => true,
             Engine::DoubaoIme(_) => true,
+            Engine::Qwen4(_) => true,
             #[cfg(windows)]
             Engine::WeType(_) => true,
             _ => false,
@@ -382,6 +411,7 @@ impl Engine {
             Engine::DoubaoIme(_) => doubao_ime::LABEL,
             Engine::ChatGpt(_) => "ChatGPT 听写",
             Engine::DeepSeek(_) => "DeepSeek 语音识别",
+            Engine::Qwen4(_) => qwen4::LABEL,
             Engine::Local(handle) => handle.kind.label(),
             #[cfg(windows)]
             Engine::WeType(_) => wetype::LABEL,
@@ -412,6 +442,9 @@ impl Engine {
                 let warning = (!transcript.warnings.is_empty()).then(|| transcript.warnings.join("；"));
                 BatchTranscript { text: transcript.text, warning }
             }),
+            Engine::Qwen4(config) => {
+                qwen4::transcribe_pcm(config, language, samples).await.map_err(|error| error.to_string())
+            }
             #[cfg(windows)]
             Engine::WeType(config) => {
                 wetype::transcribe_pcm(config, samples).await.map(|text| BatchTranscript { text, warning: None })

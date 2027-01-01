@@ -14,7 +14,7 @@ use att_core::llm::optimizer::{self, OptimizeEvent, OptimizeOutcome};
 use att_core::records::{Record, RecordStatus};
 use att_core::settings::hotkey::{HotkeyAction, ModSet};
 use att_core::state::CoreState;
-use att_core::stt::{self, deepseek, doubao, doubao_web};
+use att_core::stt::{self, deepseek, doubao, doubao_web, qwen4};
 use att_hotkey::listener::CancelBinding;
 use att_hotkey::KeyPhase;
 use serde_json::{json, Value};
@@ -131,6 +131,12 @@ impl MultiDrainPolicy {
             stt::Engine::Doubao(_) => {
                 doubao::CONNECT_TIMEOUT
                     + doubao::FINISH_TIMEOUT
+                    + Duration::from_secs_f64(att_core::audio::MAX_SEGMENT_SECONDS / 2.0)
+                    + WATCHDOG_SLACK
+            }
+            stt::Engine::Qwen4(_) => {
+                qwen4::CONNECT_TIMEOUT
+                    + qwen4::FINISH_TIMEOUT
                     + Duration::from_secs_f64(att_core::audio::MAX_SEGMENT_SECONDS / 2.0)
                     + WATCHDOG_SLACK
             }
@@ -1329,7 +1335,7 @@ impl Actor {
         let warm = match streaming_config.as_ref() {
             Some(StreamingConfig::Doubao(config)) => self.take_warm(config),
             None => None,
-            Some(StreamingConfig::DoubaoIme(_)) => None,
+            Some(StreamingConfig::DoubaoIme(_) | StreamingConfig::Qwen4(_)) => None,
             #[cfg(windows)]
             Some(StreamingConfig::WeType(_)) => None,
         };
@@ -2458,6 +2464,7 @@ fn reconnect_delay(failures: u32) -> Duration {
 enum StreamingConfig {
     Doubao(doubao::DoubaoConfig),
     DoubaoIme(stt::doubao_ime::DoubaoImeConfig),
+    Qwen4(qwen4::Qwen4Config),
     #[cfg(windows)]
     WeType(stt::wetype::WetypeConfig),
 }
@@ -2469,6 +2476,7 @@ fn streaming_config_for(engine: &stt::Engine, mode: Mode) -> Result<Option<Strea
     match engine {
         stt::Engine::Doubao(config) => Ok(Some(StreamingConfig::Doubao(config.clone()))),
         stt::Engine::DoubaoIme(config) => Ok(Some(StreamingConfig::DoubaoIme(config.clone()))),
+        stt::Engine::Qwen4(config) => Ok(Some(StreamingConfig::Qwen4(config.clone()))),
         #[cfg(windows)]
         stt::Engine::WeType(config) => Ok(Some(StreamingConfig::WeType(config.clone()))),
         _ => Err(format!("{}暂不支持流式录音，请在设置中改用单段或多段录音模式", engine.label())),
@@ -2480,6 +2488,7 @@ impl StreamingConfig {
         match self {
             StreamingConfig::Doubao(_) => "豆包语音",
             StreamingConfig::DoubaoIme(_) => stt::doubao_ime::LABEL,
+            StreamingConfig::Qwen4(_) => qwen4::LABEL,
             #[cfg(windows)]
             StreamingConfig::WeType(_) => stt::wetype::LABEL,
         }
@@ -2489,8 +2498,18 @@ impl StreamingConfig {
         match self {
             StreamingConfig::Doubao(_) => doubao::FINISH_TIMEOUT,
             StreamingConfig::DoubaoIme(config) => config.timeout,
+            StreamingConfig::Qwen4(_) => qwen4::FINISH_TIMEOUT,
             #[cfg(windows)]
             StreamingConfig::WeType(config) => config.timeout,
+        }
+    }
+
+    /// 定稿带句级时间戳的引擎：断线后能从确认过的句末续传。返回其「没等到结束确认」的文案。
+    fn resumable_warning(&self) -> Option<&'static str> {
+        match self {
+            StreamingConfig::Doubao(_) => Some(doubao::INCOMPLETE_WARNING),
+            StreamingConfig::Qwen4(_) => Some(qwen4::INCOMPLETE_WARNING),
+            _ => None,
         }
     }
 }
@@ -2502,6 +2521,8 @@ fn streaming_message(provider: &str, connecting: bool) -> &'static str {
         ("wetype_asr", false) => "微信输入法转写中",
         ("doubao_ime_asr", true) => "正在连接豆包输入法服务",
         ("doubao_ime_asr", false) => "豆包输入法转写中",
+        (qwen4::PROVIDER, true) => "正在连接百炼语音服务",
+        (qwen4::PROVIDER, false) => "百炼 Qwen 4 转写中",
         (_, true) => "正在连接豆包语音服务",
         (_, false) => "豆包语音转写中",
     }
@@ -2569,6 +2590,7 @@ struct StreamingFinish {
 enum StreamingSession {
     Doubao(doubao::DoubaoSession),
     DoubaoIme(stt::doubao_ime::DoubaoImeSession),
+    Qwen4(qwen4::Qwen4Session),
     #[cfg(windows)]
     WeType(stt::wetype::WetypeSession),
 }
@@ -2578,6 +2600,7 @@ impl StreamingSession {
         match self {
             StreamingSession::Doubao(session) => session.current_text(),
             StreamingSession::DoubaoIme(session) => session.current_text(),
+            StreamingSession::Qwen4(session) => session.current_text(),
             #[cfg(windows)]
             StreamingSession::WeType(session) => session.current_text(),
         }
@@ -2587,7 +2610,7 @@ impl StreamingSession {
     fn acked(&self) -> bool {
         match self {
             StreamingSession::Doubao(session) => session.acked(),
-            StreamingSession::DoubaoIme(_) => true,
+            StreamingSession::DoubaoIme(_) | StreamingSession::Qwen4(_) => true,
             #[cfg(windows)]
             StreamingSession::WeType(_) => true,
         }
@@ -2598,6 +2621,7 @@ impl StreamingSession {
         match self {
             StreamingSession::Doubao(session) => session.ended_by_server(),
             StreamingSession::DoubaoIme(session) => session.ended_by_server(),
+            StreamingSession::Qwen4(session) => session.ended_by_server(),
             #[cfg(windows)]
             StreamingSession::WeType(_) => false,
         }
@@ -2607,6 +2631,7 @@ impl StreamingSession {
         match self {
             StreamingSession::Doubao(session) => Ok(session.push(samples).await?),
             StreamingSession::DoubaoIme(session) => Ok(session.push(samples).await?),
+            StreamingSession::Qwen4(session) => Ok(session.push(samples).await?),
             #[cfg(windows)]
             StreamingSession::WeType(session) => Ok(session.push(samples).await?),
         }
@@ -2614,11 +2639,14 @@ impl StreamingSession {
 
     async fn finish(self, timeout: Duration) -> Result<StreamingFinish, StreamError> {
         let finished = |text| StreamingFinish { text, warning: None, tail_lost: false };
+        let detailed = |outcome: doubao::FinishOutcome| StreamingFinish {
+            text: outcome.text,
+            warning: outcome.warning,
+            tail_lost: outcome.tail_lost,
+        };
         match self {
-            StreamingSession::Doubao(session) => {
-                let outcome = session.finish(timeout).await?;
-                Ok(StreamingFinish { text: outcome.text, warning: outcome.warning, tail_lost: outcome.tail_lost })
-            }
+            StreamingSession::Doubao(session) => Ok(detailed(session.finish(timeout).await?)),
+            StreamingSession::Qwen4(session) => Ok(detailed(session.finish(timeout).await?)),
             StreamingSession::DoubaoIme(session) => Ok(finished(session.finish(timeout).await?)),
             #[cfg(windows)]
             StreamingSession::WeType(session) => Ok(finished(session.finish(timeout).await?)),
@@ -2629,8 +2657,32 @@ impl StreamingSession {
         match self {
             StreamingSession::Doubao(session) => session.cancel().await,
             StreamingSession::DoubaoIme(session) => session.cancel().await,
+            StreamingSession::Qwen4(session) => session.cancel().await,
             #[cfg(windows)]
             StreamingSession::WeType(session) => session.cancel().await,
+        }
+    }
+}
+
+/// 有句级时间戳的会话的确认进度；会话收尾后仍可读。
+enum ResumePoint {
+    Doubao(doubao::SessionProgress),
+    Qwen4(qwen4::SessionProgress),
+}
+
+impl ResumePoint {
+    fn of(session: &StreamingSession) -> Option<Self> {
+        match session {
+            StreamingSession::Doubao(session) => Some(Self::Doubao(session.progress())),
+            StreamingSession::Qwen4(session) => Some(Self::Qwen4(session.progress())),
+            _ => None,
+        }
+    }
+
+    fn confirmed_prefix(&self) -> Option<doubao::ConfirmedPrefix> {
+        match self {
+            Self::Doubao(progress) => progress.confirmed_prefix(),
+            Self::Qwen4(progress) => progress.confirmed_prefix(),
         }
     }
 }
@@ -2662,6 +2714,16 @@ fn connect_fresh(config: &StreamingConfig, language: &str, on_partial: Streaming
                 stt::doubao_ime::DoubaoImeSession::connect(&config, &language, Some(adapter))
                     .await
                     .map(StreamingSession::DoubaoIme)
+                    .map_err(StreamError::from)
+            }
+            StreamingConfig::Qwen4(config) => {
+                let callback = on_partial.clone();
+                let adapter: doubao::PartialCallback = Arc::new(move |partial: doubao::Partial| {
+                    callback(StreamingPartial { text: partial.text, pending_chars: partial.pending_chars });
+                });
+                qwen4::Qwen4Session::connect(&config, &language, Some(adapter))
+                    .await
+                    .map(StreamingSession::Qwen4)
                     .map_err(StreamError::from)
             }
             #[cfg(windows)]
@@ -2743,7 +2805,7 @@ fn connect_stream(
 ) -> ConnectFuture {
     match config {
         StreamingConfig::Doubao(config) => connect_or_reuse(config, language, on_partial, warm),
-        StreamingConfig::DoubaoIme(_) => connect_fresh(config, language, on_partial),
+        StreamingConfig::DoubaoIme(_) | StreamingConfig::Qwen4(_) => connect_fresh(config, language, on_partial),
         #[cfg(windows)]
         StreamingConfig::WeType(_) => connect_fresh(config, language, on_partial),
     }
@@ -2865,13 +2927,25 @@ impl StreamRun {
     }
 
     async fn heartbeat(&mut self, stale: Duration) -> Result<(), StreamError> {
-        let Some(StreamingSession::Doubao(session)) = self.session.as_mut() else { return Ok(()) };
-        session.check_alive()?;
-        if session.idle_for() >= stale {
-            return Err(StreamError { message: "豆包语音连接未响应心跳".into(), transient: true });
+        let unresponsive =
+            |label: &str| Err(StreamError { message: format!("{label}连接未响应心跳"), transient: true });
+        match self.session.as_mut() {
+            Some(StreamingSession::Doubao(session)) => {
+                session.check_alive()?;
+                if session.idle_for() >= stale {
+                    return unresponsive("豆包语音");
+                }
+                Ok(session.ping().await?)
+            }
+            Some(StreamingSession::Qwen4(session)) => {
+                session.check_alive()?;
+                if session.idle_for() >= stale {
+                    return unresponsive(qwen4::LABEL);
+                }
+                Ok(session.ping().await?)
+            }
+            _ => Ok(()),
         }
-        session.ping().await?;
-        Ok(())
     }
 
     /// 从当前偏移量重新推流，补发期间保留屏上已有文字。
@@ -2926,8 +3000,9 @@ impl StreamRun {
         self.ack_deadline = None;
         if let Some(session) = self.session.take() {
             let ended = session.ended_by_server();
+            let resume_point = ResumePoint::of(&session);
             let prefix = match &session {
-                StreamingSession::Doubao(s) => s.progress().confirmed_prefix(),
+                _ if resume_point.is_some() => resume_point.as_ref().and_then(ResumePoint::confirmed_prefix),
                 // 输入法没有分句时间戳，沿用其 SessionFinished 的切换策略。
                 StreamingSession::DoubaoIme(_) if ended => {
                     let samples = (self.pushed - self.offset).saturating_sub(stt::sauc::STREAM_CHUNK_SAMPLES);
@@ -2940,8 +3015,8 @@ impl StreamRun {
                 _ => None,
             };
             let unused = self.reused && session.current_text().trim().is_empty();
-            // 豆包读任务随连接丢弃，避免旧连接迟到的回包更新新连接的字幕。
-            if !matches!(session, StreamingSession::Doubao(_)) {
+            // 豆包、百炼的读任务随连接丢弃，避免旧连接迟到的回包更新新连接的字幕。
+            if resume_point.is_none() {
                 tokio::spawn(session.cancel());
             }
             if let Some(prefix) = prefix {
@@ -2957,14 +3032,14 @@ impl StreamRun {
         self.retry_later(error);
     }
 
-    /// 判断断点后是否只剩静音。豆包语音仅在剩余采样全为零时跳过补发。
+    /// 判断断点后是否只剩静音。能从句末续传的引擎仅在剩余采样全为零时跳过补发。
     fn nothing_left(&self) -> bool {
         if self.offset == 0 {
             return false;
         }
         let recorded = self.audio.snapshot();
         let remaining = recorded.chunks_from(self.offset);
-        if matches!(self.config, StreamingConfig::Doubao(_)) {
+        if self.config.resumable_warning().is_some() {
             // 新连接可能已经把纯静音识别出字，只交付上一条连接确认过的文字。
             return remaining.iter().copied().flatten().all(|&x| x == 0);
         }
@@ -2982,10 +3057,7 @@ impl StreamRun {
         }
         let backlog = if self.resent { (self.audio.len() - self.offset) as f64 / SAMPLE_RATE / 2.0 } else { 0.0 };
         let timeout = self.config.finish_timeout() + Duration::from_secs_f64(backlog);
-        let progress = match &session {
-            StreamingSession::Doubao(s) => Some(s.progress()),
-            _ => None,
-        };
+        let progress = ResumePoint::of(&session);
         let resume = |run: &mut Self| {
             if let Some(prefix) = progress.and_then(|progress| progress.confirmed_prefix()) {
                 run.advance_prefix(prefix);
@@ -3099,8 +3171,7 @@ async fn streaming_session(
             }
             if run.nothing_left() {
                 // 最后一截只剩数字静音时无需重发，但提前关闭的连接仍缺少最终结果。
-                let warning =
-                    matches!(run.config, StreamingConfig::Doubao(_)).then(|| doubao::INCOMPLETE_WARNING.to_string());
+                let warning = run.config.resumable_warning().map(str::to_string);
                 break Some((run.progress().settled.clone(), warning));
             }
             if run.session.is_some() {
@@ -3120,7 +3191,10 @@ async fn streaming_session(
             // 等回执期间保证循环被唤醒（音频已停时没有别的事件）
             _ = tokio::time::sleep(WARM_ACK_POLL), if run.ack_deadline.is_some() => {}
             _ = &mut cancel_rx => break None,
-            _ = heartbeat.tick(), if matches!(run.session, Some(StreamingSession::Doubao(_))) => {
+            _ = heartbeat.tick(), if matches!(
+                run.session,
+                Some(StreamingSession::Doubao(_) | StreamingSession::Qwen4(_))
+            ) => {
                 tokio::select! {
                     _ = &mut cancel_rx => break None,
                     result = run.heartbeat(ping_interval * 3) => {
@@ -3189,7 +3263,7 @@ async fn streaming_session(
     let cancelled = finished.is_none();
     let (text, error) = finished.unwrap_or_else(|| (run.shown(), None));
     if let Some(session) = run.session.take() {
-        if !matches!(session, StreamingSession::Doubao(_)) || !cancelled {
+        if ResumePoint::of(&session).is_none() || !cancelled {
             session.cancel().await;
         }
     }
@@ -3463,7 +3537,7 @@ mod tests {
     use crate::captured_audio::{capture_channel, Pcm};
     use att_core::settings::hotkey::HotkeyAction::{ClipboardPanel, Record, RecordToggle, VoiceRewriteSelection};
     use att_core::settings::hotkey::ModSet;
-    use att_core::stt::{self, doubao};
+    use att_core::stt::{self, doubao, qwen4};
     use att_hotkey::KeyPhase::{Pressed, Released};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4740,6 +4814,112 @@ mod tests {
         assert!(counts_as_timeout(None, false));
         assert!(!counts_as_timeout(None, true));
         assert!(!counts_as_timeout(Some("没有检测到说话"), false));
+    }
+
+    /// 百炼桩的一条连接：每个音频包回中间稿，第 5 包回第一句定稿（到 400ms）。
+    #[derive(Clone, Copy)]
+    enum QwenConn {
+        /// 第 7 包之后断线
+        DropMidway,
+        /// 正常说完：`finish-task` 后回末句定稿与结束事件
+        Says(&'static str),
+        /// 任务启动失败
+        Reject,
+    }
+
+    async fn stub_qwen(scripts: Vec<QwenConn>) -> (StreamingConfig, Arc<Mutex<Vec<Vec<i16>>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let samples = received.clone();
+        tokio::spawn(async move {
+            for index in 0.. {
+                let Ok((stream, _)) = listener.accept().await else { return };
+                let script = scripts[index.min(scripts.len() - 1)];
+                samples.lock().unwrap().push(Vec::new());
+                let samples = samples.clone();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let event = |name: &str| json!({"header":{"event":name},"payload":{}});
+                    let sentence = |text: &str, end: Option<i64>| {
+                        json!({"header":{"event":"result-generated"},"payload":{"output":{"sentence":{
+                            "sentence_id":1,"text":text,"begin_time":0,"end_time":end,"sentence_end":end.is_some()
+                        }}}})
+                    };
+                    let mut packets = 0;
+                    while let Some(Ok(message)) = ws.next().await {
+                        let replies = match message {
+                            Message::Text(text) if text.contains("run-task") => {
+                                assert!(text.contains("qwen-audio-4-asr-streaming"));
+                                match script {
+                                    QwenConn::Reject => vec![json!({"header":{
+                                        "event":"task-failed","error_code":"InvalidApiKey",
+                                        "error_message":"bad key sk-test-key-123456"
+                                    }})],
+                                    _ => vec![event("task-started")],
+                                }
+                            }
+                            Message::Text(_) => match script {
+                                QwenConn::Says(text) => vec![sentence(text, Some(500)), event("task-finished")],
+                                _ => return,
+                            },
+                            Message::Binary(data) => {
+                                packets += 1;
+                                samples.lock().unwrap()[index]
+                                    .extend(data.as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)));
+                                match script {
+                                    QwenConn::DropMidway if packets > 6 => return,
+                                    QwenConn::DropMidway if packets == 5 => vec![sentence("第一句。", Some(400))],
+                                    QwenConn::DropMidway if packets > 5 => vec![],
+                                    _ => vec![sentence("第", None)],
+                                }
+                            }
+                            _ => vec![],
+                        };
+                        for reply in replies {
+                            let _ = ws.send(Message::text(reply.to_string())).await;
+                        }
+                    }
+                });
+            }
+        });
+        let config = qwen4::Qwen4Config {
+            api_key: "sk-test-key-123456".into(),
+            workspace_id: "ws-test".into(),
+            region: qwen4::DEFAULT_REGION.into(),
+            endpoint_override: Some(format!("ws://{address}")),
+        };
+        (StreamingConfig::Qwen4(config), received)
+    }
+
+    #[tokio::test]
+    async fn 百炼流式_中途断线_从定稿句末续传_不丢不重() {
+        let (config, received) = stub_qwen(vec![QwenConn::DropMidway, QwenConn::Says("第二句。")]).await;
+        let audio = voiced_second();
+        let (outcome, stopped, texts) =
+            speak_with(config, &[audio.clone(), audio.clone()], Duration::from_millis(20)).await;
+        assert!(!stopped, "断线不能叫停录音");
+        assert_eq!(outcome.text, "第一句。第二句。");
+        assert_eq!(outcome.error, None);
+        assert_eq!(texts[0], "第");
+        assert_eq!(received.lock().unwrap()[1], audio.repeat(2)[6400..], "从 400ms 的句末补发");
+    }
+
+    #[tokio::test]
+    async fn 百炼流式_一直断线_保留已有文字并给出原因() {
+        let (config, _) = stub_qwen(vec![QwenConn::DropMidway, QwenConn::Reject]).await;
+        let (outcome, stopped, _) =
+            speak_with(config, &[voiced_second(), voiced_second()], Duration::from_millis(50)).await;
+        assert!(stopped, "鉴权失败不再重连，当场叫停");
+        assert_eq!(outcome.text, "第一句。");
+        // 有 error 即按「识别不完整」收尾：不自动输入，也不改写选区
+        let error = outcome.error.unwrap();
+        assert!(error.contains("百炼鉴权失败"), "{error}");
+        assert!(!error.contains("sk-test-key"), "{error}");
+        assert_eq!(outcome.samples.len(), 32_000);
     }
 
     #[test]
