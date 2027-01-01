@@ -423,7 +423,7 @@ mod platform {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod platform {
-    pub type Items = ();
+    pub struct Items;
 
     pub fn change_count() -> Option<i64> {
         None

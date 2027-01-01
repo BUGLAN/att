@@ -6,6 +6,7 @@
 //!   滚动由调用方靠复查选区发现。
 
 use crate::gesture::Gesture;
+#[cfg(any(windows, target_os = "macos"))]
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,6 +20,7 @@ pub enum PointerEvent {
 }
 
 /// 检查开关的间隔：打开或关闭后最多这么久生效。
+#[cfg(any(windows, target_os = "macos"))]
 const SWITCH_INTERVAL: Duration = Duration::from_millis(100);
 
 /// 在后台线程上监听。`active` 返回当前是否需要监听。
