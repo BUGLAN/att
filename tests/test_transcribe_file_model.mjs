@@ -77,10 +77,10 @@ test('buildTranscribeRequest：校对开启附带模型与窗口参数；非法�
   assert.equal(buildTranscribeRequest({ path: '/a/b.wav', engine: 'chatgpt_asr' }).engine, 'doubao_web_asr')
 })
 
-test('TRANSCRIBE_ENGINES：八引擎元数据齐备，不标「默认」，描述各一句话', () => {
+test('TRANSCRIBE_ENGINES：九引擎元数据齐备，不标「默认」，描述各一句话', () => {
   assert.deepEqual(
     TRANSCRIBE_ENGINES.map((item) => item.value),
-    ['doubao_asr', 'doubao_web_asr', 'doubao_ime_asr', 'deepseek_asr', 'wetype_asr', 'whisper', 'qwen_asr', 'sense_voice']
+    ['doubao_asr', 'doubao_web_asr', 'doubao_ime_asr', 'deepseek_asr', 'wetype_asr', 'whisper', 'qwen_asr', 'sense_voice', 'tinyasr']
   )
   for (const item of TRANSCRIBE_ENGINES) {
     assert.ok(!item.badge, `${item.value} 不再带「默认」标记`)
@@ -95,6 +95,7 @@ test('defaultTranscribeEngine：跟随设置里的识别引擎，文件转写不
   assert.equal(defaultTranscribeEngine('whisper'), 'whisper')
   assert.equal(defaultTranscribeEngine('qwen_asr'), 'qwen_asr')
   assert.equal(defaultTranscribeEngine('sense_voice'), 'sense_voice')
+  assert.equal(defaultTranscribeEngine('tinyasr'), 'tinyasr', '离线引擎不能退到在线识别')
   assert.equal(defaultTranscribeEngine('deepseek_asr'), 'deepseek_asr')
   assert.equal(defaultTranscribeEngine('doubao_web_asr'), 'doubao_web_asr')
   assert.equal(defaultTranscribeEngine('wetype_asr'), 'wetype_asr')

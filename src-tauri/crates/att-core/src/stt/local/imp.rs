@@ -4,6 +4,7 @@
 use crate::settings::UserSettings;
 use crate::state::CoreState;
 use att_qwen::{LocalQwen, LocalSenseVoice, QwenConfig, SenseVoiceConfig, SileroVad};
+use att_tinyasr::{LocalTinyAsr, TinyAsrConfig};
 use att_whisper::{LocalWhisper, WhisperConfig, SAMPLE_RATE};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,10 @@ pub const WHISPER: &str = "whisper";
 pub const QWEN: &str = "qwen_asr";
 /// 本地 SenseVoice 的 provider 标识。
 pub const SENSE_VOICE: &str = "sense_voice";
+/// 本地 TinyASR 的 provider 标识。
+pub const TINYASR: &str = "tinyasr";
+/// TinyASR 只有 CPU 上的 INT4 推理。
+const TINYASR_DEVICE: &str = "cpu:int4";
 /// 每个语音区间前后保留的余量。
 const VAD_PAD_MS: usize = 200;
 /// 相邻语音区间间隔小于该值时合并，避免同一句话被切成两段重复识别。
@@ -32,11 +37,12 @@ pub enum LocalKind {
     Whisper,
     Qwen,
     SenseVoice,
+    TinyAsr,
 }
 
 impl LocalKind {
     /// 全部本地引擎（设置切换、空闲回收等公共遍历）。
-    pub const ALL: [Self; 3] = [Self::Whisper, Self::Qwen, Self::SenseVoice];
+    pub const ALL: [Self; 4] = [Self::Whisper, Self::Qwen, Self::SenseVoice, Self::TinyAsr];
 
     /// provider 字符串 → 本地引擎种类（在线引擎返回 `None`）。
     pub fn from_provider(provider: &str) -> Option<Self> {
@@ -44,6 +50,7 @@ impl LocalKind {
             WHISPER => Some(Self::Whisper),
             QWEN => Some(Self::Qwen),
             SENSE_VOICE => Some(Self::SenseVoice),
+            TINYASR => Some(Self::TinyAsr),
             _ => None,
         }
     }
@@ -53,6 +60,7 @@ impl LocalKind {
             Self::Whisper => WHISPER,
             Self::Qwen => QWEN,
             Self::SenseVoice => SENSE_VOICE,
+            Self::TinyAsr => TINYASR,
         }
     }
 
@@ -62,6 +70,7 @@ impl LocalKind {
             Self::Whisper => "本地 Whisper",
             Self::Qwen => "本地 Qwen3-ASR",
             Self::SenseVoice => "本地 SenseVoice",
+            Self::TinyAsr => "本地 TinyASR",
         }
     }
 }
@@ -90,6 +99,7 @@ pub struct LocalEngine {
     whisper: Option<Arc<LocalWhisper>>,
     qwen: Option<Arc<LocalQwen>>,
     sense_voice: Option<Arc<LocalSenseVoice>>,
+    tinyasr: Option<Arc<LocalTinyAsr>>,
     /// 仅供 Whisper：先把非语音段剔掉（Silero VAD）
     vad: Option<Arc<SileroVad>>,
     model_dir: PathBuf,
@@ -106,6 +116,7 @@ impl LocalEngine {
             whisper: Some(engine),
             qwen: None,
             sense_voice: None,
+            tinyasr: None,
             vad,
             use_guard: None,
         }
@@ -118,6 +129,7 @@ impl LocalEngine {
             whisper: None,
             qwen: Some(engine),
             sense_voice: None,
+            tinyasr: None,
             vad: None,
             use_guard: None,
         }
@@ -130,6 +142,20 @@ impl LocalEngine {
             whisper: None,
             qwen: None,
             sense_voice: Some(engine),
+            tinyasr: None,
+            vad: None,
+            use_guard: None,
+        }
+    }
+
+    fn tinyasr(engine: Arc<LocalTinyAsr>) -> Self {
+        Self {
+            kind: LocalKind::TinyAsr,
+            model_dir: engine.model_dir().to_path_buf(),
+            whisper: None,
+            qwen: None,
+            sense_voice: None,
+            tinyasr: Some(engine),
             vad: None,
             use_guard: None,
         }
@@ -150,6 +176,7 @@ impl LocalEngine {
             (Some(engine), _, _) => engine.device().to_string(),
             (_, Some(engine), _) => format!("{}:onnx", engine.provider()),
             (_, _, Some(engine)) => format!("{}:onnx", engine.provider()),
+            _ if self.tinyasr.is_some() => TINYASR_DEVICE.to_string(),
             _ => "unknown".to_string(),
         }
     }
@@ -166,7 +193,7 @@ impl LocalEngine {
             (Some(engine), _, _) => engine.warmup(),
             (_, Some(engine), _) => engine.warmup(),
             (_, _, Some(engine)) => engine.warmup(),
-            _ => {}
+            _ => self.tinyasr.iter().for_each(|engine| engine.warmup()),
         }
     }
 
@@ -210,9 +237,27 @@ impl LocalEngine {
                     elapsed: outcome.elapsed,
                 })
             }
-            _ => Err("本地引擎未就绪".into()),
+            _ => match &self.tinyasr {
+                Some(tinyasr) => from_tinyasr(tinyasr.transcribe_with_progress(samples, on_chunk)?),
+                None => Err("本地引擎未就绪".into()),
+            },
         }
     }
+}
+
+/// TinyASR 结果 → 统一结果结构；`None` 表示被进度回调叫停。
+fn from_tinyasr(outcome: Option<att_tinyasr::Transcript>) -> Result<LocalTranscript, String> {
+    let outcome = outcome.ok_or_else(|| crate::stt::TRANSCRIBE_CANCELLED.to_string())?;
+    Ok(LocalTranscript {
+        text: outcome.text,
+        segments: outcome
+            .segments
+            .into_iter()
+            .map(|segment| LocalSegment { start: segment.start, end: segment.end, text: segment.text })
+            .collect(),
+        duration: outcome.duration,
+        elapsed: outcome.elapsed,
+    })
 }
 
 /// Whisper 结果 → 统一结果结构。
@@ -358,6 +403,7 @@ struct ModelActivity {
     whisper: ModelUsage,
     qwen: ModelUsage,
     sense_voice: ModelUsage,
+    tinyasr: ModelUsage,
 }
 
 fn usage_mut(activity: &mut ModelActivity, kind: LocalKind) -> &mut ModelUsage {
@@ -365,6 +411,7 @@ fn usage_mut(activity: &mut ModelActivity, kind: LocalKind) -> &mut ModelUsage {
         LocalKind::Whisper => &mut activity.whisper,
         LocalKind::Qwen => &mut activity.qwen,
         LocalKind::SenseVoice => &mut activity.sense_voice,
+        LocalKind::TinyAsr => &mut activity.tinyasr,
     }
 }
 
@@ -412,6 +459,7 @@ pub struct LocalModels {
     whisper: Mutex<Option<Cached<LocalWhisper>>>,
     qwen: Mutex<Option<Cached<LocalQwen>>>,
     sense_voice: Mutex<Option<Cached<LocalSenseVoice>>>,
+    tinyasr: Mutex<Option<Cached<LocalTinyAsr>>>,
     /// Silero VAD（可选；只跟着模型根目录走，加载失败就不启用）
     vad: Mutex<Option<Arc<SileroVad>>>,
     /// 加载串行化：并发请求不会同时加载两份模型
@@ -498,6 +546,7 @@ fn fingerprint(kind: LocalKind, settings: &UserSettings, models_dir: &std::path:
             format!("use_itn={}", settings.sense_voice_use_itn),
             format!("threads={}", settings.sense_voice_num_threads),
         ],
+        LocalKind::TinyAsr => vec![format!("model={}", settings.tinyasr_model)],
     };
     parts.push(format!("models_dir={}", models_dir.display()));
     parts.join("|")
@@ -551,6 +600,18 @@ fn sense_voice_config(core: &CoreState) -> SenseVoiceConfig {
     config
 }
 
+/// 识别语言由所选模型决定，与设置里的识别语言无关。
+fn tinyasr_config(core: &CoreState) -> Result<TinyAsrConfig, String> {
+    let model = core.settings().tinyasr_model;
+    let spec = super::catalog::tinyasr_spec(&model).ok_or_else(|| format!("未知的 TinyASR 模型：{model}"))?;
+    Ok(TinyAsrConfig {
+        model: spec.target.into(),
+        model_file: spec.required[0].into(),
+        language: spec.name.into(),
+        models_dir: core.models_dir.clone(),
+    })
+}
+
 impl LocalModels {
     /// 指定引擎是否已加载常驻。
     pub fn is_loaded(&self, kind: LocalKind) -> bool {
@@ -558,6 +619,7 @@ impl LocalModels {
             LocalKind::Whisper => self.whisper.lock().unwrap_or_else(|error| error.into_inner()).is_some(),
             LocalKind::Qwen => self.qwen.lock().unwrap_or_else(|error| error.into_inner()).is_some(),
             LocalKind::SenseVoice => self.sense_voice.lock().unwrap_or_else(|error| error.into_inner()).is_some(),
+            LocalKind::TinyAsr => self.tinyasr.lock().unwrap_or_else(|error| error.into_inner()).is_some(),
         }
     }
 
@@ -644,6 +706,14 @@ impl LocalModels {
                 *slot = Some(Cached { engine: engine.clone(), fingerprint });
                 Ok(LocalEngine::sense_voice(engine).with_use_guard(use_guard))
             }
+            LocalKind::TinyAsr => {
+                let engine = Arc::new(LocalTinyAsr::load(&tinyasr_config(core)?)?);
+                let mut slot = self.tinyasr.lock().unwrap_or_else(|error| error.into_inner());
+                let mut activity = self.activity.lock().unwrap_or_else(|error| error.into_inner());
+                let use_guard = begin_use(&self.activity, &mut activity, kind);
+                *slot = Some(Cached { engine: engine.clone(), fingerprint });
+                Ok(LocalEngine::tinyasr(engine).with_use_guard(use_guard))
+            }
         }
     }
 
@@ -689,6 +759,11 @@ impl LocalModels {
                 let cached = guard.as_ref().filter(|cached| cached.fingerprint == expected)?;
                 Some(LocalEngine::sense_voice(cached.engine.clone()))
             }
+            LocalKind::TinyAsr => {
+                let guard = self.tinyasr.lock().unwrap_or_else(|error| error.into_inner());
+                let cached = guard.as_ref().filter(|cached| cached.fingerprint == expected)?;
+                Some(LocalEngine::tinyasr(cached.engine.clone()))
+            }
         }
     }
 
@@ -724,6 +799,13 @@ impl LocalModels {
                 let use_guard = begin_use(&self.activity, &mut activity, kind);
                 Some(LocalEngine::sense_voice(cached.engine.clone()).with_use_guard(use_guard))
             }
+            LocalKind::TinyAsr => {
+                let guard = self.tinyasr.lock().unwrap_or_else(|error| error.into_inner());
+                let cached = guard.as_ref().filter(|cached| cached.fingerprint == expected)?;
+                let mut activity = self.activity.lock().unwrap_or_else(|error| error.into_inner());
+                let use_guard = begin_use(&self.activity, &mut activity, kind);
+                Some(LocalEngine::tinyasr(cached.engine.clone()).with_use_guard(use_guard))
+            }
         }
     }
 
@@ -737,6 +819,9 @@ impl LocalModels {
             }
             LocalKind::SenseVoice => {
                 *self.sense_voice.lock().unwrap_or_else(|error| error.into_inner()) = None;
+            }
+            LocalKind::TinyAsr => {
+                *self.tinyasr.lock().unwrap_or_else(|error| error.into_inner()) = None;
             }
         }
     }
@@ -806,6 +891,19 @@ impl LocalModels {
             }
             LocalKind::SenseVoice => {
                 let mut slot = self.sense_voice.lock().unwrap_or_else(|error| error.into_inner());
+                if slot.as_ref().is_none() {
+                    return false;
+                }
+                let mut activity = self.activity.lock().unwrap_or_else(|error| error.into_inner());
+                let Some(idle) = idle_for(usage_mut(&mut activity, kind), now, threshold) else {
+                    return false;
+                };
+                *slot = None;
+                reset_usage(&mut activity, kind);
+                idle
+            }
+            LocalKind::TinyAsr => {
+                let mut slot = self.tinyasr.lock().unwrap_or_else(|error| error.into_inner());
                 if slot.as_ref().is_none() {
                     return false;
                 }
@@ -906,6 +1004,21 @@ impl LocalModels {
                     (Err(error), _) | (_, Err(error)) => unavailable(error),
                 }
             }
+            LocalKind::TinyAsr => {
+                match tinyasr_config(core).and_then(|config| att_tinyasr::resolve_model_dir(&config)) {
+                    Ok(dir) => LocalStatus {
+                        available: true,
+                        loaded,
+                        loading,
+                        error: None,
+                        error_detail: None,
+                        load_error,
+                        model_dir: Some(dir),
+                        device: self.device_of(kind),
+                    },
+                    Err(error) => unavailable(error),
+                }
+            }
         }
     }
 
@@ -939,6 +1052,7 @@ impl LocalModels {
                 .unwrap_or_else(|error| error.into_inner())
                 .as_ref()
                 .map(|cached| format!("{}:onnx", cached.engine.provider())),
+            LocalKind::TinyAsr => self.is_loaded(kind).then(|| TINYASR_DEVICE.to_string()),
         }
     }
 }
@@ -973,6 +1087,7 @@ mod tests {
         assert_eq!(LocalKind::from_provider("whisper"), Some(LocalKind::Whisper));
         assert_eq!(LocalKind::from_provider("qwen_asr"), Some(LocalKind::Qwen));
         assert_eq!(LocalKind::from_provider("sense_voice"), Some(LocalKind::SenseVoice));
+        assert_eq!(LocalKind::from_provider("tinyasr"), Some(LocalKind::TinyAsr));
         assert_eq!(LocalKind::from_provider("doubao_asr"), None);
         assert_eq!(LocalKind::from_provider("doubao_web_asr"), None);
         assert_eq!(LocalKind::Whisper.label(), "本地 Whisper");
@@ -998,6 +1113,33 @@ mod tests {
         assert!(!status.available);
         assert_eq!(status.error.as_deref(), Some(att_qwen::SENSE_VOICE_MODEL_MISSING));
         assert!(status.error_detail.unwrap().contains("设置 → 识别引擎"), "详情指向应用内下载");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tinyasr_缺模型提示下载_损坏时给出原因_换模型后作废() {
+        let (dir, core) = temp_core("tinyasr");
+        let models = LocalModels::default();
+        let status = models.status(&core, LocalKind::TinyAsr);
+        assert_eq!(status.error.as_deref(), Some(att_tinyasr::MODEL_MISSING));
+        assert!(status.error_detail.unwrap().contains("设置 → 识别引擎"), "详情指向应用内下载");
+        assert!(models.get(&core, LocalKind::TinyAsr).unwrap_err().starts_with(att_tinyasr::MODEL_MISSING));
+
+        let spec = super::super::catalog::tinyasr_spec("tinyasr-zh").unwrap();
+        let target = spec.target_path(&core.models_dir);
+        std::fs::create_dir_all(target.join("models")).unwrap();
+        for file in spec.required {
+            std::fs::write(target.join(file), b"broken").unwrap();
+        }
+        assert!(models.status(&core, LocalKind::TinyAsr).available);
+        assert!(models.get(&core, LocalKind::TinyAsr).is_err());
+        let status = models.status(&core, LocalKind::TinyAsr);
+        assert!(!status.loading && !status.loaded);
+        assert!(status.load_error.unwrap().contains("zh.tzf.gz"), "失败原因指到具体文件");
+
+        core.apply_settings_update(&serde_json::json!({ "tinyasr_model": "tinyasr-en" })).unwrap();
+        let status = models.status(&core, LocalKind::TinyAsr);
+        assert!(!status.available && status.load_error.is_none(), "各语言模型分开安装");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

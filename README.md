@@ -48,7 +48,7 @@
 在「设置 → 识别引擎」选择服务。单段在录完后识别，多段按停顿切分，流式边说边显示字幕。
 录音标记为「识别不完整」时，应用保留已有文字，不自动输入或改写选区。可在记录中回放并重新识别。
 
-- 本地识别支持 faster-whisper、Qwen3-ASR、SenseVoice。模型需在应用内下载。Whisper 会一并下载 Silero VAD，另外两种引擎的运行库已随包分发。
+- 本地识别支持 faster-whisper、Qwen3-ASR、SenseVoice、TinyASR。模型需在应用内下载。Whisper 会一并下载 Silero VAD，Qwen3-ASR 与 SenseVoice 的运行库已随包分发。TinyASR 是纯 Rust 推理，每个模型约 37 MB，只识别一种语言。
 - 流式支持豆包语音、豆包输入法语音、阿里云百炼 Qwen 4（`qwen-audio-4-asr-streaming`）和 Windows 微信输入法语音。百炼需填写同一地域的 API Key 与业务空间 ID。还可用豆包网页语音、ChatGPT 听写或 DeepSeek 做批量识别。
 - 在线识别会向服务商发送音频。豆包网页与豆包输入法使用非官方接口。微信输入法语音通过 Frida 接入本机运行的客户端，音频由输入法发往腾讯。上游更新可能影响这些功能。开启 LLM 优化或校对会把相关文本发给所选模型。
 - 文件转写需要系统安装 `ffmpeg` 和 `ffprobe`，单文件最长两小时。

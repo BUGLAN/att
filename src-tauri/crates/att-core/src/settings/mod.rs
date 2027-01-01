@@ -47,6 +47,7 @@ pub const MODEL_RUNTIME_KEYS: &[&str] = &[
     "sense_voice_device",
     "sense_voice_use_itn",
     "sense_voice_num_threads",
+    "tinyasr_model",
     "doubao_asr_resource_id",
     "doubao_asr_endpoint",
     "doubao_asr_end_window_size",
@@ -98,7 +99,7 @@ pub const SETTINGS_REVISION: i64 = 2;
 pub struct UserSettings {
     // ---- ASR 基础 ----
     pub asr_provider: String,
-    // whisper | qwen_asr | sense_voice | doubao_asr | doubao_web_asr | chatgpt_asr | deepseek_asr | qwen4_asr | wetype_asr
+    // whisper | qwen_asr | sense_voice | tinyasr | doubao_asr | doubao_web_asr | chatgpt_asr | deepseek_asr | qwen4_asr | wetype_asr
     pub asr_language: String, // auto（自动检测）或各引擎支持的语种码，如 zh / en / ja / ko / yue
     /// 本地模型根目录；空值走现有默认查找。仅启动时生效，环境变量 `ATT_MODELS_DIR` 优先。
     #[serde(default)]
@@ -124,6 +125,9 @@ pub struct UserSettings {
     pub sense_voice_use_itn: bool,
     #[serde(default, deserialize_with = "deserialize_i64_lenient")]
     pub sense_voice_num_threads: i64,
+    // ---- TinyASR ----
+    /// 模型清单里的取值（`tinyasr-zh` 等），同时决定识别语言
+    pub tinyasr_model: String,
     /// 本地模型下载源：`official`（Hugging Face / GitHub Releases）或 `mirror`
     /// （Hugging Face 走 hf-mirror.com；没有镜像的项仍走 GitHub）。旧数据缺字段按官方源。
     pub model_download_source: String,
@@ -285,6 +289,7 @@ impl UserSettings {
             sense_voice_device: "auto".into(),
             sense_voice_use_itn: true,
             sense_voice_num_threads: 2,
+            tinyasr_model: "tinyasr-zh".into(),
             model_download_source: "official".into(),
             local_model_idle_unload_minutes: 15,
             doubao_asr_resource_id: "volc.seedasr.sauc.duration".into(),
@@ -797,6 +802,13 @@ pub fn apply_settings_update(
             "qwen_asr_device" => set_string(&mut settings.qwen_asr_device, value, &type_error)?,
             "sense_voice_model" => set_string(&mut settings.sense_voice_model, value, &type_error)?,
             "sense_voice_device" => set_string(&mut settings.sense_voice_device, value, &type_error)?,
+            "tinyasr_model" => {
+                let model = value.as_str().ok_or_else(|| type_error("字符串"))?;
+                if crate::stt::local::catalog::tinyasr_spec(model).is_none() {
+                    return Err(format!("字段 tinyasr_model 取值非法: {model}"));
+                }
+                settings.tinyasr_model = model.trim().into();
+            }
             "doubao_asr_resource_id" => set_string(&mut settings.doubao_asr_resource_id, value, &type_error)?,
             "doubao_asr_endpoint" => set_string(&mut settings.doubao_asr_endpoint, value, &type_error)?,
             "chatgpt_asr_endpoint" => set_string(&mut settings.chatgpt_asr_endpoint, value, &type_error)?,
@@ -1305,6 +1317,7 @@ mod tests {
             "whisper",
             "qwen_asr",
             "sense_voice",
+            "tinyasr",
             "chatgpt_asr",
             "doubao_asr",
             "doubao_web_asr",
@@ -1548,6 +1561,26 @@ mod tests {
         apply_settings_update(&mut settings, &json!({"deepseek_asr_api_key_clear": true}), Platform::Windows, &crypto)
             .unwrap();
         assert!(settings.deepseek_asr_api_key_encrypted.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tinyasr_设置_旧数据默认中文_重启后保留选择_未知模型不写入() {
+        let dir = temp_dir("tinyasr");
+        let path = dir.join("settings.json");
+        let crypto = Crypto::load_or_create(&dir).unwrap();
+        std::fs::write(&path, json!({ "asr_provider": "sense_voice" }).to_string()).unwrap();
+        let mut settings = UserSettings::load(&path, Platform::Macos);
+        assert_eq!(settings.tinyasr_model, "tinyasr-zh");
+        let body = json!({ "asr_provider": "tinyasr", "tinyasr_model": "tinyasr-yue" });
+        let outcome = apply_settings_update(&mut settings, &body, Platform::Macos, &crypto).unwrap();
+        assert!(outcome.runtime_keys_changed.contains(&"tinyasr_model"));
+        settings.save(&path).unwrap();
+        let mut settings = UserSettings::load(&path, Platform::Macos);
+        assert_eq!((settings.asr_provider.as_str(), settings.tinyasr_model.as_str()), ("tinyasr", "tinyasr-yue"));
+        let bad = json!({ "tinyasr_model": "../evil" });
+        assert!(apply_settings_update(&mut settings, &bad, Platform::Macos, &crypto).is_err());
+        assert_eq!(settings.tinyasr_model, "tinyasr-yue");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

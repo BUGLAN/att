@@ -107,3 +107,9 @@ async fn qwen_文件转写全链路() {
 async fn sensevoice_文件转写全链路() {
     run("sensevoice", "sense_voice").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "需要 TinyASR 中文模型、ffmpeg 与测试音频"]
+async fn tinyasr_文件转写全链路() {
+    run("tinyasr", "tinyasr").await;
+}

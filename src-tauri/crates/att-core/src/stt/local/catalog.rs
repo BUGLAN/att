@@ -9,6 +9,7 @@
 //!   large-v3 时识别为旧版安装位置）；
 //! - Qwen3-ASR：GitHub 的 `.tar.bz2` 解压后取模型目录，落到 `models/qwen3-asr-0.6B-int8/`；
 //! - SenseVoice：GitHub 的 `.tar.bz2` 解压后取模型目录，落到 `models/sense-voice-zh-en-ja-ko-yue-int8/`；
+//! - TinyASR：一种语言一个目录 `models/tinyasr-<语言>/`，保留 Hugging Face 仓库内的 `models/` 子目录；
 //! - Silero VAD：单文件 `models/silero_vad.onnx`（sherpa-onnx 子目录里的旧位置也识别）。
 
 use serde::Serialize;
@@ -21,6 +22,8 @@ pub enum Engine {
     Whisper,
     Qwen,
     SenseVoice,
+    #[serde(rename = "tinyasr")]
+    TinyAsr,
     Vad,
 }
 
@@ -30,6 +33,7 @@ impl Engine {
             Self::Whisper => "whisper",
             Self::Qwen => "qwen_asr",
             Self::SenseVoice => "sense_voice",
+            Self::TinyAsr => "tinyasr",
             Self::Vad => "vad",
         }
     }
@@ -39,6 +43,7 @@ impl Engine {
             Self::Whisper => "faster-whisper",
             Self::Qwen => "Qwen3-ASR",
             Self::SenseVoice => "SenseVoice",
+            Self::TinyAsr => "TinyASR",
             Self::Vad => "Silero VAD",
         }
     }
@@ -90,7 +95,7 @@ pub struct FileSpec {
 pub struct ModelSpec {
     pub id: &'static str,
     pub engine: Engine,
-    /// 短名（Whisper 的 `large-v3-turbo`、Qwen 的目录名）。
+    /// 短名（Whisper 的 `large-v3-turbo`、Qwen 的目录名、TinyASR 的识别语言）。
     pub name: &'static str,
     pub title: &'static str,
     pub description: &'static str,
@@ -335,6 +340,67 @@ const SENSE_VOICE_FILES: &[FileSpec] = &[FileSpec {
     url: Some("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"),
 }];
 
+const TINYASR_REPO: &str = "TelegramMessenger/TinyASR";
+const TINYASR_REVISION: &str = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239";
+
+/// TinyASR 每个模型自带一份它要求的 Silero VAD（v5/v6，与 Whisper 用的那份不通用）。
+const TINYASR_VAD_FILE: FileSpec = FileSpec {
+    path: "models/silero_vad.onnx.gz",
+    size: 1_936_861,
+    sha256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+    url: None,
+};
+
+const TINYASR_ZH_FILES: &[FileSpec] = &[
+    FileSpec {
+        path: "models/zh.tzf.gz",
+        size: 37_248_428,
+        sha256: "533cd1ccf30fc6f4e0308dfa81f80f0323bacc51a927c1850a24e7a8e176bb59",
+        url: None,
+    },
+    TINYASR_VAD_FILE,
+];
+
+const TINYASR_YUE_FILES: &[FileSpec] = &[
+    FileSpec {
+        path: "models/yue.tzf.gz",
+        size: 39_728_127,
+        sha256: "8e7cce5aed5c546930259bb7f0eb5073b72194c2a403775b5b30e00c32fec29e",
+        url: None,
+    },
+    TINYASR_VAD_FILE,
+];
+
+const TINYASR_EN_FILES: &[FileSpec] = &[
+    FileSpec {
+        path: "models/en-ru-uk.tzf.gz",
+        size: 33_400_935,
+        sha256: "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
+        url: None,
+    },
+    TINYASR_VAD_FILE,
+];
+
+const TINYASR_JA_FILES: &[FileSpec] = &[
+    FileSpec {
+        path: "models/ja.tzf.gz",
+        size: 38_764_152,
+        sha256: "a45ae9ceefd835f445129186d305162ee40a2c7603b2c8bd762e4a51cbb303d7",
+        url: None,
+    },
+    TINYASR_VAD_FILE,
+];
+
+const TINYASR_KO_FILES: &[FileSpec] = &[
+    FileSpec {
+        path: "models/ko.tzf.gz",
+        size: 37_771_646,
+        sha256: "90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0",
+        url: None,
+    },
+    TINYASR_VAD_FILE,
+];
+
 const VAD_FILES: &[FileSpec] = &[FileSpec {
     path: "silero_vad.onnx",
     size: 643_854,
@@ -342,7 +408,7 @@ const VAD_FILES: &[FileSpec] = &[FileSpec {
     url: Some("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"),
 }];
 
-/// 首批可安装项：Whisper 六档 + Qwen3-ASR + SenseVoice + Silero VAD。
+/// 可安装项：Whisper 六档、Qwen3-ASR、SenseVoice、TinyASR 五种语言、Silero VAD。
 pub static MODELS: &[ModelSpec] = &[
     ModelSpec {
         id: "whisper-tiny",
@@ -481,6 +547,91 @@ pub static MODELS: &[ModelSpec] = &[
         files: SENSE_VOICE_FILES,
     },
     ModelSpec {
+        id: "tinyasr-zh",
+        engine: Engine::TinyAsr,
+        name: "zh",
+        title: "TinyASR 中文",
+        description: "普通话，CPU 上很快；准确率低于大模型。",
+        config_key: "tinyasr_model",
+        select_value: "tinyasr-zh",
+        target: "tinyasr-zh",
+        single_file: false,
+        required: &["models/zh.tzf.gz", "models/silero_vad.onnx.gz"],
+        required_dir: None,
+        package: false,
+        repo: Some(TINYASR_REPO),
+        revision: Some(TINYASR_REVISION),
+        files: TINYASR_ZH_FILES,
+    },
+    ModelSpec {
+        id: "tinyasr-yue",
+        engine: Engine::TinyAsr,
+        name: "yue",
+        title: "TinyASR 粤语",
+        description: "输出繁体粤文。",
+        config_key: "tinyasr_model",
+        select_value: "tinyasr-yue",
+        target: "tinyasr-yue",
+        single_file: false,
+        required: &["models/yue.tzf.gz", "models/silero_vad.onnx.gz"],
+        required_dir: None,
+        package: false,
+        repo: Some(TINYASR_REPO),
+        revision: Some(TINYASR_REVISION),
+        files: TINYASR_YUE_FILES,
+    },
+    ModelSpec {
+        id: "tinyasr-en",
+        engine: Engine::TinyAsr,
+        name: "en",
+        title: "TinyASR 英语",
+        description: "适合纯英语录音。",
+        config_key: "tinyasr_model",
+        select_value: "tinyasr-en",
+        target: "tinyasr-en",
+        single_file: false,
+        required: &["models/en-ru-uk.tzf.gz", "models/silero_vad.onnx.gz"],
+        required_dir: None,
+        package: false,
+        repo: Some(TINYASR_REPO),
+        revision: Some(TINYASR_REVISION),
+        files: TINYASR_EN_FILES,
+    },
+    ModelSpec {
+        id: "tinyasr-ja",
+        engine: Engine::TinyAsr,
+        name: "ja",
+        title: "TinyASR 日语",
+        description: "输出汉字与假名。",
+        config_key: "tinyasr_model",
+        select_value: "tinyasr-ja",
+        target: "tinyasr-ja",
+        single_file: false,
+        required: &["models/ja.tzf.gz", "models/silero_vad.onnx.gz"],
+        required_dir: None,
+        package: false,
+        repo: Some(TINYASR_REPO),
+        revision: Some(TINYASR_REVISION),
+        files: TINYASR_JA_FILES,
+    },
+    ModelSpec {
+        id: "tinyasr-ko",
+        engine: Engine::TinyAsr,
+        name: "ko",
+        title: "TinyASR 韩语",
+        description: "适合纯韩语录音。",
+        config_key: "tinyasr_model",
+        select_value: "tinyasr-ko",
+        target: "tinyasr-ko",
+        single_file: false,
+        required: &["models/ko.tzf.gz", "models/silero_vad.onnx.gz"],
+        required_dir: None,
+        package: false,
+        repo: Some(TINYASR_REPO),
+        revision: Some(TINYASR_REVISION),
+        files: TINYASR_KO_FILES,
+    },
+    ModelSpec {
         id: "silero-vad",
         engine: Engine::Vad,
         name: "silero_vad",
@@ -501,6 +652,11 @@ pub static MODELS: &[ModelSpec] = &[
 
 pub fn find(id: &str) -> Option<&'static ModelSpec> {
     MODELS.iter().find(|spec| spec.id == id)
+}
+
+/// 设置 `tinyasr_model` 对应的清单项；它的 `name` 就是识别语言。
+pub fn tinyasr_spec(model: &str) -> Option<&'static ModelSpec> {
+    MODELS.iter().find(|spec| spec.engine == Engine::TinyAsr && spec.select_value == model.trim())
 }
 
 pub fn vad_spec() -> &'static ModelSpec {
@@ -587,7 +743,7 @@ pub fn existing_paths(spec: &ModelSpec, models_dir: &Path) -> Vec<PathBuf> {
                 push_existing(&mut paths, models_dir.join(name), Path::exists);
             }
         }
-        Engine::Vad => {}
+        Engine::TinyAsr | Engine::Vad => {}
     }
     push_existing(&mut paths, models_dir.join(".downloads").join(spec.id), Path::exists);
     paths
@@ -711,6 +867,18 @@ mod tests {
         assert_eq!(sense_voice.download_size(), 163_002_883);
         assert!(!sense_voice.mirror_supported());
         assert!(sense_voice.package);
+        let tiny = tinyasr_spec("tinyasr-zh").unwrap();
+        assert_eq!((tiny.name, tiny.config_key), ("zh", "tinyasr_model"));
+        assert!(tiny.mirror_supported());
+        assert_eq!(
+            tiny.file_url(&tiny.files[0], DownloadSource::Mirror),
+            "https://hf-mirror.com/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/zh.tzf.gz"
+        );
+        for spec in MODELS.iter().filter(|spec| spec.engine == Engine::TinyAsr) {
+            let files: Vec<&str> = spec.files.iter().map(|file| file.path).collect();
+            assert_eq!(files, spec.required, "{}：下载的文件就是判定已安装的文件", spec.id);
+        }
+        assert!(tinyasr_spec("silero-vad").is_none());
         assert_eq!(DownloadSource::parse(" MIRROR "), Some(DownloadSource::Mirror));
         assert_eq!(DownloadSource::parse("official"), Some(DownloadSource::Official));
         assert_eq!(DownloadSource::parse("ftp"), None);
@@ -774,6 +942,16 @@ mod tests {
         }
         let sense = find("sense-voice-zh-en-ja-ko-yue-int8").unwrap();
         assert_eq!(status(sense, &dir).primary.as_deref(), Some(sense_dir.as_path()));
+
+        // TinyASR 少一个文件只算部分安装
+        let tiny = tinyasr_spec("tinyasr-zh").unwrap();
+        let tiny_dir = tiny.target_path(&dir);
+        std::fs::create_dir_all(tiny_dir.join("models")).unwrap();
+        std::fs::write(tiny_dir.join(tiny.required[0]), b"x").unwrap();
+        assert_eq!(status(tiny, &dir).state, "partial");
+        std::fs::write(tiny_dir.join(tiny.required[1]), b"x").unwrap();
+        assert_eq!(status(tiny, &dir).primary.as_deref(), Some(tiny_dir.as_path()));
+        assert_eq!(status(tinyasr_spec("tinyasr-en").unwrap(), &dir).state, "missing");
 
         // VAD 两个已知位置都认
         let vad = temp_dir("vad");

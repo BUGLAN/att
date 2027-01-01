@@ -11,16 +11,19 @@ pub const WHISPER: &str = "whisper";
 pub const QWEN: &str = "qwen_asr";
 /// 本地 SenseVoice 的 provider 标识。
 pub const SENSE_VOICE: &str = "sense_voice";
+/// 本地 TinyASR 的 provider 标识。
+pub const TINYASR: &str = "tinyasr";
 /// 本地引擎种类（与开启 feature 时保持一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalKind {
     Whisper,
     Qwen,
     SenseVoice,
+    TinyAsr,
 }
 
 impl LocalKind {
-    pub const ALL: [Self; 3] = [Self::Whisper, Self::Qwen, Self::SenseVoice];
+    pub const ALL: [Self; 4] = [Self::Whisper, Self::Qwen, Self::SenseVoice, Self::TinyAsr];
 
     /// provider 字符串 → 本地引擎种类（在线引擎返回 `None`）。
     pub fn from_provider(provider: &str) -> Option<Self> {
@@ -28,6 +31,7 @@ impl LocalKind {
             WHISPER => Some(Self::Whisper),
             QWEN => Some(Self::Qwen),
             SENSE_VOICE => Some(Self::SenseVoice),
+            TINYASR => Some(Self::TinyAsr),
             _ => None,
         }
     }
@@ -37,6 +41,7 @@ impl LocalKind {
             Self::Whisper => WHISPER,
             Self::Qwen => QWEN,
             Self::SenseVoice => SENSE_VOICE,
+            Self::TinyAsr => TINYASR,
         }
     }
 
@@ -45,6 +50,7 @@ impl LocalKind {
             Self::Whisper => "本地 Whisper",
             Self::Qwen => "本地 Qwen3-ASR",
             Self::SenseVoice => "本地 SenseVoice",
+            Self::TinyAsr => "本地 TinyASR",
         }
     }
 }

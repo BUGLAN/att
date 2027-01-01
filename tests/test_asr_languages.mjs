@@ -111,4 +111,8 @@ test('语言标签与说明：地区码显示基础语种中文名，自动判�
   assert.match(languageHint('doubao_web_asr'), /自动判定/)
   assert.match(languageHint('doubao_asr'), /自动检测/)
   assert.match(languageHint('whisper'), /自动检测/)
+  // TinyASR：语言由模型决定，切换过去不提示「不支持」
+  assert.deepEqual(languageOptions('tinyasr'), [{ value: 'auto', label: '由所选模型决定', auto: true }])
+  assert.deepEqual(normalizeLanguageForProvider('tinyasr', 'zh'), { language: 'auto', changed: true, reset: false, message: '' })
+  assert.match(languageHint('tinyasr'), /换语言请换模型/)
 })

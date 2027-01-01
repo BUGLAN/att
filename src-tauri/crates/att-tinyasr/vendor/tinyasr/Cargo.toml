@@ -1,0 +1,20 @@
+# 只保留 Rust 接口所需的部分；来源与更新方法见上一级 README.md
+[package]
+name = "tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/dkaraush/tinyasr"
+publish = false
+
+[features]
+default = ["std"]
+std = []
+c-api = []
+
+# 第三方源码，警告由上游处理（删去 C 接口后有字段不再使用）
+[lints.rust]
+dead_code = "allow"
+
+[lints.clippy]
+all = "allow"

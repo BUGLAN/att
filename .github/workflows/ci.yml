@@ -78,18 +78,18 @@ jobs:
         working-directory: src-tauri
         run: cargo fmt --all -- --check
 
-      - name: Clippy（core / server / hotkey / selection / qwen / audio）
+      - name: Clippy（core / server / hotkey / selection / qwen / tinyasr / audio）
         working-directory: src-tauri
         run: >-
           cargo clippy
-          -p att-core -p att-server -p att-hotkey -p att-selection -p att-qwen -p att-audio
+          -p att-core -p att-server -p att-hotkey -p att-selection -p att-qwen -p att-tinyasr -p att-audio
           --no-default-features --all-targets -- -D warnings
 
-      - name: Rust 测试（core / server / hotkey / selection / qwen / audio）
+      - name: Rust 测试（core / server / hotkey / selection / qwen / tinyasr / audio）
         working-directory: src-tauri
         run: >-
           cargo test
-          -p att-core -p att-server -p att-hotkey -p att-selection -p att-qwen -p att-audio
+          -p att-core -p att-server -p att-hotkey -p att-selection -p att-qwen -p att-tinyasr -p att-audio
           --no-default-features
 
   rust-windows:
@@ -110,16 +110,16 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Clippy（Windows 专属 core / hotkey / selection / qwen）
+      - name: Clippy（Windows 专属 core / hotkey / selection / qwen / tinyasr）
         working-directory: src-tauri
         run: >-
           cargo clippy
-          -p att-core -p att-hotkey -p att-selection -p att-qwen
+          -p att-core -p att-hotkey -p att-selection -p att-qwen -p att-tinyasr
           --no-default-features --all-targets -- -D warnings
 
-      - name: Rust 测试（qwen）
+      - name: Rust 测试（qwen / tinyasr）
         working-directory: src-tauri
-        run: cargo test -p att-qwen
+        run: cargo test -p att-qwen -p att-tinyasr -p tinyasr
 
   rust-macos:
     name: Rust 门禁（macOS，完整应用）

@@ -113,6 +113,7 @@ async fn delete_model(State(state): Shared, Path(id): Path<String>) -> Response 
             Engine::Whisper => core.local_models.unload(Some(LocalKind::Whisper)),
             Engine::Qwen => core.local_models.unload(Some(LocalKind::Qwen)),
             Engine::SenseVoice => core.local_models.unload(Some(LocalKind::SenseVoice)),
+            Engine::TinyAsr => core.local_models.unload(Some(LocalKind::TinyAsr)),
             Engine::Vad => core.local_models.unload_vad(),
         })
     })
@@ -186,6 +187,10 @@ mod tests {
         let sense_voice = models.iter().find(|model| model["id"] == "sense-voice-zh-en-ja-ko-yue-int8").unwrap();
         assert_eq!(sense_voice["official_only"], true);
         assert_eq!(sense_voice["archive"], true);
+        let tinyasr = models.iter().find(|model| model["id"] == "tinyasr-zh").unwrap();
+        assert_eq!(tinyasr["engine"], "tinyasr");
+        assert_eq!(tinyasr["config_key"], "tinyasr_model");
+        assert_eq!(tinyasr["official_only"], false);
 
         state
             .core

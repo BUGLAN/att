@@ -43,7 +43,7 @@ export function downloadLabel(model) {
     : `下载 ${formatBytes(model.download_size)}`
 }
 
-/** 当前识别引擎对应的模型清单；VAD 只给 Whisper 展示（Qwen / SenseVoice 不走 Silero VAD）。 */
+/** 当前识别引擎对应的模型清单；VAD 只给 Whisper 展示（Qwen / SenseVoice 不走 Silero VAD，TinyASR 自带一份）。 */
 export function modelsForProvider(models, provider) {
   const items = Array.isArray(models) ? models : []
   if (provider === 'whisper') {
@@ -54,6 +54,9 @@ export function modelsForProvider(models, provider) {
   }
   if (provider === 'sense_voice') {
     return items.filter((model) => model.engine === 'sense_voice')
+  }
+  if (provider === 'tinyasr') {
+    return items.filter((model) => model.engine === 'tinyasr')
   }
   return []
 }
@@ -76,6 +79,17 @@ export function whisperOptionLabel(value, models) {
     return value
   }
   return model.status === 'installed' ? `${value} · 已安装` : `${value} · 未安装（${formatBytes(model.download_size)}）`
+}
+
+/** TinyASR 下拉项：`TinyASR 中文 · 已安装`；清单还没读到时只有当前值。 */
+export function tinyasrOptions(models, current) {
+  const options = modelsForProvider(models, 'tinyasr').map((model) => ({
+    value: model.select_value,
+    label: model.status === 'installed'
+      ? `${model.title} · 已安装`
+      : `${model.title} · 未安装（${formatBytes(model.download_size)}）`
+  }))
+  return options.length ? options : [{ value: current, label: current }]
 }
 
 /** 任务是否还在进行（决定轮询与取消按钮）。 */
@@ -149,7 +163,7 @@ export function installedModelSelection(job, models) {
     return null
   }
   const model = (Array.isArray(models) ? models : []).find((item) => item.id === job.model_id)
-  const configKeys = new Set(['whisper_model', 'qwen_asr_model', 'sense_voice_model'])
+  const configKeys = new Set(['whisper_model', 'qwen_asr_model', 'sense_voice_model', 'tinyasr_model'])
   if (!model || model.status !== 'installed' || !configKeys.has(model.config_key) || !model.select_value) {
     return null
   }

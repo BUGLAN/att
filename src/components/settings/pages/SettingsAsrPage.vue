@@ -548,6 +548,52 @@
       </div>
     </section>
 
+    <section v-if="form.asr_provider === 'tinyasr'" class="settings-section">
+      <div class="settings-group">
+        <h3 class="settings-group-title">TinyASR · 本地模型</h3>
+        <LocalModelStatus
+          :view="localView"
+          :models="engineModels"
+          :job="modelJob"
+          :models-dir="modelsDirectoryPath"
+          :is-desktop="isDesktop"
+          :starting-model-id="startingModelId"
+          :vad-warning="modelVadWarning"
+          :releasing="isReleasingModel"
+          @download="downloadModel"
+          @cancel="cancelDownload"
+          @delete="askDeleteModel"
+          @reveal="revealModels"
+          @release="releaseLocalModel"
+        >
+          <template #directory-actions>
+            <ModelsDirectorySetting />
+          </template>
+        </LocalModelStatus>
+        <div class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">模型</span>
+            <span class="setting-desc">每个模型识别一种语言。</span>
+          </div>
+          <BaseSelect v-model="form.tinyasr_model" aria-label="TinyASR 模型">
+            <option v-for="option in tinyasrModelOptions" :key="option.value" :value="option.value">
+              {{ option.label }}
+            </option>
+          </BaseSelect>
+        </div>
+        <div class="setting-item">
+          <div class="setting-info">
+            <span class="setting-label">下载源</span>
+          </div>
+          <BaseSelect v-model="form.model_download_source" aria-label="模型下载源">
+            <option v-for="source in downloadSources" :key="source.value" :value="source.value">
+              {{ source.label }}
+            </option>
+          </BaseSelect>
+        </div>
+      </div>
+    </section>
+
     <section v-if="isLocalProvider(form.asr_provider)" class="settings-section">
       <div class="settings-group">
         <h3 class="settings-group-title">本地模型内存</h3>
@@ -648,6 +694,7 @@ import {
   installedModelSelection,
   isJobActive,
   modelsForProvider,
+  tinyasrOptions,
   vadWarning,
   whisperOptionLabel
 } from '../modelManager.mjs'
@@ -766,6 +813,10 @@ const senseVoiceOptions = computed(() => {
     ? options
     : [{ value: form.value.sense_voice_model, label: form.value.sense_voice_model }]
 })
+
+const tinyasrModelOptions = computed(() => (
+  tinyasrOptions(settingsStore.modelCatalog.models, form.value.tinyasr_model)
+))
 
 // 删除模型前的二次确认（录音 / 转写进行中后端会拒绝，提示原因）
 const pendingDelete = ref(null)
@@ -1082,7 +1133,7 @@ function localChip(value) {
   }
 }
 
-// 本地引擎（faster-whisper / Qwen3-ASR / SenseVoice）在 Tauri 版已接入：进程内推理，模型目录见设置文档
+// 本地引擎（faster-whisper / Qwen3-ASR / SenseVoice / TinyASR）在 Tauri 版已接入：进程内推理，模型目录见设置文档
 const engines = computed(() => [
   {
     value: 'doubao_asr',
@@ -1144,6 +1195,12 @@ const engines = computed(() => [
     label: 'SenseVoice',
     ...localChip('sense_voice'),
     desc: '中粤英日韩 · 本地离线'
+  },
+  {
+    value: 'tinyasr',
+    label: 'TinyASR',
+    ...localChip('tinyasr'),
+    desc: '中粤英日韩 · 约 37 MB'
   }
 ])
 </script>

@@ -12,6 +12,7 @@ import {
   modelStatusText,
   modelsForProvider,
   normalizeDownloadSource,
+  tinyasrOptions,
   vadWarning,
   whisperOptionLabel
 } from '../src/components/settings/modelManager.mjs'
@@ -55,6 +56,16 @@ const MODELS = [
     download_size: 163_002_883
   },
   {
+    id: 'tinyasr-zh',
+    engine: 'tinyasr',
+    title: 'TinyASR 中文',
+    config_key: 'tinyasr_model',
+    select_value: 'tinyasr-zh',
+    status: 'installed',
+    installed_bytes: 39_185_289,
+    download_size: 39_185_289
+  },
+  {
     id: 'silero-vad',
     engine: 'vad',
     title: 'Silero VAD',
@@ -90,6 +101,7 @@ test('按引擎过滤：Whisper 带 VAD，Qwen / SenseVoice 不带', () => {
   ])
   assert.deepEqual(modelsForProvider(MODELS, 'qwen_asr').map((model) => model.id), ['qwen3-asr-0.6b-int8'])
   assert.deepEqual(modelsForProvider(MODELS, 'sense_voice').map((model) => model.id), ['sense-voice-zh-en-ja-ko-yue-int8'])
+  assert.deepEqual(modelsForProvider(MODELS, 'tinyasr').map((model) => model.id), ['tinyasr-zh'])
   assert.deepEqual(modelsForProvider(MODELS, 'doubao_asr'), [])
   assert.deepEqual(modelsForProvider(null, 'whisper'), [])
 })
@@ -98,6 +110,11 @@ test('Whisper 下拉文案标出已安装与下载体积', () => {
   assert.equal(whisperOptionLabel('small', MODELS), 'small · 已安装')
   assert.equal(whisperOptionLabel('large-v3-turbo', MODELS), 'large-v3-turbo · 未安装（1.5 GB）')
   assert.equal(whisperOptionLabel('unknown', MODELS), 'unknown')
+})
+
+test('TinyASR 下拉：标出是否已安装，清单没读到时保留当前值', () => {
+  assert.deepEqual(tinyasrOptions(MODELS, 'tinyasr-zh'), [{ value: 'tinyasr-zh', label: 'TinyASR 中文 · 已安装' }])
+  assert.deepEqual(tinyasrOptions([], 'tinyasr-ja'), [{ value: 'tinyasr-ja', label: 'tinyasr-ja' }])
 })
 
 test('下载任务：进度、速度、当前文件、取消与错误', () => {
@@ -166,6 +183,7 @@ test('下载完成：仅自动选择已安装且带配置键的模型', () => {
     key: 'sense_voice_model',
     value: 'sense-voice-zh-en-ja-ko-yue-int8'
   })
+  assert.deepEqual(installedModelSelection({ status: 'done', model_id: 'tinyasr-zh' }, MODELS), { key: 'tinyasr_model', value: 'tinyasr-zh' })
   assert.equal(installedModelSelection({ ...job, status: 'error' }, configured), null)
   assert.equal(installedModelSelection(job, [{ ...configured[0], status: 'missing' }]), null)
 })

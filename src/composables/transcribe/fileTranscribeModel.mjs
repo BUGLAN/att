@@ -61,6 +61,12 @@ export const TRANSCRIBE_ENGINES = [
     label: 'SenseVoice',
     tag: '本地',
     desc: '本机离线识别，支持中粤英日韩，需要先安装模型和推理库。'
+  },
+  {
+    value: 'tinyasr',
+    label: 'TinyASR',
+    tag: '本地',
+    desc: '本机离线识别，模型小、速度快，语种由所选模型决定。'
   }
 ]
 

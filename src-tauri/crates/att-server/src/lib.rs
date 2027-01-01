@@ -2580,7 +2580,8 @@ mod tests {
                 "wetype_asr",
                 "whisper",
                 "qwen_asr",
-                "sense_voice"
+                "sense_voice",
+                "tinyasr"
             ]
         );
         let engines = body["engines"].as_array().unwrap();

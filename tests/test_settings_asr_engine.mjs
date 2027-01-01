@@ -60,7 +60,7 @@ test('录音模式：流式支持豆包、豆包输入法与 Windows 微信输�
   assert.equal(supportsStreaming('wetype_asr', 'darwin', true), true)
   assert.equal(recordingModeOptions('wetype_asr', 'darwin', true).find((mode) => mode.value === 'streaming').disabled, false)
 
-  for (const provider of ['whisper', 'qwen_asr', 'sense_voice', 'chatgpt_asr', 'deepseek_asr', 'doubao_web_asr']) {
+  for (const provider of ['whisper', 'qwen_asr', 'sense_voice', 'tinyasr', 'chatgpt_asr', 'deepseek_asr', 'doubao_web_asr']) {
     const streaming = recordingModeOptions(provider, 'win32').find((mode) => mode.value === 'streaming')
     assert.equal(streaming.disabled, true, provider)
     assert.match(streaming.hint, /不支持流式/)

@@ -191,7 +191,7 @@ pub async fn start(core: Arc<CoreState>, id: &str, provider: Option<&str>) -> Re
     let guard = JobGuard { core: core.clone(), id: id.to_string(), _model_gate: model_gate };
     let marked = core.records.patch(id, |record| record.status = RecordStatus::Transcribing)?;
     // 重新识别可以换引擎：设置里的语言是按当前引擎选的，换到不能指定语言的引擎时记为 auto
-    let language = stt::effective_language(&provider, &settings.asr_language);
+    let language = stt::recorded_language(&settings, &provider, &settings.asr_language);
     tracing::info!("重新识别开始（记录 {id}，{}，{:.1}s）", engine.label(), samples.len() as f64 / 16_000.0);
     tokio::spawn(async move {
         let guard = guard;

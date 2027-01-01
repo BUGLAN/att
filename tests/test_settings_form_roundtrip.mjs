@@ -27,6 +27,7 @@ const SERVER_SETTINGS = {
   qwen_asr_device: 'cpu',
   sense_voice_device: 'cuda',
   sense_voice_num_threads: 4,
+  tinyasr_model: 'tinyasr-ja',
   qwen_asr_max_new_tokens: 512,
   qwen_asr_max_audio_seconds: 45,
   doubao_asr_end_window_size: 600,

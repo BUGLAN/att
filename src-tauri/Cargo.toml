@@ -9,6 +9,7 @@ members = [
     "crates/att-qwen",
     "crates/att-selection",
     "crates/att-server",
+    "crates/att-tinyasr",
     "crates/att-whisper",
 ]
 
@@ -132,6 +133,12 @@ opt-level = 3
 
 [profile.dev.package.tokenizers]
 opt-level = 3
+
+# TinyASR 整个推理都是纯 Rust，不优化会慢几十倍。
+# 它的下标计算依赖中间值回绕（先减后加），只有关掉溢出检查才与上游的正式构建一致，否则多线程推理会 panic。
+[profile.dev.package.tinyasr]
+opt-level = 3
+overflow-checks = false
 
 [profile.release]
 lto = true

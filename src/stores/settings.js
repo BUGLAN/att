@@ -134,6 +134,7 @@ export const useSettingsStore = defineStore('settings', () => {
     sense_voice_device: 'auto',
     sense_voice_use_itn: true,
     sense_voice_num_threads: 2,
+    tinyasr_model: 'tinyasr-zh',
     model_download_source: 'official',
     local_model_idle_unload_minutes: 15,
     // 火山引擎豆包双向流式 ASR（在线识别）

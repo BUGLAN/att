@@ -175,7 +175,7 @@ pub fn wetype_config(core: &CoreState) -> wetype::WetypeConfig {
     }
 }
 
-/// provider 是否是本地引擎（`whisper` / `qwen_asr` / `sense_voice`）。
+/// provider 是否是本地引擎（`whisper` / `qwen_asr` / `sense_voice` / `tinyasr`）。
 pub fn local_kind(provider: &str) -> Option<LocalKind> {
     LocalKind::from_provider(provider)
 }
@@ -218,7 +218,7 @@ pub enum Engine {
 }
 
 /// 全部识别引擎的 provider 标识（与设置 `asr_provider` 取值一致），也是「重新识别」可选引擎的顺序。
-pub const PROVIDERS: [&str; 10] = [
+pub const PROVIDERS: [&str; 11] = [
     "doubao_asr",
     "doubao_web_asr",
     "doubao_ime_asr",
@@ -229,6 +229,7 @@ pub const PROVIDERS: [&str; 10] = [
     local::WHISPER,
     local::QWEN,
     local::SENSE_VOICE,
+    local::TINYASR,
 ];
 
 /// 一个识别引擎当前能不能用（「重新识别」选引擎用）：只看凭据是否齐备、本地模型文件是否就位，不发网络请求。
@@ -280,6 +281,15 @@ pub fn effective_language(provider: &str, language: &str) -> String {
             "auto".into()
         }
         _ => language.to_string(),
+    }
+}
+
+/// 同 [`effective_language`]，另外处理语言由所选模型决定的 TinyASR。
+pub fn recorded_language(settings: &crate::settings::UserSettings, provider: &str, language: &str) -> String {
+    match local_kind(provider) {
+        Some(LocalKind::TinyAsr) => local::catalog::tinyasr_spec(&settings.tinyasr_model)
+            .map_or_else(|| "auto".into(), |spec| spec.name.to_string()),
+        _ => effective_language(provider, language),
     }
 }
 
@@ -550,10 +560,20 @@ mod tests {
     }
 
     #[test]
+    fn 识别语言_tinyasr_记所选模型的语言() {
+        let mut settings = crate::settings::UserSettings::default();
+        assert_eq!(recorded_language(&settings, "tinyasr", "auto"), "zh");
+        settings.tinyasr_model = "tinyasr-ja".into();
+        assert_eq!(recorded_language(&settings, "tinyasr", "zh"), "ja");
+        assert_eq!(recorded_language(&settings, "sense_voice", "zh"), "auto");
+    }
+
+    #[test]
     fn local_kind_识别本地_provider() {
         assert_eq!(local_kind("whisper"), Some(LocalKind::Whisper));
         assert_eq!(local_kind("qwen_asr"), Some(LocalKind::Qwen));
         assert_eq!(local_kind("sense_voice"), Some(LocalKind::SenseVoice));
+        assert_eq!(local_kind("tinyasr"), Some(LocalKind::TinyAsr));
         assert_eq!(local_kind("doubao_asr"), None);
         assert_eq!(local_kind("doubao_web_asr"), None);
         assert_eq!(local_kind("wetype_asr"), None);

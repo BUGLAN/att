@@ -232,12 +232,13 @@ fn cache_bucket(core: &CoreState, engine: &str, language: &str) -> String {
 
     let settings = core.settings();
     let model = match crate::stt::local_kind(engine) {
-        Some(LocalKind::Whisper) => settings.whisper_model,
-        Some(LocalKind::Qwen) => settings.qwen_asr_model,
-        Some(LocalKind::SenseVoice) => settings.sense_voice_model,
+        Some(LocalKind::Whisper) => settings.whisper_model.clone(),
+        Some(LocalKind::Qwen) => settings.qwen_asr_model.clone(),
+        Some(LocalKind::SenseVoice) => settings.sense_voice_model.clone(),
+        Some(LocalKind::TinyAsr) => settings.tinyasr_model.clone(),
         None => String::new(),
     };
-    let language = crate::stt::effective_language(engine, language);
+    let language = crate::stt::recorded_language(&settings, engine, language);
     format!("{engine}|{}|{}", model.trim(), language.trim())
 }
 
@@ -260,6 +261,7 @@ fn resolve_engine(core: &CoreState, requested: &str) -> Result<&'static str, Tra
     let whisper = core.local_models.status(core, LocalKind::Whisper);
     let qwen = core.local_models.status(core, LocalKind::Qwen);
     let sense_voice = core.local_models.status(core, LocalKind::SenseVoice);
+    let tinyasr = core.local_models.status(core, LocalKind::TinyAsr);
     let doubao_ready = crate::stt::doubao_config(core).ensure().is_ok();
     let doubao_web_ready = crate::stt::doubao_web_config(core).ensure().is_ok();
     let doubao_ime_ready = crate::stt::doubao_ime_config(core).ensure().is_ok();
@@ -272,7 +274,7 @@ fn resolve_engine(core: &CoreState, requested: &str) -> Result<&'static str, Tra
     };
 
     match requested.trim().to_lowercase().as_str() {
-        // auto = 本地优先（配置指向本地引擎就用它，否则回落本地 Whisper / Qwen / SenseVoice），
+        // auto = 本地优先（配置指向本地引擎就用它，否则回落本地 Whisper / Qwen / SenseVoice / TinyASR），
         // 最后才用在线引擎：豆包 → DeepSeek → 豆包网页（后者无需凭据）
         "auto" | "" => {
             if let Some(kind) = crate::stt::local_kind(&core.settings().asr_provider) {
@@ -280,6 +282,7 @@ fn resolve_engine(core: &CoreState, requested: &str) -> Result<&'static str, Tra
                     LocalKind::Whisper => whisper.available,
                     LocalKind::Qwen => qwen.available,
                     LocalKind::SenseVoice => sense_voice.available,
+                    LocalKind::TinyAsr => tinyasr.available,
                 };
                 if ready {
                     return Ok(kind.provider());
@@ -291,6 +294,8 @@ fn resolve_engine(core: &CoreState, requested: &str) -> Result<&'static str, Tra
                 Ok("qwen_asr")
             } else if sense_voice.available {
                 Ok("sense_voice")
+            } else if tinyasr.available {
+                Ok("tinyasr")
             } else if doubao_ready {
                 Ok("doubao_asr")
             } else if deepseek_ready {
@@ -314,6 +319,8 @@ fn resolve_engine(core: &CoreState, requested: &str) -> Result<&'static str, Tra
         "qwen_asr" => Err(unavailable(LocalKind::Qwen, &qwen)),
         "sense_voice" if sense_voice.available => Ok("sense_voice"),
         "sense_voice" => Err(unavailable(LocalKind::SenseVoice, &sense_voice)),
+        "tinyasr" if tinyasr.available => Ok("tinyasr"),
+        "tinyasr" => Err(unavailable(LocalKind::TinyAsr, &tinyasr)),
         "doubao_asr" if doubao_ready => Ok("doubao_asr"),
         "doubao_asr" => Err(TranscribeError::new(409, "豆包语音未配置 Access Token，请在「设置 → 识别引擎」中填写")),
         "doubao_web_asr" if doubao_web_ready => Ok("doubao_web_asr"),
@@ -344,7 +351,7 @@ fn resolve_engine(core: &CoreState, requested: &str) -> Result<&'static str, Tra
         other => Err(TranscribeError::new(
             422,
             format!(
-                "不支持的 engine：{other}（可选 auto/whisper/qwen_asr/sense_voice/doubao_asr/doubao_web_asr/doubao_ime_asr/deepseek_asr/wetype_asr）"
+                "不支持的 engine：{other}（可选 auto/whisper/qwen_asr/sense_voice/tinyasr/doubao_asr/doubao_web_asr/doubao_ime_asr/deepseek_asr/wetype_asr）"
             ),
         )),
     }
@@ -1342,7 +1349,7 @@ fn save_record(
                 raw_text: Some(raw_text),
                 optimized_text,
                 engine: Some(engine.to_string()),
-                language: Some(crate::stt::effective_language(engine, &request.language)),
+                language: Some(crate::stt::recorded_language(&core.settings(), engine, &request.language)),
                 source_file,
                 optimize_tokens: (proofread_tokens > 0).then_some(proofread_tokens),
                 asr_warnings,
@@ -2253,6 +2260,7 @@ mod tests {
             ("whisper", att_whisper::MODEL_MISSING),
             ("qwen_asr", att_qwen::MODEL_MISSING),
             ("sense_voice", att_qwen::SENSE_VOICE_MODEL_MISSING),
+            ("tinyasr", att_tinyasr::MODEL_MISSING),
         ] {
             let error = resolve_engine(&core, engine).unwrap_err();
             assert_eq!(error.status, 409);
@@ -2261,7 +2269,7 @@ mod tests {
             assert!(error.message.chars().count() < 60, "{}", error.message);
         }
         #[cfg(not(feature = "local-engines"))]
-        for engine in ["whisper", "qwen_asr", "sense_voice"] {
+        for engine in ["whisper", "qwen_asr", "sense_voice", "tinyasr"] {
             let error = resolve_engine(&core, engine).unwrap_err();
             assert_eq!(error.status, 409);
             assert!(error.message.contains(crate::stt::local::LOCAL_ENGINES_DISABLED), "{}", error.message);

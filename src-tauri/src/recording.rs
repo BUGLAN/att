@@ -1342,7 +1342,7 @@ impl Actor {
         let asr = AsrInfo {
             provider: engine.provider(),
             label: engine.label(),
-            language: att_core::stt::effective_language(engine.provider(), &language),
+            language: att_core::stt::recorded_language(&settings, engine.provider(), &language),
         };
         let id = next_session_id(&mut self.next_id);
         // 输出目标：录音开始时的前台窗口。多段收尾 / 优化可能持续数秒，期间用户切走焦点，

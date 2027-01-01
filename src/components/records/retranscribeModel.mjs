@@ -20,7 +20,8 @@ const PROVIDER_LABELS = Object.freeze({
   wetype_asr: '微信输入法语音',
   whisper: '本地 Whisper',
   qwen_asr: '本地 Qwen3-ASR',
-  sense_voice: '本地 SenseVoice'
+  sense_voice: '本地 SenseVoice',
+  tinyasr: '本地 TinyASR'
 })
 
 // 引擎下拉里的短名称（下拉放在记录展开后的半栏里，全称会被截断）
@@ -34,7 +35,8 @@ const PROVIDER_SHORT_LABELS = Object.freeze({
   wetype_asr: '微信输入法语音',
   whisper: '本地 Whisper',
   qwen_asr: '本地 Qwen3-ASR',
-  sense_voice: '本地 SenseVoice'
+  sense_voice: '本地 SenseVoice',
+  tinyasr: '本地 TinyASR'
 })
 
 export function asrProviderLabel(provider) {

@@ -216,6 +216,7 @@ export function normalizeSettingsForm(value = {}, { previous = {}, normalizeHotk
     sense_voice_device: value.sense_voice_device || 'auto',
     sense_voice_use_itn: value.sense_voice_use_itn ?? true,
     sense_voice_num_threads: value.sense_voice_num_threads ?? 2,
+    tinyasr_model: value.tinyasr_model || 'tinyasr-zh',
     model_download_source: normalizeDownloadSource(value.model_download_source),
     local_model_idle_unload_minutes: normalizeLocalModelIdleMinutes(value.local_model_idle_unload_minutes),
     // 豆包语音：明文 Token 只存在于表单内存里，初始值恒为空
@@ -335,6 +336,7 @@ export function buildSettingsPayload(form = {}, { saved = {}, normalizeHotkey = 
     sense_voice_device: form.sense_voice_device,
     sense_voice_use_itn: Boolean(form.sense_voice_use_itn),
     sense_voice_num_threads: number('sense_voice_num_threads'),
+    tinyasr_model: form.tinyasr_model,
     model_download_source: normalizeDownloadSource(form.model_download_source),
     local_model_idle_unload_minutes: normalizeLocalModelIdleMinutes(form.local_model_idle_unload_minutes),
     doubao_asr_resource_id: form.doubao_asr_resource_id,

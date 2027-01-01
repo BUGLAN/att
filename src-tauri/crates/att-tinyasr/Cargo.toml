@@ -1,0 +1,16 @@
+[package]
+name = "att-tinyasr"
+description = "本地 TinyASR 引擎：纯 Rust 推理，模型为 INT4 量化的 .tzf.gz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# 源码随仓库分发，来源与许可见 vendor/README.md
+tinyasr = { path = "vendor/tinyasr" }
+flate2 = "1"
+tracing = { workspace = true }
+
+[dev-dependencies]
+# 集成测试读 WAV
+hound = "3.5"

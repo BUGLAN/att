@@ -8,7 +8,8 @@
 // - 百炼 Qwen 4：按官方 language_hints 语种列出（不含粤语，方言走自动检测）；
 // - 微信输入法语音：请求不带 language，由输入法服务端自动判定；
 // - Qwen3-ASR：sherpa 配置没有 language 参数，由模型自行判定；
-// - SenseVoice：支持中 / 粤 / 英 / 日 / 韩，可自动检测或指定语言。
+// - SenseVoice：支持中 / 粤 / 英 / 日 / 韩，可自动检测或指定语言；
+// - TinyASR：一个模型只识别一种语言，由所选模型决定，这里没有可选项。
 
 import { providerLabel } from './asrEngineStatus.mjs'
 
@@ -71,7 +72,8 @@ const PROVIDER_LANGUAGE_CODES = Object.freeze({
   wetype_asr: Object.freeze([]),
   whisper: COMMON_LANGUAGE_CODES,
   qwen_asr: Object.freeze([]),
-  sense_voice: Object.freeze(['zh', 'yue', 'en', 'ja', 'ko'])
+  sense_voice: Object.freeze(['zh', 'yue', 'en', 'ja', 'ko']),
+  tinyasr: Object.freeze([])
 })
 
 function languageCodes(provider) {
@@ -92,7 +94,7 @@ export function languageLabel(code) {
 export function languageOptions(provider) {
   return [AUTO_LANGUAGE, ...languageCodes(provider)].map((value) => ({
     value,
-    label: languageLabel(value),
+    label: provider === 'tinyasr' ? '由所选模型决定' : languageLabel(value),
     auto: value === AUTO_LANGUAGE
   }))
 }
@@ -107,7 +109,8 @@ export function normalizeLanguageForProvider(provider, language) {
   const base = languageKey(raw)
   const supported = languageCodes(provider)
   const allowed = !base || base === AUTO_LANGUAGE || supported.includes(base)
-  const reset = Boolean(base) && base !== AUTO_LANGUAGE && !allowed
+  // TinyASR 的语言跟着模型走，写回 auto 不算「不支持」，不提示
+  const reset = provider !== 'tinyasr' && Boolean(base) && base !== AUTO_LANGUAGE && !allowed
   const value = allowed ? (base || AUTO_LANGUAGE) : AUTO_LANGUAGE
   const previous = languageLabel(base || raw) || '当前语言'
   return {
@@ -125,6 +128,9 @@ export function languageHint(provider) {
   }
   if (provider === 'sense_voice') {
     return 'SenseVoice 支持中文、粤语、英语、日语、韩语；自动检测适合混说，固定语种可减少误判。'
+  }
+  if (provider === 'tinyasr') {
+    return 'TinyASR 每个模型识别一种语言，换语言请换模型。'
   }
   if (provider === 'doubao_web_asr') {
     return '豆包网页语音由音频自动判定语种，不能手动指定。'
