@@ -45,7 +45,7 @@ cargo test -p att-core --test local_engine_wiring -- --ignored --nocapture
 
 ## 桌面与构建
 
-- 模拟按键必须打 `att_hotkey::SYNTHETIC_EVENT_TAG`（macOS 用 `EVENT_SOURCE_USER_DATA`，Windows 用 `dwExtraInfo`），避免误触发热键。悬浮窗必须 `focusable(false)`，创建后调用 `overlay::prepare`，否则 macOS 上会抢走输入焦点，也不能显示在全屏应用上方。需要键盘时用 `overlay::take_keyboard`，不用会激活本应用的 `set_focus`，归还用 `overlay::release_keyboard`。这类窗口里 CSS `:hover` 不可靠（WebKit 不给非活动页面更新悬停），由 Rust 按系统光标推送。
+- 模拟按键必须打 `att_hotkey::SYNTHETIC_EVENT_TAG`（macOS 用 `EVENT_SOURCE_USER_DATA`，Windows 用 `dwExtraInfo`），避免误触发热键。悬浮窗必须 `focusable(false)`，创建后调用 `overlay::prepare`，否则 macOS 上会抢走输入焦点，也不能显示在全屏应用上方。需要键盘时用 `overlay::take_keyboard`，不用会激活本应用的 `set_focus`，归还用 `overlay::give_back_keyboard`（窗口还显示时用 `release_keyboard`）。这类窗口里 CSS `:hover` 不可靠（WebKit 不给非活动页面更新悬停），由 Rust 按系统光标推送。
 - Windows 图片剪贴板同时写 `CF_DIB`、`CF_DIBV5`（均用 BI_RGB）和 PNG，Chromium 不兼容原先的 BI_BITFIELDS。占用时重试，清空前准备好数据，避免失败后丢失原内容。
 - macOS 开发权限归启动终端。打包沿用 [README 的签名证书](README.md#打包与发布)，保持 `bundle.macOS.hardenedRuntime=false`，避免麦克风权限和动态库校验失败。
 - 模型与下载暂存不入库。缺模型返回 409 和操作提示，不 panic。Windows 保留 `att-qwen/src/shim.c` 按绝对路径预加载 ORT，避免误用系统旧库。升级 sherpa-onnx 按 [vendor 说明](src-tauri/crates/att-qwen/vendor/README.md) 同步头文件、资产哈希与包名。

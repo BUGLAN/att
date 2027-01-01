@@ -1,4 +1,4 @@
-//! 浮在别的应用上方的小窗口（录音胶囊、划词图标、翻译悬浮窗）共用的窗口行为。
+//! 浮在别的应用上方的小窗口（录音胶囊、划词图标、翻译悬浮窗、剪贴板悬浮框）共用的窗口行为。
 //!
 //! macOS 上有三件事 Tauri 没有提供，都要直接调系统接口：
 //! - 点击不激活本应用（[`prepare`]）；
@@ -8,9 +8,23 @@
 //! - 只接收键盘、不激活本应用（[`take_keyboard`]）：激活会让前台变成本应用。
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{prepare, release_keyboard, take_keyboard};
+pub(crate) use macos::{give_back_keyboard, prepare, take_keyboard};
 #[cfg(not(target_os = "macos"))]
-pub(crate) use other::{prepare, release_keyboard, take_keyboard};
+pub(crate) use other::{give_back_keyboard, prepare, take_keyboard};
+
+use crate::clipboard_panel::AppRef;
+
+/// 把键盘还给原来的应用，窗口继续显示但不再接收键盘。
+pub(crate) fn release_keyboard(window: &tauri::WebviewWindow, previous: AppRef) {
+    give_back_keyboard(window, previous);
+    let _ = window.set_focusable(false);
+}
+
+/// 键盘在某个悬浮窗口里。macOS 上这时前台仍是别的应用，按前台判断输出目标和取词来源会认错。
+#[cfg(target_os = "macos")]
+pub(crate) fn holds_keyboard() -> bool {
+    crate::translate::panel::has_focus() || crate::clipboard_panel::has_keyboard()
+}
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -110,8 +124,8 @@ mod macos {
         let _ = window.show();
     }
 
-    /// 窗口还显示着时把键盘还回去。前台一直是原来的应用，再激活它不会有任何变化，要由本应用让出来。
-    pub(crate) fn release_keyboard(window: &tauri::WebviewWindow, _previous: AppRef) {
+    /// 把键盘还回去，窗口是否隐藏由调用方决定。前台一直是原来的应用，再激活它不会有任何变化，要由本应用让出来。
+    pub(crate) fn give_back_keyboard(window: &tauri::WebviewWindow, _previous: AppRef) {
         let _ = window.run_on_main_thread(|| {
             let Some(class) = AnyClass::get(c"NSApplication") else { return };
             unsafe {
@@ -119,7 +133,6 @@ mod macos {
                 let _: () = msg_send![app, deactivate];
             }
         });
-        let _ = window.set_focusable(false);
     }
 }
 
@@ -135,8 +148,7 @@ mod other {
         let _ = window.set_focus();
     }
 
-    pub(crate) fn release_keyboard(window: &tauri::WebviewWindow, previous: AppRef) {
+    pub(crate) fn give_back_keyboard(_: &tauri::WebviewWindow, previous: AppRef) {
         activate(previous);
-        let _ = window.set_focusable(false);
     }
 }

@@ -1,6 +1,7 @@
 //! 剪贴板悬浮框：全局快捷键唤起、从屏幕底边升起的一条剪贴板卡片带（页面 clipboard-panel.html）。
 //!
-//! 与录音悬浮窗不同，它要接管键盘（搜索、↑↓ 选择、回车），所以显示时会抢焦点；
+//! 与录音悬浮窗不同，它显示时就要接管键盘（搜索、↑↓ 选择、回车）。macOS 上只取键盘，前台仍是原来的应用，
+//! 所以别的应用全屏时也能唤起；Windows 上会成为前台窗口。
 //! 为了让「回车粘贴」落到用户原来的输入框，唤起前记下前台应用，收起时把焦点还回去再模拟粘贴。
 //! - 唤起：`toggle` / `show`（铺满光标所在屏幕的底边，推 `clipboard-panel:show` 让页面重置并刷新列表）
 //! - 收起：Esc / 选中条目后由页面调用命令；点到别处（失焦）直接隐藏，不再抢回焦点
@@ -8,6 +9,7 @@
 //! - 位置：按住头部空白处上下拖动改离底距离，双击回到贴底，同样记进设置
 
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -22,6 +24,9 @@ const SCREEN_GAP: f64 = 8.0;
 /// 阴影边：窗口四周透明留白（与 clipboard-panel.css 的 #app padding 一致）
 const SHADOW_EDGE: f64 = 16.0;
 
+/// 正接收键盘：显示期间一直是（失去键盘就收起）
+static HAS_KEYBOARD: AtomicBool = AtomicBool::new(false);
+
 /// 唤起前的前台应用（macOS 进程号 / Windows 窗口句柄）；收起时还焦点用
 static PREVIOUS_APP: Mutex<Option<platform::AppRef>> = Mutex::new(None);
 
@@ -33,7 +38,7 @@ pub(crate) fn create(app: &AppHandle, backend_port: u16, backend_token: &str) ->
     let init_script = format!(
         "window.__ATT_BACKEND_PORT__ = {backend_port}; window.__ATT_BACKEND_TOKEN__ = \"{backend_token}\"; window.__ATT_IS_DESKTOP__ = true;"
     );
-    tauri::WebviewWindowBuilder::new(app, LABEL, tauri::WebviewUrl::App("clipboard-panel.html".into()))
+    let window = tauri::WebviewWindowBuilder::new(app, LABEL, tauri::WebviewUrl::App("clipboard-panel.html".into()))
         .title("落墨")
         .inner_size(960.0, 276.0)
         .decorations(false)
@@ -47,7 +52,14 @@ pub(crate) fn create(app: &AppHandle, backend_port: u16, backend_token: &str) ->
         .visible(false)
         .initialization_script(&init_script)
         .build()?;
+    crate::overlay::prepare(&window);
     Ok(())
+}
+
+/// 键盘在这扇窗里。
+#[cfg(target_os = "macos")]
+pub(crate) fn has_keyboard() -> bool {
+    HAS_KEYBOARD.load(Ordering::SeqCst)
 }
 
 pub(crate) fn is_visible(app: &AppHandle) -> bool {
@@ -76,8 +88,9 @@ pub(crate) fn show(app: &AppHandle) {
     }
     // 先让页面重置（清空搜索、回到第一条、刷新列表），再显示，避免闪一帧上次的状态
     let _ = app.emit_to(LABEL, "clipboard-panel:show", json!({}));
+    HAS_KEYBOARD.store(true, Ordering::SeqCst);
     let _ = window.show();
-    let _ = window.set_focus();
+    crate::overlay::take_keyboard(&window);
 }
 
 /// 收起；`restore_focus` 时把焦点还给唤起前的应用（Esc / 选中条目），失焦隐藏时不还。
@@ -86,14 +99,12 @@ pub(crate) fn show(app: &AppHandle) {
 /// 系统会先切到桌面再切回原应用，看起来是一次闪烁。
 pub(crate) fn hide(app: &AppHandle, restore_focus: bool) {
     let previous = PREVIOUS_APP.lock().ok().and_then(|mut p| p.take());
-    if restore_focus {
-        if let Some(previous) = previous {
-            platform::activate(previous);
-        }
+    HAS_KEYBOARD.store(false, Ordering::SeqCst);
+    let Some(window) = app.get_webview_window(LABEL) else { return };
+    if let Some(previous) = previous.filter(|_| restore_focus) {
+        crate::overlay::give_back_keyboard(&window, previous);
     }
-    if let Some(window) = app.get_webview_window(LABEL) {
-        let _ = window.hide();
-    }
+    let _ = window.hide();
 }
 
 /// 失焦（点到别处 / 切走）：直接隐藏。
@@ -288,16 +299,6 @@ mod platform {
         }
         let pid: i32 = unsafe { msg_send![app, processIdentifier] };
         (pid > 0 && pid as u32 != std::process::id()).then_some(pid)
-    }
-
-    pub fn activate(pid: AppRef) {
-        let Some(class) = AnyClass::get(c"NSRunningApplication") else { return };
-        let app: *mut AnyObject = unsafe { msg_send![class, runningApplicationWithProcessIdentifier: pid] };
-        if app.is_null() {
-            return;
-        }
-        // 选项 0：只把它的主窗口 / 关键窗口提到前面（本应用正处于激活态，可以把激活让出去）
-        let _: bool = unsafe { msg_send![app, activateWithOptions: 0usize] };
     }
 }
 

@@ -251,10 +251,10 @@ pub(crate) struct FocusTarget {
 
 /// 记录当前前台窗口；平台拿不到时返回 None（不限制输出）。
 ///
-/// macOS 上翻译悬浮窗接收键盘时前台仍是原来的应用，但按键会进悬浮窗，所以这时算本应用。
+/// macOS 上悬浮窗口接收键盘时前台仍是原来的应用，但按键会进悬浮窗口，所以这时算本应用。
 pub(crate) fn foreground_target() -> Option<FocusTarget> {
     #[cfg(target_os = "macos")]
-    if crate::translate::panel::has_focus() {
+    if crate::overlay::holds_keyboard() {
         return Some(FocusTarget { pid: std::process::id() });
     }
     platform::foreground_target()
@@ -263,7 +263,7 @@ pub(crate) fn foreground_target() -> Option<FocusTarget> {
 /// 键盘所在的应用，口径与 [`foreground_target`] 一致。只想知道谁在前台时用 `att_selection::foreground_app`。
 pub(crate) fn foreground_app() -> Option<att_selection::AppInfo> {
     #[cfg(target_os = "macos")]
-    if crate::translate::panel::has_focus() {
+    if crate::overlay::holds_keyboard() {
         return Some(att_selection::AppInfo { id: String::new(), name: "落墨".into(), pid: std::process::id() });
     }
     att_selection::foreground_app()
