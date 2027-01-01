@@ -80,7 +80,7 @@ impl Offer {
         if self.target.focus.is_none() || desktop::foreground_target() != self.target.focus {
             return Some("焦点或窗口变化");
         }
-        if att_selection::foreground_app().map(|a| a.pid) != self.target.pid {
+        if crate::desktop::foreground_app().map(|a| a.pid) != self.target.pid {
             return Some("前台应用变化");
         }
         if is_excluded(app) {
@@ -395,7 +395,7 @@ pub(super) fn capture(
     }
     let keys = key_generation();
     let check = CHECK.load(Ordering::SeqCst);
-    let (Some(focus), Some(front)) = (desktop::foreground_target(), att_selection::foreground_app()) else {
+    let (Some(focus), Some(front)) = (desktop::foreground_target(), crate::desktop::foreground_app()) else {
         trace.note("主动取词失败 未取得窗口");
         return Err(Refusal::Unsupported);
     };

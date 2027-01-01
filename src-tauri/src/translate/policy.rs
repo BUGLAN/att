@@ -140,7 +140,7 @@ impl Report {
         let report = Self {
             trace,
             started: Instant::now(),
-            app: att_selection::foreground_app().map(|a| a.name).unwrap_or_default(),
+            app: crate::desktop::foreground_app().map(|a| a.name).unwrap_or_default(),
             gesture,
             native: "未探测",
             clipboard: if policy.detect { "未确认关联" } else { "未开启" },

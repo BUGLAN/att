@@ -76,7 +76,7 @@ pub(crate) fn create(app: &AppHandle) -> tauri::Result<()> {
     // 显示（`ShowWindow(SW_SHOW)`）不再激活窗口；显隐仍走 `window.show()` / `hide()`，
     // 保证 tao 的可见性缓存与点击穿透循环一致。
     let window = builder.build()?;
-    prevent_activation(&window);
+    crate::overlay::prepare(&window);
     tracing::debug!(
         "悬浮窗创建成功：label={LABEL} size={:?} visible={:?}",
         window.outer_size().ok(),
@@ -85,29 +85,6 @@ pub(crate) fn create(app: &AppHandle) -> tauri::Result<()> {
     tauri::async_runtime::spawn(click_through_loop(app.clone()));
     Ok(())
 }
-
-/// macOS：点这个窗口不激活本应用。`focusable(false)` 只管键盘焦点，普通窗口被点一下仍会把应用带到前台；
-/// 系统只给 NSPanel 开放了「点击不激活」，而 tao 建的是 NSWindow，这里直接设面板内部用的同一个开关
-/// （2026-12 实测：不设时点击后前台变成本应用，设了以后前台不变、点击照常收到）。
-#[cfg(target_os = "macos")]
-pub(crate) fn prevent_activation(window: &tauri::WebviewWindow) {
-    use objc2::runtime::AnyObject;
-    use objc2::{msg_send, sel};
-    let Ok(ns_window) = window.ns_window() else { return };
-    let ns_window = ns_window as *mut AnyObject;
-    unsafe {
-        let supported: bool = msg_send![ns_window, respondsToSelector: sel!(_setPreventsActivation:)];
-        if supported {
-            let _: () = msg_send![ns_window, _setPreventsActivation: true];
-        } else {
-            tracing::error!("系统不支持「点击不激活」，点悬浮窗会抢走前台焦点");
-        }
-    }
-}
-
-/// Windows 上 `focusable(false)`（WS_EX_NOACTIVATE）已经同时管住了激活。
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn prevent_activation(_: &tauri::WebviewWindow) {}
 
 /// 页面上报胶囊区域（尺寸变化、进入 / 退出淡出时）。
 pub(crate) fn set_hit_rect(rect: Option<[f64; 4]>) {

@@ -15,6 +15,7 @@ mod instance_lock;
 mod launch;
 #[cfg(target_os = "macos")]
 mod menu;
+mod overlay;
 mod permissions;
 mod recording;
 mod translate;

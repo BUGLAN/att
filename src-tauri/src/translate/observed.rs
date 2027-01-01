@@ -235,6 +235,10 @@ mod platform {
 
     pub(super) fn stamp() -> Option<Stamp> {
         autoreleasepool(|_| {
+            // 键盘在翻译悬浮窗里：这时的复制是悬浮窗自己的，不能算到前台应用头上
+            if super::super::panel::has_focus() {
+                return None;
+            }
             let epoch = clipboard::external_epoch()?;
             let pid = u32::try_from(NSWorkspace::sharedWorkspace().frontmostApplication()?.processIdentifier()).ok()?;
             let sequence = desktop::clipboard_change_count()?;

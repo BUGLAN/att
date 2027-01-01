@@ -101,7 +101,7 @@ pub(super) fn ensure(app: &AppHandle) -> Option<tauri::WebviewWindow> {
         .build();
     match built {
         Ok(window) => {
-            crate::floating::prevent_activation(&window);
+            crate::overlay::prepare(&window);
             let _ = window.set_ignore_cursor_events(true);
             Some(window)
         }

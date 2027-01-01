@@ -229,7 +229,7 @@ fn offer_icon(app: &AppHandle, gesture: Gesture, unit: f64, check: u64, press: P
     if !current() {
         return;
     }
-    let Some(front) = att_selection::foreground_app() else {
+    let Some(front) = crate::desktop::foreground_app() else {
         return trace.note("跳过 无法确认前台应用");
     };
     if front.pid == std::process::id() {
@@ -386,7 +386,7 @@ fn is_fresh(text: &str, gesture: &Gesture, native: Option<&Area>, unit: f64) -> 
 }
 
 fn is_excluded(app: &AppHandle) -> bool {
-    let Some(front) = att_selection::foreground_app() else { return false };
+    let Some(front) = crate::desktop::foreground_app() else { return false };
     app.try_state::<crate::AppState>().is_some_and(|state| {
         state.core.read_settings(|settings| {
             settings.translate_excluded_apps.iter().any(|excluded| excluded.id.eq_ignore_ascii_case(&front.id))
@@ -428,7 +428,7 @@ fn handle_hotkey(app: &AppHandle) {
         captured.text.chars().any(char::is_alphanumeric).then_some(captured).ok_or(Refusal::NothingSelected)
     });
     if let Err(refusal) = &captured {
-        let front = att_selection::foreground_app().map(|app| app.id).unwrap_or_default();
+        let front = crate::desktop::foreground_app().map(|app| app.id).unwrap_or_default();
         let reason = match refusal {
             Refusal::Protected => "受保护",
             Refusal::NoPermission => "权限",
@@ -459,7 +459,7 @@ fn handle_hotkey(app: &AppHandle) {
         Err(Refusal::Protected) => icon::notice(app, "不读取密码框等敏感区域"),
         Err(Refusal::NoPermission) => {
             let area = area_at(cursor.unwrap_or_default(), 1.0);
-            panel::open_permission(app, area, att_selection::foreground_app().map(|app| app.pid));
+            panel::open_permission(app, area, crate::desktop::foreground_app().map(|app| app.pid));
         }
         Err(Refusal::Failed(message)) => icon::notice(app, &message),
     }

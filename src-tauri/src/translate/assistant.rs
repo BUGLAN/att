@@ -33,7 +33,7 @@ impl Target {
 
     fn blank(app: &AppHandle) -> Self {
         let focus = desktop::foreground_target();
-        let pid = att_selection::foreground_app().map(|a| a.pid);
+        let pid = crate::desktop::foreground_app().map(|a| a.pid);
         let edit = att_selection::edit_target("");
         let area = estimate(app, pointer::position().unwrap_or_default());
         Self { text: String::new(), focus, edit, pid, area, native: None }
@@ -162,7 +162,7 @@ pub(super) fn open_skill(app: &AppHandle, target: Target, skill_id: &str) -> Res
 
 fn present(app: &AppHandle, payload: Value, mut target: Option<Target>) -> Result<(), String> {
     require_enabled(app)?;
-    let origin = att_selection::foreground_app().map(|a| a.pid);
+    let origin = crate::desktop::foreground_app().map(|a| a.pid);
     if let Some(t) = target.as_mut() {
         if t.pid != origin || !desktop::focus_matches(t.focus) {
             t.edit = None;

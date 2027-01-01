@@ -7,7 +7,8 @@
 
 use super::screen::{screen_at, set_frame, Screen};
 use super::Captured;
-use crate::clipboard_panel::{activate, frontmost_app, AppRef};
+use crate::clipboard_panel::{frontmost_app, AppRef};
+use crate::overlay::{release_keyboard, take_keyboard};
 use att_core::settings::{HotkeyAction, HotkeySpec, TRANSLATE_PANEL_DEFAULT_SIZE, TRANSLATE_PANEL_MIN_SIZE};
 use att_selection::geometry::place_panel;
 use att_selection::{Area, Rect};
@@ -128,7 +129,7 @@ pub(super) fn ensure(app: &AppHandle) -> Option<tauri::WebviewWindow> {
         .build();
     match built {
         Ok(window) => {
-            crate::floating::prevent_activation(&window);
+            crate::overlay::prepare(&window);
             Some(window)
         }
         Err(error) => {
@@ -142,7 +143,8 @@ pub(super) fn is_visible() -> bool {
     state().visible
 }
 
-pub(super) fn has_focus() -> bool {
+/// 键盘在这扇窗里。
+pub(crate) fn has_focus() -> bool {
     let state = state();
     state.visible && state.focused
 }
@@ -201,10 +203,10 @@ pub(super) fn prepare_output(app: &AppHandle, id: u64, action: &str) -> Result<C
     };
     if let Some(previous) = restore {
         if window.is_focused().unwrap_or(false) && is_current(id) {
-            activate(previous);
-            let _ = window.set_focusable(false);
+            release_keyboard(&window, previous);
             for _ in 0..15 {
-                if crate::desktop::focus_matches(target.focus) {
+                // macOS 上前台一直是原来的应用，还要等键盘真的离开这扇窗
+                if !window.is_focused().unwrap_or(false) && crate::desktop::focus_matches(target.focus) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -280,6 +282,11 @@ fn open(app: &AppHandle, mut session: Value, area: Area, origin: Option<u32>, ta
         session.extend(options.clone());
     }
     let Some(window) = ensure(app) else { return false };
+    // 键盘在这扇窗里时取到的来源是本应用；「切换应用」要按真正的前台判断（macOS 上前台一直没变）
+    let origin = match origin {
+        Some(pid) if pid == std::process::id() => att_selection::foreground_app().map(|app| app.pid),
+        origin => origin,
+    };
     let stay = {
         let state = state();
         state.visible && state.pinned
@@ -381,10 +388,10 @@ pub(crate) fn close(app: &AppHandle, give_back: bool) {
         (focused, state.previous.take())
     };
     // 先还焦点再隐藏：反过来系统会先激活本应用的主窗口，看起来闪一下
-    if let Some(previous) = previous.filter(|_| focused && give_back) {
-        activate(previous);
-    }
     if let Some(window) = app.get_webview_window(LABEL) {
+        if let Some(previous) = previous.filter(|_| focused && give_back) {
+            release_keyboard(&window, previous);
+        }
         let _ = window.hide();
         if focused {
             let _ = window.set_focusable(false);
@@ -407,8 +414,7 @@ pub(crate) fn focus(app: &AppHandle) {
         state.focused = true;
         state.sync_escape();
     }
-    let _ = window.set_focusable(true);
-    let _ = window.set_focus();
+    take_keyboard(&window);
 }
 
 /// 窗口失去键盘焦点：没固定就收起，固定的恢复成不接收焦点。
